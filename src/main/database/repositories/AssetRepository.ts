@@ -359,8 +359,10 @@ export class AssetRepository {
     runTransaction(this.db, () => ids.forEach((id) => statement.run(id)))
   }
 
-  markOpened(id: string): void {
-    this.db.prepare("UPDATE assets SET last_opened_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?").run(id)
+  markOpened(id: string): string {
+    const openedAt = new Date().toISOString()
+    this.db.prepare('UPDATE assets SET last_opened_at = ?, updated_at = ? WHERE id = ?').run(openedAt, openedAt, id)
+    return openedAt
   }
 
   getFilePath(id: string): string | null {
@@ -439,8 +441,14 @@ export class AssetRepository {
     const tags = this.db.prepare(`SELECT at.asset_id, t.id, t.name, t.type FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id IN (${placeholders}) ORDER BY t.name`).all(...ids) as unknown as Array<{ asset_id: string } & Tag>
     const folders = this.db.prepare(`SELECT asset_id, folder_id FROM asset_folders WHERE asset_id IN (${placeholders})`).all(...ids) as unknown as Array<{ asset_id: string; folder_id: string }>
 
+    const colorsByAsset = groupByAsset(colors)
+    const colorAnalysisByAsset = new Map(colorAnalysisRows.map(row => [row.asset_id, row]))
+    const termsByAsset = groupByAsset(aiTerms)
+    const tagsByAsset = groupByAsset(tags)
+    const foldersByAsset = groupByAsset(folders)
+
     return rows.map((row) => {
-      const termsForAsset = aiTerms.filter((term) => term.asset_id === row.id)
+      const termsForAsset = termsByAsset.get(row.id) ?? []
       const values = (type: AITermType): AIValue[] => termsForAsset.filter((term) => term.type === type).map((term) => ({ value: term.value, normalizedValue: term.normalized_value, confidence: term.confidence, source: term.source }))
       const termGroups = { object: values('object'), scene: values('scene'), style: values('style'), mood: values('mood'), lighting: values('lighting'), composition: values('composition'), material: values('material'), usage: values('usage'), semantic_color: values('semantic_color'), open_tag: values('open_tag') }
       const pickPrimary = (items: AIValue[], stored: AIValue | null): AIValue | null => items.find((item) => item.source === 'manual') ?? ((row.ai_result_version ?? 1) >= 2 ? items[0] : stored ?? items[0]) ?? null
@@ -459,7 +467,7 @@ export class AssetRepository {
         analyzedAt: row.analyzed_at, startedAt: row.ai_started_at, updatedAt: row.ai_updated_at ?? row.imported_at,
         overallConfidence: row.overall_confidence, errorMessage: row.ai_error_message, retryCount: row.ai_retry_count ?? 0
       } satisfies AIMetadata : null
-      const colorAnalysisRow = colorAnalysisRows.find((item) => item.asset_id === row.id)
+      const colorAnalysisRow = colorAnalysisByAsset.get(row.id)
       return {
         id: row.id, filename: row.filename, originalFilename: row.original_filename, mimeType: row.mime_type,
         extension: row.extension, width: row.width, height: row.height, size: row.size, favorite: row.favorite === 1,
@@ -467,13 +475,23 @@ export class AssetRepository {
         sourceUrl: row.source_url, sourceDomain: row.source_domain, sourceTitle: row.source_title, sourceAuthor: row.source_author,
         sourceSavedAt: row.source_saved_at, importSource: row.import_source,
         thumbnailUrl: this.toLocalUrl(row.thumbnail_path ?? row.path), previewUrl: this.toLocalUrl(row.path),
-        colors: colors.filter((color) => color.asset_id === row.id).map(({ hex, population, ratio, hue, saturation, lightness }) => ({ hex, population: population ?? undefined, ratio: ratio ?? undefined, hue: hue ?? undefined, saturation: saturation ?? undefined, lightness: lightness ?? undefined })),
+        colors: (colorsByAsset.get(row.id) ?? []).map(({ hex, population, ratio, hue, saturation, lightness }) => ({ hex, population: population ?? undefined, ratio: ratio ?? undefined, hue: hue ?? undefined, saturation: saturation ?? undefined, lightness: lightness ?? undefined })),
         colorAnalysis: colorAnalysisRow ? { averageHex: colorAnalysisRow.average_hex, brightness: colorAnalysisRow.brightness, saturation: colorAnalysisRow.saturation, temperature: colorAnalysisRow.temperature } : null,
-        tags: tags.filter((tag) => tag.asset_id === row.id).map(({ asset_id: _assetId, ...tag }) => tag),
-        folderIds: folders.filter((folder) => folder.asset_id === row.id).map((folder) => folder.folder_id), ai
+        tags: (tagsByAsset.get(row.id) ?? []).map(({ asset_id: _assetId, ...tag }) => tag),
+        folderIds: (foldersByAsset.get(row.id) ?? []).map((folder) => folder.folder_id), ai
       }
     })
   }
+}
+
+function groupByAsset<T extends { asset_id: string }>(rows: T[]): Map<string, T[]> {
+  const groups = new Map<string, T[]>()
+  for (const row of rows) {
+    const group = groups.get(row.asset_id)
+    if (group) group.push(row)
+    else groups.set(row.asset_id, [row])
+  }
+  return groups
 }
 
 const categoryValue = (label: string | null, normalizedValue: string | null, confidence: number | null): AIValue | null => label && normalizedValue ? { value: label, normalizedValue, confidence: confidence ?? 0, source: 'ai' } : null

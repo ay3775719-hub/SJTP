@@ -41,7 +41,8 @@ interface AssetState {
   galleryPositions: Record<string, GalleryPosition>
   navigationRequestId: number
   initialize(): Promise<void>
-  refreshFromDatabase(): Promise<void>
+  refreshFromDatabase(scope?: 'all' | 'opened'): Promise<void>
+  recordOpened(id: string, openedAt: string): void
   loadAssets(nextQuery?: AssetQuery): Promise<void>
   loadMore(): Promise<void>
   setQuery(patch: Partial<AssetQuery>): Promise<void>
@@ -104,13 +105,36 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     } catch (error) { set({ error: messageFor(error), loading: false }) }
   },
 
-  refreshFromDatabase: async () => {
+  recordOpened: (id, openedAt) => set((state) => {
+    const update = (assets: Asset[]): Asset[] => {
+      const index = assets.findIndex(asset => asset.id === id)
+      const asset = assets[index]
+      if (!asset || (asset.lastOpenedAt && asset.lastOpenedAt >= openedAt)) return assets
+      const updated = assets.slice()
+      updated[index] = { ...asset, lastOpenedAt: openedAt }
+      return updated
+    }
+    return {
+      assets: update(state.assets),
+      previewContext: state.previewContext && { ...state.previewContext, assets: update(state.previewContext.assets) },
+      previousGalleryView: state.previousGalleryView && { ...state.previousGalleryView, assets: update(state.previousGalleryView.assets) }
+    }
+  }),
+
+  refreshFromDatabase: async (scope = 'all') => {
     try {
       const state = get()
-      if (state.loading) return
       const bootstrap = await museApi.app.getBootstrap()
+      if (scope === 'opened') {
+        set({ bootstrap })
+        const current = get()
+        const usesOpenedDate = bootstrap.smartCollections.some(collection => collection.id === current.query.smartCollectionId && collection.rules.some(rule => rule.field === 'lastOpenedAt'))
+        if (current.similarity || (current.query.recent !== 'opened' && !usesOpenedDate)) return
+      }
+      if (get().query !== state.query || get().loading) return
       if (state.similarity) {
         const result = await museApi.visualSimilarity.findSimilar(state.similarity.source.id)
+        if (get().query !== state.query || get().similarity !== state.similarity || get().loading) return
         const scores = Object.fromEntries(result.results.map((item) => [item.asset.id, item.score]))
         const tiers = Object.fromEntries(result.results.map((item) => [item.asset.id, item.tier])) as SimilarityView['tiers']
         set({ bootstrap, assets: result.results.map((item) => item.asset), total: result.results.length, nextCursor: null, similarity: { source: result.source, scores, tiers, indexedCount: result.indexedCount, pendingCount: result.pendingCount, searchMs: result.searchMs } })
@@ -131,7 +155,8 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       const current = get()
       if (current.query !== state.query || current.loading || current.similarity) return
       const focusedStillExists = items.some((asset) => asset.id === current.focusedId)
-      const selected = new Set([...current.selectedIds].filter((id) => items.some((asset) => asset.id === id)))
+      const itemIds = new Set(items.map(asset => asset.id))
+      const selected = new Set([...current.selectedIds].filter(id => itemIds.has(id)))
       set({ bootstrap, query, assets: items, total: page.total, nextCursor: page.nextCursor, ...(focusedStillExists ? { selectedIds: selected } : { focusedId: null, selectedIds: new Set<string>(), anchorId: null, previewOpen: false }) })
     } catch (error) { set({ error: messageFor(error) }) }
   },
@@ -147,11 +172,12 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     const navigationRequestId = previous.navigationRequestId + 1
     set({ loading: true, loadingMore: false, error: null, query, galleryPositions, navigationRequestId, previewOpen: false, previewContext: null })
     try {
-      let page = await museApi.assets.list(query)
+      const targetCount = Math.max(query.limit ?? 120, position?.loadedCount ?? 0)
+      let page = await museApi.assets.list({ ...query, limit: Math.min(500, targetCount) })
       const items = [...page.items]
-      while (page.nextCursor && position && items.length < position.loadedCount) {
+      while (page.nextCursor && items.length < targetCount) {
         if (get().navigationRequestId !== navigationRequestId) return
-        page = await museApi.assets.list({ ...query, cursor: page.nextCursor })
+        page = await museApi.assets.list({ ...query, searchResultSetId: page.resultSetId ?? query.searchResultSetId, cursor: page.nextCursor, limit: Math.min(500, targetCount - items.length) })
         if (!page.items.length) break
         items.push(...page.items)
       }

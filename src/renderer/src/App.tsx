@@ -45,14 +45,47 @@ export function App(): React.JSX.Element {
     setInspectorWidth(bootstrap.preferences.inspectorWidth)
   }, [bootstrap?.preferences.sidebarWidth, bootstrap?.preferences.inspectorWidth])
   useEffect(() => {
-    let timer: number | undefined
-    const unsubscribe = museApi.app.onLibraryChanged(() => {
-      void useAssetStore.getState().refreshFromDatabase()
+    let refreshTimer: number | undefined
+    let suggestionTimer: number | undefined
+    let pending: 'all' | 'opened' | undefined
+    let refreshing = false
+    let disposed = false
+    function scheduleRefresh(): void {
+      if (disposed || refreshing || refreshTimer !== undefined) return
+      refreshTimer = window.setTimeout(async () => {
+        refreshTimer = undefined
+        const store = useAssetStore.getState()
+        if (store.loading) { scheduleRefresh(); return }
+        const scope = pending
+        pending = undefined
+        if (!scope) return
+        refreshing = true
+        try { await store.refreshFromDatabase(scope) }
+        finally {
+          refreshing = false
+          if (pending) scheduleRefresh()
+        }
+      }, 120)
+    }
+    const unsubscribe = museApi.app.onLibraryChanged((event) => {
+      if (event.kind === 'asset:opened') {
+        useAssetStore.getState().recordOpened(event.assetIds[0], event.openedAt)
+        pending ??= 'opened'
+        scheduleRefresh()
+        return
+      }
+      pending = 'all'
+      scheduleRefresh()
       if (useDuplicateStore.getState().open) void useDuplicateStore.getState().refresh()
-      window.clearTimeout(timer)
-      timer = window.setTimeout(() => { void useCollectionSuggestionStore.getState().refresh() }, 280)
+      window.clearTimeout(suggestionTimer)
+      suggestionTimer = window.setTimeout(() => { void useCollectionSuggestionStore.getState().refresh() }, 280)
     })
-    return () => { window.clearTimeout(timer); unsubscribe() }
+    return () => {
+      disposed = true
+      window.clearTimeout(refreshTimer)
+      window.clearTimeout(suggestionTimer)
+      unsubscribe()
+    }
   }, [])
   useEffect(() => museApi.app.onDesktopAction((action) => {
     const store = useAssetStore.getState()

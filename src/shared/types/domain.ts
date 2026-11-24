@@ -598,10 +598,9 @@ export type LibraryChangeKind =
   | 'smart-collection:deleted'
   | 'ai:updated'
 
-export interface LibraryChangeEvent {
-  kind: LibraryChangeKind
-  assetIds?: string[]
-}
+export type LibraryChangeEvent =
+  | { kind: LibraryChangeKind; assetIds?: string[] }
+  | { kind: 'asset:opened'; assetIds: [string]; openedAt: string }
 
 export type DesktopAction =
   | { type: 'import' }

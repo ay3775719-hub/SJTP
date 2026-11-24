@@ -152,7 +152,11 @@ export function registerIpc(dependencies: IpcDependencies): void {
       throw toPublicError(error)
     }
   })
-  handle(IPC.assets.markOpened, idSchema, (id) => { dependencies.assets.markOpened(id); emitChange('asset:updated', [id]) })
+  handle(IPC.assets.markOpened, idSchema, (id) => {
+    const openedAt = dependencies.assets.markOpened(id)
+    const payload: LibraryChangeEvent = { kind: 'asset:opened', assetIds: [id], openedAt }
+    BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, payload))
+  })
   handle(IPC.assets.importPaths, importPathsSchema, async ({ paths, source, folderId }) => {
     const result = await dependencies.importer.import(paths, source, folderId)
     if (result.imported.length) emitChange('asset:created', result.imported.map((asset) => asset.id))

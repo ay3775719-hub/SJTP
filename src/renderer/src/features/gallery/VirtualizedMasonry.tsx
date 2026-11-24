@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FileImage, Star } from '@phosphor-icons/react'
 import type { Asset } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
@@ -19,18 +19,18 @@ function useElementSize<T extends HTMLElement>(ref: React.RefObject<T | null>): 
   return size
 }
 
-function AssetCard({ asset, position, selected }: { asset: Asset; position: Position; selected: boolean }): React.JSX.Element {
+const AssetCard = memo(function AssetCard({ asset, position, selected }: { asset: Asset; position: Position; selected: boolean }): React.JSX.Element {
   const select = useAssetStore((state) => state.select)
   const setPreviewOpen = useAssetStore((state) => state.setPreviewOpen)
-  const selectedIds = useAssetStore((state) => state.selectedIds)
   const similarity = useAssetStore((state) => state.similarity)
   const tier = similarity?.tiers[asset.id]
   return (
     <button className={`asset-card ${selected ? 'selected' : ''}`} style={{ transform: `translate3d(${position.left}px, ${position.top}px, 0)`, width: position.width, height: position.height }}
       onClick={(event) => select(asset.id, event.shiftKey ? 'range' : (event.metaKey || event.ctrlKey) ? 'toggle' : 'replace')}
       onDoubleClick={() => setPreviewOpen(true)}
-      onContextMenu={(event) => { event.preventDefault(); if (!selectedIds.has(asset.id)) select(asset.id, 'replace'); void museApi.assets.showContextMenu(asset.id, selectedIds.has(asset.id) ? [...selectedIds] : [asset.id]) }}
+      onContextMenu={(event) => { event.preventDefault(); const { selectedIds } = useAssetStore.getState(); if (!selectedIds.has(asset.id)) select(asset.id, 'replace'); void museApi.assets.showContextMenu(asset.id, selectedIds.has(asset.id) ? [...selectedIds] : [asset.id]) }}
       draggable onDragStart={(event) => {
+        const { selectedIds } = useAssetStore.getState()
         event.dataTransfer.effectAllowed = 'copyMove'
         event.dataTransfer.setData('application/x-muse-asset-id', asset.id)
         event.dataTransfer.setData('application/x-muse-asset-count', String(selectedIds.has(asset.id) ? selectedIds.size : 1))
@@ -42,7 +42,7 @@ function AssetCard({ asset, position, selected }: { asset: Asset; position: Posi
       {asset.favorite && <Star className="asset-favorite" size={19} weight="fill" />}
     </button>
   )
-}
+})
 
 export function VirtualizedMasonry(): React.JSX.Element {
   const assets = useAssetStore((state) => state.assets)
@@ -55,7 +55,6 @@ export function VirtualizedMasonry(): React.JSX.Element {
   const importPaths = useAssetStore((state) => state.importPaths)
   const query = useAssetStore((state) => state.query)
   const similarity = useAssetStore((state) => state.similarity)
-  const galleryScrollTop = useAssetStore((state) => state.galleryScrollTop)
   const setGalleryScrollTop = useAssetStore((state) => state.setGalleryScrollTop)
   const loadMore = useAssetStore((state) => state.loadMore)
   const containerRef = useRef<HTMLDivElement>(null)
@@ -66,7 +65,7 @@ export function VirtualizedMasonry(): React.JSX.Element {
   useLayoutEffect(() => {
     const element = containerRef.current
     if (!element || loading) return
-    element.scrollTop = galleryScrollTop
+    element.scrollTop = useAssetStore.getState().galleryScrollTop
     setScrollTop(element.scrollTop)
   }, [query, similarity?.source.id, loading, width, height])
 
@@ -87,7 +86,16 @@ export function VirtualizedMasonry(): React.JSX.Element {
     const positions = assets.map((asset) => { const column = columns.indexOf(Math.min(...columns)); const cardHeight = cardWidth * (asset.height / Math.max(asset.width, 1)); const position = { left: column * (cardWidth + gap), top: columns[column] ?? 0, width: cardWidth, height: cardHeight }; columns[column] = position.top + position.height + gap; return position })
     return { positions, totalHeight: Math.max(0, ...columns) - gap }
   }, [assets, viewMode, width, zoom])
-  const visible = layout.positions.map((position, index) => ({ position, index })).filter(({ position }) => position.top + position.height >= scrollTop - 700 && position.top <= scrollTop + height + 700)
+  const visible: React.JSX.Element[] = []
+  const bottom = scrollTop + height + 700
+  for (const [index, position] of layout.positions.entries()) {
+    // Masonry always places the next item in the shortest column.
+    if (position.top > bottom) break
+    const asset = assets[index]
+    if (asset && position.top + position.height >= scrollTop - 700) {
+      visible.push(<AssetCard key={asset.id} asset={asset} position={position} selected={selectedIds.has(asset.id)} />)
+    }
+  }
   const getDroppedPaths = (files: FileList): string[] => Array.from(files).map((file) => museApi.files.getPath(file)).filter(Boolean)
 
   return (
@@ -99,7 +107,7 @@ export function VirtualizedMasonry(): React.JSX.Element {
       {loading && assets.length === 0 && <div className="gallery-state">正在读取 Library…</div>}
       {!loading && assets.length === 0 && (similarity ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>暂时没有可比较的图片</h2><p>视觉索引会在本机后台建立；完成更多素材后结果会自动变得更完整。</p></div> : query.naturalSearch ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有找到符合这些条件的素材</h2><p>可以移除上方某个条件后重新查看；Muse 不会擅自把 AND 改成 OR。</p></div> : query.smartCollectionId ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有符合当前规则的素材</h2><p>智能集合会随着 Library 数据变化自动更新。</p><button onClick={() => { const id = query.smartCollectionId; if (id) useSmartCollectionEditorStore.getState().openEdit(id) }}>编辑规则</button></div> : query.search ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有找到相关素材</h2><p>普通搜索会匹配文件名、标签、文件夹和已有 AI 索引。</p></div> : <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>你的素材库还是空的</h2><p>拖入图片开始建立你的视觉素材库</p><button onClick={() => void importFromDialog()}>导入图片</button></div>)}
       {similarity && similarity.pendingCount > 0 && <div className="similarity-index-notice">另有 {similarity.pendingCount} 张素材正在建立本地视觉索引</div>}
-      <div className="masonry-stage" style={{ height: layout.totalHeight }}>{visible.map(({ index, position }) => { const asset = assets[index]; return asset ? <AssetCard key={asset.id} asset={asset} position={position} selected={selectedIds.has(asset.id)} /> : null })}</div>
+      <div className="masonry-stage" style={{ height: layout.totalHeight }}>{visible}</div>
       {(dragging || importing) && <div className="drop-overlay"><div><FileImage size={32} /><strong>{importing ? '正在导入并生成缩略图…' : '释放以导入到 Muse'}</strong><span>{importing ? '请保持 Muse 打开' : '支持 JPG、PNG、WEBP、GIF'}</span></div></div>}
     </div>
   )

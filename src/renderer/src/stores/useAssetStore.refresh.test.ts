@@ -21,7 +21,28 @@ beforeEach(() => {
 })
 
 describe('Gallery refresh while previewing paginated results', () => {
-  it('keeps all loaded pages, preview, selection and scroll when opening a later image updates metadata', async () => {
+  it('updates the opened image and recent-use count without reloading any gallery pages', async () => {
+    const state = useAssetStore.getState()
+    const openedAt = '2026-11-24T06:00:00.000Z'
+    api.getBootstrap.mockResolvedValueOnce({ smartCollections: [], stats: { recentlyOpened: 6 } })
+    state.recordOpened('asset-530', openedAt)
+    await state.refreshFromDatabase('opened')
+    const current = useAssetStore.getState()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(current.bootstrap?.stats.recentlyOpened).toBe(6)
+    expect(current.assets[530]?.lastOpenedAt).toBe(openedAt)
+    expect(current.assets[529]).toBe(state.assets[529])
+    expect(current.previewOpen).toBe(true)
+    expect(current.galleryScrollTop).toBe(19000)
+  })
+
+  it('refreshes the Recently Used view after recording an opened image', async () => {
+    useAssetStore.setState({ query: { recent: 'opened', limit: 160 } })
+    await useAssetStore.getState().refreshFromDatabase('opened')
+    expect(api.list).toHaveBeenCalledWith({ recent: 'opened', limit: 160, cursor: undefined })
+  })
+
+  it('keeps all loaded pages, preview, selection and scroll during a full library refresh', async () => {
     await useAssetStore.getState().refreshFromDatabase()
     const state = useAssetStore.getState()
     expect(api.list.mock.calls.map(([query]) => query.cursor)).toEqual([undefined, '160', '320', '480'])

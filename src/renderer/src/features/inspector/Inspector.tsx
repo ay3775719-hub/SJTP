@@ -74,7 +74,7 @@ export function Inspector(): React.JSX.Element {
     if (!asset) { setSources([]); return }
     const load = (): void => { void museApi.assets.sources(asset.id).then(setSources) }
     load()
-    return museApi.app.onLibraryChanged((event) => { if (!event.assetIds || event.assetIds.includes(asset.id)) load() })
+    return museApi.app.onLibraryChanged((event) => { if (event.kind !== 'asset:opened' && (!event.assetIds || event.assetIds.includes(asset.id))) load() })
   }, [asset?.id])
   const index = Math.max(0, assets.findIndex((item) => item.id === focusedId))
   const folderPath = useMemo(() => asset?.folderIds.map((id) => bootstrap?.folders.find((folder) => folder.id === id)?.name).filter(Boolean).join(' > ') ?? '', [asset, bootstrap])
