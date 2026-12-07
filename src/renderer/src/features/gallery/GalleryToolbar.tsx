@@ -89,7 +89,12 @@ export function GalleryToolbar(): React.JSX.Element {
   }
 
   return <>
-    <header className="gallery-toolbar app-drag-region" onDoubleClick={museApi.window.toggleMaximize}>
+    <header
+      className="gallery-toolbar app-drag-region"
+      onDoubleClick={(event) => {
+        if (!(event.target instanceof Element && event.target.closest('.no-drag'))) museApi.window.toggleMaximize()
+      }}
+    >
       <div className="gallery-title no-drag">
         {(similarity || agentResultTitle) && <button className="similarity-back" onClick={similarity ? exitSimilarity : exitAgentResult} title="返回之前的素材视图"><ArrowLeft size={16} /></button>}
         {similarity && <img className="similarity-source-thumb" src={similarity.source.thumbnailUrl} alt="" />}

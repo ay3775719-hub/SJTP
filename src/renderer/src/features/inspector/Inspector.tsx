@@ -141,7 +141,12 @@ export function Inspector(): React.JSX.Element {
 
   return (
     <aside className="inspector">
-      <div className="inspector-search app-drag-region" onDoubleClick={museApi.window.toggleMaximize}>
+      <div
+        className="inspector-search app-drag-region"
+        onDoubleClick={(event) => {
+          if (!(event.target instanceof Element && event.target.closest('.no-drag'))) museApi.window.toggleMaximize()
+        }}
+      >
         <div className="search-shell no-drag">
           <label className="search-field"><MagnifyingGlass size={16} />
             <input id="asset-search" value={search} onChange={(event) => setSearch(event.target.value)}

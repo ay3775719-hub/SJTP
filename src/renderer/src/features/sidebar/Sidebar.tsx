@@ -160,7 +160,12 @@ export function Sidebar(): React.JSX.Element {
   }
   return (
     <aside className="sidebar">
-      <div className="sidebar-titlebar app-drag-region" onDoubleClick={museApi.window.toggleMaximize}>
+      <div
+        className="sidebar-titlebar app-drag-region"
+        onDoubleClick={(event) => {
+          if (!(event.target instanceof Element && event.target.closest('.no-drag'))) museApi.window.toggleMaximize()
+        }}
+      >
         <div className="brand"><img src={museIcon} alt="" />Muse</div>
       </div>
       <div className="sidebar-scroll">
