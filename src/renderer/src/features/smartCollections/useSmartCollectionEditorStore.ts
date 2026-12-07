@@ -3,6 +3,8 @@ import { nanoid } from 'nanoid'
 import type { Asset, SmartCollectionInput, SmartCollectionRule } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 import { useAssetStore } from '../../stores/useAssetStore'
+import { useDuplicateStore } from '../../stores/useDuplicateStore'
+import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 
 interface EditorState {
   open: boolean
@@ -55,7 +57,13 @@ export const useSmartCollectionEditorStore = create<EditorState>((set, get) => (
     try {
       const collection = editingId ? await museApi.smartCollections.update(editingId, input) : await museApi.smartCollections.create(input)
       set({ open: false, editingId: null })
-      await useAssetStore.getState().setQuery({ smartCollectionId: collection.id, folderId: undefined, tagIds: undefined, favorite: undefined, deleted: false, recent: undefined })
+      useDuplicateStore.getState().closePage()
+      useNaturalSearchStore.getState().resetPresentation()
+      await useAssetStore.getState().setQuery({
+        smartCollectionId: collection.id, folderId: undefined, unclassified: undefined, tagIds: undefined,
+        search: undefined, naturalSearch: undefined, searchResultSetId: undefined,
+        favorite: undefined, deleted: false, recent: undefined
+      })
     }
     finally { set({ saving: false }) }
   },

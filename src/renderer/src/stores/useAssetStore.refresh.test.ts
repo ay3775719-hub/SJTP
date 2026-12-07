@@ -99,6 +99,38 @@ describe('Gallery refresh while previewing paginated results', () => {
   })
 })
 
+describe('Gallery column count', () => {
+  it('starts at four, updates to the truncated count and clamps to one', () => {
+    const { galleryColumnCount, setGalleryColumnCount } = useAssetStore.getState()
+    expect(galleryColumnCount).toBe(4)
+    setGalleryColumnCount(7)
+    expect(useAssetStore.getState().galleryColumnCount).toBe(7)
+    setGalleryColumnCount(3.8)
+    expect(useAssetStore.getState().galleryColumnCount).toBe(3)
+    setGalleryColumnCount(-2)
+    expect(useAssetStore.getState().galleryColumnCount).toBe(1)
+    setGalleryColumnCount(0.8)
+    expect(useAssetStore.getState().galleryColumnCount).toBe(1)
+    setGalleryColumnCount(Number.NaN)
+    setGalleryColumnCount(Number.POSITIVE_INFINITY)
+    expect(useAssetStore.getState().galleryColumnCount).toBe(1)
+  })
+
+  it('keeps the same state and skips notifications when the count is unchanged', () => {
+    const listener = vi.fn()
+    const unsubscribe = useAssetStore.subscribe(listener)
+    try {
+      const state = useAssetStore.getState()
+      state.setGalleryColumnCount(4)
+      state.setGalleryColumnCount(4.9)
+      expect(useAssetStore.getState()).toBe(state)
+      expect(listener).not.toHaveBeenCalled()
+    } finally {
+      unsubscribe()
+    }
+  })
+})
+
 describe('Remembering folder browsing positions', () => {
   it('restores independent scroll positions, loaded ranges and selection when returning to folders', async () => {
     useAssetStore.setState({ query: { folderId: 'autumn', limit: 160, sort: 'imported-desc' } })

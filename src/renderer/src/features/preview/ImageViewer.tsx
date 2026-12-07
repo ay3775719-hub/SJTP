@@ -14,14 +14,13 @@ export function ImageViewer({ asset, onActions }: { asset: Asset; onActions(acti
   useEffect(() => { setStatus('loading'); setRetry(0) }, [asset.id])
   useEffect(() => onActions({ zoomIn: viewer.zoomIn, zoomOut: viewer.zoomOut, fit: viewer.fitToWindow, actual: viewer.actualSize }), [onActions, viewer.zoomIn, viewer.zoomOut, viewer.fitToWindow, viewer.actualSize])
   const source = retry ? `${asset.previewUrl}${asset.previewUrl.includes('?') ? '&' : '?'}retry=${retry}` : asset.previewUrl
-  const cursor = viewer.dragging ? 'grabbing' : viewer.canPan || viewer.spacePressed ? 'grab' : 'default'
+  const cursor = viewer.dragging ? 'grabbing' : viewer.canPan ? 'grab' : 'default'
   return <>
     <div
       ref={viewer.viewportRef}
       className="preview-image-stage"
       data-zoom-mode={viewer.transform.mode}
       data-zoom={viewer.transform.scale.toFixed(4)}
-      data-space-pressed={viewer.spacePressed}
       style={{ cursor }}
       onPointerDown={viewer.startPan}
       onDoubleClick={(event) => {

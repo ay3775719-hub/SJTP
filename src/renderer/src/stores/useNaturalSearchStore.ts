@@ -26,7 +26,7 @@ interface NaturalSearchState {
 
 const baseQuery = () => {
   const current = useAssetStore.getState().query
-  return { sort: current.sort, limit: current.limit, formats: current.formats, minRating: current.minRating }
+  return { sort: current.sort, limit: current.limit, formats: current.formats, minRating: current.minRating, colorBuckets: current.colorBuckets }
 }
 
 export const useNaturalSearchStore = create<NaturalSearchState>((set, get) => ({

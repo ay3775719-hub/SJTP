@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState, type ComponentType } from 'react'
 import type { IconProps } from '@phosphor-icons/react'
-import { ChatCircleDots, ClockCounterClockwise, Copy, DotsThree, Folder, FunnelSimple, Gear, Heart, ImageSquare, PencilSimple, Plus, Sparkle, Tag as TagIcon, Trash, Tray, WarningCircle } from '@phosphor-icons/react'
+import { ChatCircleDots, ClockCounterClockwise, Copy, DotsThree, Folder, FolderSimpleDashed, FunnelSimple, Gear, Heart, ImageSquare, PencilSimple, Plus, Sparkle, Tag as TagIcon, Trash, Tray, WarningCircle } from '@phosphor-icons/react'
 import type { Folder as MuseFolder } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
@@ -22,6 +22,11 @@ interface NavItemProps {
 }
 
 const formatCount = (value: number): string => value.toLocaleString('zh-CN')
+const cleanView = {
+  search: undefined, naturalSearch: undefined, searchResultSetId: undefined,
+  favorite: undefined, deleted: false, folderId: undefined, unclassified: undefined,
+  tagIds: undefined, recent: undefined, smartCollectionId: undefined
+}
 
 function SidebarRow({ icon: Icon, label, count, active, onClick }: NavItemProps): React.JSX.Element {
   return (
@@ -98,7 +103,7 @@ function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRena
         })()
       }}
     >
-      <SidebarRow icon={Folder} label={folder.name} count={folder.assetCount} active={query.folderId === folder.id} onClick={() => { useDuplicateStore.getState().closePage(); useNaturalSearchStore.getState().resetPresentation(); void setQuery({ search: undefined, naturalSearch: undefined, folderId: folder.id, tagIds: undefined, favorite: undefined, deleted: false, recent: undefined, smartCollectionId: undefined }) }} />
+      <SidebarRow icon={Folder} label={folder.name} count={folder.assetCount} active={query.folderId === folder.id} onClick={() => { useDuplicateStore.getState().closePage(); useNaturalSearchStore.getState().resetPresentation(); void setQuery({ ...cleanView, folderId: folder.id }) }} />
       {over && <span className="folder-drop-cue">{query.folderId ? '移动' : '添加'} {overCount} 项</span>}
       <button type="button" className="folder-actions-button" aria-label={`${folder.name}的更多操作`} aria-haspopup="menu" aria-expanded={menuOpen} title="文件夹操作" onClick={() => setMenuOpen((open) => !open)}><DotsThree size={17} weight="bold" /></button>
       {menuOpen && <div className="folder-actions-menu" role="menu">
@@ -135,7 +140,6 @@ export function Sidebar(): React.JSX.Element {
 
   if (!bootstrap) return <aside className="sidebar sidebar-loading" />
   const { stats } = bootstrap
-  const cleanView = { search: undefined, naturalSearch: undefined, favorite: undefined, deleted: false, folderId: undefined, tagIds: undefined, recent: undefined, smartCollectionId: undefined }
   const navigate = (patch: Partial<typeof query>): void => { useDuplicateStore.getState().closePage(); useNaturalSearchStore.getState().resetPresentation(); void setQuery(patch) }
   const submitRename = async (): Promise<void> => {
     const value = name.trim()
@@ -161,12 +165,13 @@ export function Sidebar(): React.JSX.Element {
       </div>
       <div className="sidebar-scroll">
         <nav className="primary-nav" aria-label="素材导航">
-          <SidebarRow icon={ImageSquare} label="全部素材" count={stats.total} active={!query.search && !query.naturalSearch && !query.favorite && !query.deleted && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId} onClick={() => navigate(cleanView)} />
-          <SidebarRow icon={Tray} label="最近添加" count={stats.recentlyAdded} active={query.recent === 'added'} onClick={() => navigate({ ...cleanView, recent: 'added', sort: 'imported-desc' })} />
-          <SidebarRow icon={ClockCounterClockwise} label="最近使用" count={stats.recentlyOpened} active={query.recent === 'opened'} onClick={() => navigate({ ...cleanView, recent: 'opened' })} />
-          <SidebarRow icon={Heart} label="收藏" count={stats.favorites} active={query.favorite === true} onClick={() => navigate({ ...cleanView, favorite: true })} />
+          <SidebarRow icon={ImageSquare} label="全部素材" count={stats.total} active={!query.search && !query.naturalSearch && !query.searchResultSetId && !query.favorite && !query.deleted && !query.folderId && !query.unclassified && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !duplicatesOpen} onClick={() => navigate(cleanView)} />
+          <SidebarRow icon={FolderSimpleDashed} label="未分类" count={stats.unclassified} active={query.unclassified === true && !duplicatesOpen} onClick={() => navigate({ ...cleanView, unclassified: true })} />
+          <SidebarRow icon={Tray} label="最近添加" count={stats.recentlyAdded} active={query.recent === 'added' && !duplicatesOpen} onClick={() => navigate({ ...cleanView, recent: 'added', sort: 'imported-desc' })} />
+          <SidebarRow icon={ClockCounterClockwise} label="最近使用" count={stats.recentlyOpened} active={query.recent === 'opened' && !duplicatesOpen} onClick={() => navigate({ ...cleanView, recent: 'opened' })} />
+          <SidebarRow icon={Heart} label="收藏" count={stats.favorites} active={query.favorite === true && !query.unclassified && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !query.search && !query.naturalSearch && !query.searchResultSetId && !query.deleted && !duplicatesOpen} onClick={() => navigate({ ...cleanView, favorite: true })} />
           <SidebarRow icon={Copy} label="重复素材" count={duplicateCount} active={duplicatesOpen} onClick={() => void useDuplicateStore.getState().openPage()} />
-          <SidebarRow icon={Trash} label="回收站" count={stats.trash} active={query.deleted === true} onClick={() => navigate({ ...cleanView, deleted: true })} />
+          <SidebarRow icon={Trash} label="回收站" count={stats.trash} active={query.deleted === true && !duplicatesOpen} onClick={() => navigate({ ...cleanView, deleted: true })} />
         </nav>
 
         <section className="sidebar-section">

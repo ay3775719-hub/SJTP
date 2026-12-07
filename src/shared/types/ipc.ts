@@ -45,6 +45,8 @@ export interface MuseAPI {
     importClipboard(folderId?: string): Promise<ImportResult>
     toggleFavorite(id: string): Promise<Asset>
     setFavorite(assetIds: string[], favorite: boolean): Promise<number>
+    setRating(assetIds: string[], rating: number): Promise<number>
+    rename(id: string, filename: string): Promise<Asset>
     remove(ids: string[]): Promise<void>
     restore(ids: string[]): Promise<void>
     emptyTrash(): Promise<TrashPurgeResult>

@@ -77,7 +77,30 @@ export class NaturalLanguageSearchService {
   }
 
   async listHybridAssets(query: AssetQuery): Promise<AssetPage> {
-    return this.hybrid && (query.search || query.naturalSearch || query.searchResultSetId) ? this.hybrid.list(query) : this.listAssets(query)
+    if (!this.hybrid || !(query.search || query.naturalSearch || query.searchResultSetId)) return this.listAssets(query)
+
+    // Apply gallery filters and folder membership against current SQLite data.
+    const limit = Math.min(500, Math.max(1, query.limit ?? 120))
+    const resultSetId = query.searchResultSetId ?? (await this.hybrid.create({
+      ...query, minRating: undefined, favorite: undefined, formats: undefined, colorBuckets: undefined, unclassified: undefined
+    }, Math.min(limit, 10))).id
+    const rankedIds = this.hybrid.debug(resultSetId).map(({ assetId }) => assetId)
+    if (rankedIds.length === 0) return { items: [], total: 0, nextCursor: null, resultSetId }
+
+    const matching = new Set(this.assets.listIdsWithPredicate(
+      {
+        minRating: query.minRating, favorite: query.favorite, formats: query.formats, colorBuckets: query.colorBuckets,
+        unclassified: query.unclassified, deleted: query.deleted
+      },
+      { sql: 'a.id IN (SELECT value FROM json_each(@candidateIds))', params: { candidateIds: JSON.stringify(rankedIds) } }
+    ))
+    const filtered = rankedIds.filter((id) => matching.has(id))
+    const offset = Number.parseInt(query.cursor ?? '0', 10) || 0
+    const ids = filtered.slice(offset, offset + limit)
+    return {
+      items: this.assets.getMany(ids), total: filtered.length, resultSetId,
+      nextCursor: offset + ids.length < filtered.length ? String(offset + ids.length) : null
+    }
   }
 
   async createResultSet(query: AssetQuery, previewLimit = 5) {

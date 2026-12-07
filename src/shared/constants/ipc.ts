@@ -17,6 +17,8 @@ export const IPC = {
     importClipboard: 'assets:import-clipboard',
     toggleFavorite: 'assets:toggle-favorite',
     setFavorite: 'assets:set-favorite',
+    setRating: 'assets:set-rating',
+    rename: 'assets:rename',
     remove: 'assets:remove',
     restore: 'assets:restore',
     emptyTrash: 'assets:empty-trash',

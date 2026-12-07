@@ -1,7 +1,7 @@
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { z } from 'zod'
 import { IPC } from '@shared/constants/ipc'
-import { assetQuerySchema, createFolderSchema, createTagSchema, folderAssetSchema, idSchema, importPathsSchema, moveFolderAssetsSchema, renameFolderSchema, setFavoriteSchema, tagAssetSchema } from '@shared/schemas/ipc'
+import { assetQuerySchema, createFolderSchema, createTagSchema, folderAssetSchema, idSchema, importPathsSchema, moveFolderAssetsSchema, renameAssetSchema, renameFolderSchema, setFavoriteSchema, setRatingSchema, tagAssetSchema } from '@shared/schemas/ipc'
 import type { AppPreferences, DesktopAction, LibraryChangeEvent, LibraryChangeKind } from '@shared/types/domain'
 import type { AssetImporter } from '../services/assets/AssetImporter'
 import type { AssetRepository } from '../database/repositories/AssetRepository'
@@ -139,6 +139,16 @@ export function registerIpc(dependencies: IpcDependencies): void {
     const affectedCount = dependencies.assets.setFavorite(assetIds, favorite)
     emitChange('asset:updated', assetIds)
     return affectedCount
+  })
+  handle(IPC.assets.setRating, setRatingSchema, ({ assetIds, rating }) => {
+    const affectedCount = dependencies.assets.setRating(assetIds, rating)
+    emitChange('asset:updated', assetIds)
+    return affectedCount
+  })
+  handle(IPC.assets.rename, renameAssetSchema, ({ id, filename }) => {
+    const asset = dependencies.assets.rename(id, filename)
+    emitChange('asset:updated', [id])
+    return asset
   })
   handle(IPC.assets.remove, idListSchema, (ids) => { dependencies.assets.softDelete(ids); emitChange('asset:deleted', ids) })
   handle(IPC.assets.restore, idListSchema, (ids) => { dependencies.assets.restore(ids); emitChange('asset:restored', ids) })

@@ -17,6 +17,7 @@ import { VisualIndexSetupDialog } from './features/similarity/VisualIndexSetupDi
 import { useDuplicateStore } from './stores/useDuplicateStore'
 import { useMuseAgentStore } from './stores/useMuseAgentStore'
 import { MuseAssistantPanel } from './features/agent/MuseAssistantPanel'
+import { createAgentContextSync } from './features/agent/agentContextSync'
 import type { WebCollectorPairingRequest } from '@shared/types/domain'
 import { NoticeToast } from './components/NoticeToast'
 import { showNotice } from './stores/useNoticeStore'
@@ -31,6 +32,7 @@ export function App(): React.JSX.Element {
   const [sidebarWidth, setSidebarWidth] = useState(243)
   const [inspectorWidth, setInspectorWidth] = useState(402)
   const [pairing, setPairing] = useState<WebCollectorPairingRequest | null>(null)
+  const [subscribeAgentContext] = useState(() => createAgentContextSync(museApi.agent.updateContext))
 
   useEffect(() => { void initialize() }, [initialize])
   useEffect(() => { void useAIStore.getState().initialize() }, [])
@@ -113,23 +115,7 @@ export function App(): React.JSX.Element {
     if (action.type === 'agent-similar-results') store.enterSimilarity(action.result)
     if (action.type === 'web-asset-collected') showNotice(action.status === 'saved' ? `已从 ${action.domain} 保存到 Muse` : action.status === 'already_collected' ? '图片已存在，来源信息无需更新' : '图片已存在，已添加新的网页来源', 'success')
   }), [])
-  useEffect(() => {
-    const update = (): void => {
-      const assets = useAssetStore.getState(), duplicate = useDuplicateStore.getState()
-      let currentViewType: 'library' | 'folder' | 'smart-collection' | 'search' | 'similar' | 'duplicates' = 'library'
-      let currentViewId: string | null = null
-      if (duplicate.open) currentViewType = 'duplicates'
-      else if (assets.similarity) { currentViewType = 'similar'; currentViewId = assets.similarity.source.id }
-      else if (assets.agentResultTitle || assets.query.search || assets.query.naturalSearch) currentViewType = 'search'
-      else if (assets.query.smartCollectionId) { currentViewType = 'smart-collection'; currentViewId = assets.query.smartCollectionId }
-      else if (assets.query.folderId) { currentViewType = 'folder'; currentViewId = assets.query.folderId }
-      void museApi.agent.updateContext({ currentViewType, currentViewId, selectionCount: assets.selectedIds.size, selectedAssetIds: [...assets.selectedIds], focusedAssetId: assets.focusedId })
-    }
-    update()
-    const unsubscribeAssets = useAssetStore.subscribe(update)
-    const unsubscribeDuplicates = useDuplicateStore.subscribe(update)
-    return () => { unsubscribeAssets(); unsubscribeDuplicates() }
-  }, [])
+  useEffect(subscribeAgentContext, [subscribeAgentContext])
   useEffect(() => registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [])
   useEffect(() => {
     const onKeyDown = (event: KeyboardEvent): void => {
@@ -155,12 +141,16 @@ export function App(): React.JSX.Element {
         event.preventDefault()
         if (!store.query.deleted) void store.removeSelected()
       }
-      if (event.key === ' ') { event.preventDefault(); store.setPreviewOpen(!store.previewOpen) }
+      if (event.key === ' ' && !(target instanceof Element && target.closest('button:not(.asset-card)'))) {
+        event.preventDefault()
+        if (!event.repeat) store.setPreviewOpen(true)
+      }
       if (event.key === 'Escape') store.clearSelection()
       if (event.key === 'ArrowLeft') store.moveFocus(-1)
       if (event.key === 'ArrowRight') store.moveFocus(1)
-      if (event.key === 'ArrowUp') store.moveFocus(-4)
-      if (event.key === 'ArrowDown') store.moveFocus(4)
+      const step = Math.max(1, store.galleryColumnCount)
+      if (event.key === 'ArrowUp') store.moveFocus(-step)
+      if (event.key === 'ArrowDown') store.moveFocus(step)
     }
     window.addEventListener('keydown', onKeyDown)
     return () => window.removeEventListener('keydown', onKeyDown)

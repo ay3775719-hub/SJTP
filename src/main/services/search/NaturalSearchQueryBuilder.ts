@@ -1,6 +1,7 @@
 import type { SQLInputValue } from 'node:sqlite'
 import type { NaturalSearchCondition, NaturalSearchExpression, SmartCollectionRule } from '@shared/types/domain'
 import { COLOR_BUCKETS, type ColorBucket } from '@shared/constants/colorBuckets'
+import { buildColorBucketPredicate } from '../../database/colorBucketSql'
 import { SmartCollectionQueryBuilder, type SqlPredicate } from '../smartCollections/SmartCollectionQueryBuilder'
 
 export class NaturalSearchQueryBuilder {
@@ -37,7 +38,7 @@ export class NaturalSearchQueryBuilder {
         OR EXISTS (SELECT 1 FROM asset_tags nsat JOIN tags nst ON nst.id=nsat.tag_id WHERE nsat.asset_id=a.id AND nst.name LIKE @${key} ESCAPE '\\')
         OR EXISTS (SELECT 1 FROM asset_folders nsaf JOIN folders nsf ON nsf.id=nsaf.folder_id WHERE nsaf.asset_id=a.id AND nsf.name LIKE @${key} ESCAPE '\\'))`
     }
-    if (condition.field === 'color') return this.localColor(condition.value as ColorBucket, index, params)
+    if (condition.field === 'color') return buildColorBucketPredicate(condition.value as ColorBucket, `ns${index}_color`, params)
     const rule = toSmartRule(condition, index)
     const built = this.smart.build({ name: 'search', matchMode: 'all', rules: [rule] })
     let sql = built.sql
@@ -47,35 +48,6 @@ export class NaturalSearchQueryBuilder {
       params[next] = built.params[key]!
     }
     return sql
-  }
-
-  /** Search uses perceptual color buckets, while Smart Collections retain their
-   * existing Delta-E rule semantics. A 2% palette share is enough for content
-   * recall, but still rejects tiny incidental pixels. */
-  private localColor(bucket: ColorBucket, index: number, params: Record<string, SQLInputValue>): string {
-    const prefix = `ns${index}_color`
-    const common = `COALESCE(nsc.ratio,nsc.population,0)>=@${prefix}_ratio`
-    params[`${prefix}_ratio`] = 0.02
-    const hueRanges: Partial<Record<ColorBucket, [number, number] | 'red'>> = {
-      red: 'red', orange: [15, 45], yellow: [45, 70], green: [70, 165], cyan: [165, 195],
-      blue: [195, 255], purple: [255, 300], pink: [300, 345], brown: [15, 50]
-    }
-    const range = hueRanges[bucket]
-    if (range) {
-      params[`${prefix}_sat`] = bucket === 'brown' ? 0.12 : 0.08
-      params[`${prefix}_light_min`] = bucket === 'brown' ? 0.08 : 0.08
-      params[`${prefix}_light_max`] = bucket === 'brown' ? 0.65 : 0.93
-      const hue = range === 'red'
-        ? `(nsc.hue<=15 OR nsc.hue>=345)`
-        : `nsc.hue BETWEEN ${range[0]} AND ${range[1]}`
-      return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common}
-        AND nsc.saturation>=@${prefix}_sat AND nsc.lightness BETWEEN @${prefix}_light_min AND @${prefix}_light_max AND ${hue})`
-    }
-    if (bucket === 'black') return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common} AND nsc.lightness<=0.16)`
-    if (bucket === 'white') return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common} AND nsc.lightness>=0.88 AND nsc.saturation<=0.18)`
-    if (bucket === 'gray') return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common} AND nsc.saturation<=0.12 AND nsc.lightness BETWEEN 0.16 AND 0.88)`
-    if (bucket === 'warm-neutral') return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common} AND nsc.hue BETWEEN 15 AND 70 AND nsc.saturation BETWEEN 0.04 AND 0.28 AND nsc.lightness BETWEEN 0.28 AND 0.9)`
-    return `EXISTS (SELECT 1 FROM asset_colors nsc WHERE nsc.asset_id=a.id AND ${common} AND nsc.hue BETWEEN 165 AND 255 AND nsc.saturation BETWEEN 0.04 AND 0.28 AND nsc.lightness BETWEEN 0.28 AND 0.9)`
   }
 }
 

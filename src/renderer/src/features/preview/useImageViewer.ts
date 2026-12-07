@@ -13,7 +13,6 @@ export function useImageViewer(assetId: string): {
   image: Size
   canPan: boolean
   dragging: boolean
-  spacePressed: boolean
   setImageSize(size: Size): void
   zoomIn(): void
   zoomOut(): void
@@ -30,7 +29,6 @@ export function useImageViewer(assetId: string): {
   const viewportSizeRef = useRef(viewport)
   const imageSizeRef = useRef(image)
   const [dragging, setDragging] = useState(false)
-  const [spacePressed, setSpacePressed] = useState(false)
   const panRef = useRef<{ pointerId: number; start: Point; origin: Point } | null>(null)
 
   const commit = useCallback((next: ViewerTransform): void => {
@@ -111,16 +109,6 @@ export function useImageViewer(assetId: string): {
     return () => element.removeEventListener('wheel', onWheel)
   }, [zoomAtPoint])
 
-  useEffect(() => {
-    const down = (event: KeyboardEvent): void => { if (event.code === 'Space') { event.preventDefault(); setSpacePressed(true) } }
-    const up = (event: KeyboardEvent): void => { if (event.code === 'Space') setSpacePressed(false) }
-    const blur = (): void => setSpacePressed(false)
-    window.addEventListener('keydown', down)
-    window.addEventListener('keyup', up)
-    window.addEventListener('blur', blur)
-    return () => { window.removeEventListener('keydown', down); window.removeEventListener('keyup', up); window.removeEventListener('blur', blur) }
-  }, [])
-
   const startPan = useCallback((event: React.PointerEvent<HTMLDivElement>): void => {
     if (event.button !== 0 || imageSizeRef.current.width <= 0) return
     event.preventDefault()
@@ -148,5 +136,5 @@ export function useImageViewer(assetId: string): {
   }, [commit])
 
   const canPan = image.width * transform.scale > viewport.width || image.height * transform.scale > viewport.height
-  return { viewportRef, transform, fitScale, viewport, image, canPan, dragging, spacePressed, setImageSize, zoomIn, zoomOut, fitToWindow, actualSize, toggleActualFit, startPan }
+  return { viewportRef, transform, fitScale, viewport, image, canPan, dragging, setImageSize, zoomIn, zoomOut, fitToWindow, actualSize, toggleActualFit, startPan }
 }

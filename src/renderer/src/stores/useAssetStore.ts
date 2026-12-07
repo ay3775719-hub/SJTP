@@ -38,6 +38,7 @@ interface AssetState {
   agentResultTitle: string | null
   previousGalleryView: PreviousGalleryView | null
   galleryScrollTop: number
+  galleryColumnCount: number
   galleryPositions: Record<string, GalleryPosition>
   navigationRequestId: number
   initialize(): Promise<void>
@@ -57,10 +58,13 @@ interface AssetState {
   movePreviewFocus(delta: number): void
   toggleFavorite(id: string): Promise<void>
   setSelectedFavorite(favorite: boolean): Promise<void>
+  setRating(ids: string[], rating: number): Promise<void>
+  renameAsset(id: string, filename: string): Promise<Asset | null>
   importFromDialog(): Promise<void>
   importPaths(paths: string[]): Promise<void>
   importFromClipboard(): Promise<void>
   removeSelected(): Promise<void>
+  removeAssets(ids: string[]): Promise<void>
   restoreSelected(): Promise<void>
   emptyTrash(): Promise<TrashPurgeResult | null>
   undo(): Promise<void>
@@ -69,9 +73,33 @@ interface AssetState {
   enterAgentSearch(title: string, resultSetId: string): Promise<void>
   exitAgentResult(): void
   setGalleryScrollTop(value: number): void
+  setGalleryColumnCount(count: number): void
 }
 
 const messageFor = (error: unknown): string => error instanceof Error ? error.message.replace(/^[A-Z_]+:\s*/, '') : String(error)
+
+type AssetMetadataPatch = Partial<Pick<Asset, 'favorite' | 'rating' | 'filename'>>
+
+function updateAssetMetadata(state: AssetState, patches: ReadonlyMap<string, AssetMetadataPatch>): Partial<AssetState> {
+  const update = (assets: Asset[]): Asset[] => assets.map((asset) => {
+    const patch = patches.get(asset.id)
+    return patch ? { ...asset, ...patch } : asset
+  })
+  return {
+    assets: update(state.assets),
+    previewContext: state.previewContext && { ...state.previewContext, assets: update(state.previewContext.assets) },
+    previousGalleryView: state.previousGalleryView && { ...state.previousGalleryView, assets: update(state.previousGalleryView.assets) }
+  }
+}
+
+let readPendingGalleryScrollTop: (() => number | undefined) | undefined
+
+export function registerGalleryScrollReader(read: () => number | undefined): () => void {
+  readPendingGalleryScrollTop = read
+  return () => {
+    if (readPendingGalleryScrollTop === read) readPendingGalleryScrollTop = undefined
+  }
+}
 
 export const useAssetStore = create<AssetState>((set, get) => ({
   bootstrap: null,
@@ -89,6 +117,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   previewContext: null,
   undoDeletedIds: [],
   similarity: null, agentResultTitle: null, previousGalleryView: null, galleryScrollTop: 0,
+  galleryColumnCount: 4,
   galleryPositions: {}, navigationRequestId: 0,
 
   initialize: async () => {
@@ -157,7 +186,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       const focusedStillExists = items.some((asset) => asset.id === current.focusedId)
       const itemIds = new Set(items.map(asset => asset.id))
       const selected = new Set([...current.selectedIds].filter(id => itemIds.has(id)))
-      set({ bootstrap, query, assets: items, total: page.total, nextCursor: page.nextCursor, ...(focusedStillExists ? { selectedIds: selected } : { focusedId: null, selectedIds: new Set<string>(), anchorId: null, previewOpen: false }) })
+      set({
+        bootstrap, query, assets: items, total: page.total, nextCursor: page.nextCursor,
+        ...(focusedStillExists ? { selectedIds: selected } : {
+          focusedId: null, selectedIds: new Set<string>(), anchorId: null,
+          previewOpen: current.previewOpen && current.previewContext !== null
+        })
+      })
     } catch (error) { set({ error: messageFor(error) }) }
   },
 
@@ -166,7 +201,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     const query = { ...(nextQuery ?? previous.query), cursor: undefined }
     const galleryPositions = { ...previous.galleryPositions }
     if (!previous.loading && !previous.similarity && !previous.agentResultTitle) {
-      galleryPositions[galleryViewKey(previous.query)] = { loadedCount: previous.assets.length, scrollTop: previous.galleryScrollTop, focusedId: previous.focusedId, anchorId: previous.anchorId, selectedIds: [...previous.selectedIds] }
+      galleryPositions[galleryViewKey(previous.query)] = { loadedCount: previous.assets.length, scrollTop: readPendingGalleryScrollTop?.() ?? previous.galleryScrollTop, focusedId: previous.focusedId, anchorId: previous.anchorId, selectedIds: [...previous.selectedIds] }
     }
     const position = galleryPositions[galleryViewKey(query)]
     const navigationRequestId = previous.navigationRequestId + 1
@@ -184,7 +219,10 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       if (get().navigationRequestId !== navigationRequestId) return
       const ids = new Set(items.map(asset => asset.id))
       const effectiveQuery = page.resultSetId ? { ...query, searchResultSetId: page.resultSetId } : query
-      set({ assets: items, total: page.total, nextCursor: page.nextCursor, loading: false, query: effectiveQuery, similarity: null, agentResultTitle: null, previousGalleryView: null,
+      const staysInAgentResult = previous.agentResultTitle && query.searchResultSetId === previous.query.searchResultSetId
+      set({ assets: items, total: page.total, nextCursor: page.nextCursor, loading: false, query: effectiveQuery, similarity: null,
+        agentResultTitle: staysInAgentResult ? previous.agentResultTitle : null,
+        previousGalleryView: staysInAgentResult ? previous.previousGalleryView : null,
         galleryScrollTop: position?.scrollTop ?? 0,
         focusedId: position?.focusedId && ids.has(position.focusedId) ? position.focusedId : null,
         selectedIds: new Set(position?.selectedIds.filter(id => ids.has(id)) ?? []),
@@ -258,8 +296,10 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       : { focusedId: next.id, selectedIds: new Set([next.id]), anchorId: next.id }
   }),
   toggleFavorite: async (id) => {
-    try { await museApi.assets.toggleFavorite(id) }
-    catch (error) { set({ error: messageFor(error) }) }
+    try {
+      const asset = await museApi.assets.toggleFavorite(id)
+      set((state) => updateAssetMetadata(state, new Map([[id, { favorite: asset.favorite }]])))
+    } catch (error) { showNotice('收藏操作失败', 'error', messageFor(error)) }
   },
   setSelectedFavorite: async (favorite) => {
     const ids = [...get().selectedIds]
@@ -268,6 +308,36 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       const affectedCount = await museApi.assets.setFavorite(ids, favorite)
       showNotice(favorite ? `已收藏 ${affectedCount} 项素材` : `已取消收藏 ${affectedCount} 项素材`, 'success')
     } catch (error) { showNotice('收藏操作失败', 'error', messageFor(error)) }
+  },
+  setRating: async (ids, rating) => {
+    const assetIds = [...new Set(ids)]
+    if (!assetIds.length) return
+    try {
+      const affectedCount = await museApi.assets.setRating(assetIds, rating)
+      if (!affectedCount) return
+      const patches = new Map<string, AssetMetadataPatch>()
+      if (affectedCount === assetIds.length) {
+        for (const id of assetIds) patches.set(id, { rating })
+      } else {
+        const { assets, previewContext, previousGalleryView } = get()
+        const visibleIds = new Set([...assets, ...(previewContext?.assets ?? []), ...(previousGalleryView?.assets ?? [])].map((asset) => asset.id))
+        const updated = await Promise.all(assetIds.filter((id) => visibleIds.has(id)).map((id) => museApi.assets.get(id)))
+        for (const asset of updated) {
+          if (asset) patches.set(asset.id, { rating: asset.rating })
+        }
+      }
+      set((state) => updateAssetMetadata(state, patches))
+    } catch (error) { showNotice('评分失败', 'error', messageFor(error)) }
+  },
+  renameAsset: async (id, filename) => {
+    try {
+      const asset = await museApi.assets.rename(id, filename)
+      set((state) => updateAssetMetadata(state, new Map([[id, { filename: asset.filename }]])))
+      return asset
+    } catch (error) {
+      showNotice('重命名失败', 'error', messageFor(error))
+      return null
+    }
   },
   importFromDialog: async () => {
     set({ importing: true, error: null })
@@ -297,17 +367,19 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     } catch (error) { showNotice('粘贴导入失败', 'error', messageFor(error)) }
     finally { set({ importing: false }) }
   },
-  removeSelected: async () => {
-    const ids = [...get().selectedIds]
+  removeSelected: () => get().removeAssets([...get().selectedIds]),
+  removeAssets: async (ids) => {
     if (!ids.length) return
     try {
       await museApi.assets.remove(ids); set({ undoDeletedIds: ids })
       useNoticeStore.getState().show({
         message: `已将 ${ids.length} 项素材移到回收站`, tone: 'success', actionLabel: '撤销',
         action: async () => {
-          await museApi.assets.restore(ids)
-          set({ undoDeletedIds: [] })
-          showNotice('素材已恢复', 'success')
+          try {
+            await museApi.assets.restore(ids)
+            if (get().undoDeletedIds === ids) set({ undoDeletedIds: [] })
+            showNotice('素材已恢复', 'success')
+          } catch (error) { showNotice('恢复失败', 'error', messageFor(error)) }
         }
       })
     }
@@ -339,7 +411,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     catch (error) { set({ error: messageFor(error) }) }
   },
   enterSimilarity: (result) => set((state) => {
-    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: state.galleryScrollTop }
+    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
     const scores = Object.fromEntries(result.results.map((item) => [item.asset.id, item.score]))
     const tiers = Object.fromEntries(result.results.map((item) => [item.asset.id, item.tier])) as SimilarityView['tiers']
     const assets = result.results.map((item) => item.asset), focusedId = assets[0]?.id ?? null
@@ -352,7 +424,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   }),
   enterAgentSearch: async (title, resultSetId) => {
     const state = get()
-    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: state.galleryScrollTop }
+    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
     set({ loading: true, error: null })
     try {
       const query: AssetQuery = { searchResultSetId: resultSetId, sort: 'imported-desc', limit: 160 }
@@ -366,7 +438,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     const { scrollTop, ...view } = state.previousGalleryView
     return { ...view, galleryScrollTop: scrollTop, agentResultTitle: null, similarity: null, previousGalleryView: null }
   }),
-  setGalleryScrollTop: (galleryScrollTop) => set({ galleryScrollTop })
+  setGalleryScrollTop: (galleryScrollTop) => set({ galleryScrollTop }),
+  setGalleryColumnCount: (count) => {
+    if (!Number.isFinite(count)) return
+    const galleryColumnCount = Math.max(1, Math.trunc(count))
+    if (get().galleryColumnCount === galleryColumnCount) return
+    set({ galleryColumnCount })
+  }
 }))
 
 function showImportResult(result: { imported: Asset[]; duplicateIds: string[]; failures: Array<{ path: string; message: string }> }): void {

@@ -1,7 +1,7 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FileImage, Star } from '@phosphor-icons/react'
 import type { Asset } from '@shared/types/domain'
-import { useAssetStore } from '../../stores/useAssetStore'
+import { registerGalleryScrollReader, useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { useSmartCollectionEditorStore } from '../smartCollections/useSmartCollectionEditorStore'
 
@@ -54,20 +54,64 @@ export function VirtualizedMasonry(): React.JSX.Element {
   const importFromDialog = useAssetStore((state) => state.importFromDialog)
   const importPaths = useAssetStore((state) => state.importPaths)
   const query = useAssetStore((state) => state.query)
+  const setQuery = useAssetStore((state) => state.setQuery)
+  const hasFilters = Boolean(query.formats?.length || query.minRating || query.colorBuckets?.length)
   const similarity = useAssetStore((state) => state.similarity)
+  const similaritySourceId = similarity?.source.id
   const setGalleryScrollTop = useAssetStore((state) => state.setGalleryScrollTop)
+  const setGalleryColumnCount = useAssetStore((state) => state.setGalleryColumnCount)
   const loadMore = useAssetStore((state) => state.loadMore)
   const containerRef = useRef<HTMLDivElement>(null)
   const { width, height } = useElementSize(containerRef)
   const [scrollTop, setScrollTop] = useState(0)
   const [dragging, setDragging] = useState(false)
+  const latestScrollTop = useRef<number | undefined>(undefined)
+  const scrollFrame = useRef<number | undefined>(undefined)
+
+  const readPendingScrollTop = useCallback((): number | undefined => {
+    const state = useAssetStore.getState()
+    if (loading || state.loading || state.query !== query || state.similarity?.source.id !== similaritySourceId) return undefined
+    return latestScrollTop.current
+  }, [loading, query, similaritySourceId])
+
+  useLayoutEffect(() => {
+    // Navigation can save the current view before the next animation frame.
+    const unregister = registerGalleryScrollReader(readPendingScrollTop)
+    return () => {
+      unregister()
+      if (scrollFrame.current !== undefined) cancelAnimationFrame(scrollFrame.current)
+      scrollFrame.current = undefined
+      const pending = readPendingScrollTop()
+      latestScrollTop.current = undefined
+      if (pending !== undefined && pending !== useAssetStore.getState().galleryScrollTop) setGalleryScrollTop(pending)
+    }
+  }, [readPendingScrollTop, setGalleryScrollTop])
 
   useLayoutEffect(() => {
     const element = containerRef.current
     if (!element || loading) return
-    element.scrollTop = useAssetStore.getState().galleryScrollTop
+    const pending = readPendingScrollTop()
+    element.scrollTop = pending ?? useAssetStore.getState().galleryScrollTop
+    if (pending !== undefined) latestScrollTop.current = element.scrollTop
     setScrollTop(element.scrollTop)
-  }, [query, similarity?.source.id, loading, width, height])
+  }, [readPendingScrollTop, loading, width, height])
+
+  const onScroll = (event: React.UIEvent<HTMLDivElement>): void => {
+    if (loading) return
+    const element = event.currentTarget
+    latestScrollTop.current = element.scrollTop
+    if (scrollFrame.current === undefined) {
+      scrollFrame.current = requestAnimationFrame(() => {
+        scrollFrame.current = undefined
+        const pending = readPendingScrollTop()
+        latestScrollTop.current = undefined
+        if (pending === undefined) return
+        setScrollTop(pending)
+        if (pending !== useAssetStore.getState().galleryScrollTop) setGalleryScrollTop(pending)
+      })
+    }
+    if (element.scrollHeight - element.scrollTop - element.clientHeight < 900) void loadMore()
+  }
 
   const layout = useMemo(() => {
     const gap = 8, contentWidth = Math.max(1, width - 40), desiredWidth = 155 + zoom * 80
@@ -80,12 +124,13 @@ export function VirtualizedMasonry(): React.JSX.Element {
         return { left: column * (cardWidth + gap), top: row * (cardHeight + gap), width: cardWidth, height: cardHeight }
       })
       const rowCount = Math.ceil(assets.length / columnCount)
-      return { positions, totalHeight: rowCount ? rowCount * cardHeight + (rowCount - 1) * gap : 0 }
+      return { positions, columnCount, totalHeight: rowCount ? rowCount * cardHeight + (rowCount - 1) * gap : 0 }
     }
     const columns = new Array<number>(columnCount).fill(0)
     const positions = assets.map((asset) => { const column = columns.indexOf(Math.min(...columns)); const cardHeight = cardWidth * (asset.height / Math.max(asset.width, 1)); const position = { left: column * (cardWidth + gap), top: columns[column] ?? 0, width: cardWidth, height: cardHeight }; columns[column] = position.top + position.height + gap; return position })
-    return { positions, totalHeight: Math.max(0, ...columns) - gap }
+    return { positions, columnCount, totalHeight: Math.max(0, ...columns) - gap }
   }, [assets, viewMode, width, zoom])
+  useEffect(() => setGalleryColumnCount(layout.columnCount), [layout.columnCount, setGalleryColumnCount])
   const visible: React.JSX.Element[] = []
   const bottom = scrollTop + height + 700
   for (const [index, position] of layout.positions.entries()) {
@@ -99,13 +144,32 @@ export function VirtualizedMasonry(): React.JSX.Element {
   const getDroppedPaths = (files: FileList): string[] => Array.from(files).map((file) => museApi.files.getPath(file)).filter(Boolean)
 
   return (
-    <div ref={containerRef} className="gallery-scroll" onScroll={(event) => { if (loading) return; setScrollTop(event.currentTarget.scrollTop); setGalleryScrollTop(event.currentTarget.scrollTop); if (event.currentTarget.scrollHeight - event.currentTarget.scrollTop - event.currentTarget.clientHeight < 900) void loadMore() }}
+    <div ref={containerRef} className="gallery-scroll" onScroll={onScroll}
       onDragEnter={(event) => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); setDragging(true) } }}
       onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}
       onDrop={(event) => { event.preventDefault(); setDragging(false); void importPaths(getDroppedPaths(event.dataTransfer.files)) }}>
       {loading && assets.length === 0 && <div className="gallery-state">正在读取 Library…</div>}
-      {!loading && assets.length === 0 && (similarity ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>暂时没有可比较的图片</h2><p>视觉索引会在本机后台建立；完成更多素材后结果会自动变得更完整。</p></div> : query.naturalSearch ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有找到符合这些条件的素材</h2><p>可以移除上方某个条件后重新查看；Muse 不会擅自把 AND 改成 OR。</p></div> : query.smartCollectionId ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有符合当前规则的素材</h2><p>智能集合会随着 Library 数据变化自动更新。</p><button onClick={() => { const id = query.smartCollectionId; if (id) useSmartCollectionEditorStore.getState().openEdit(id) }}>编辑规则</button></div> : query.search ? <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>没有找到相关素材</h2><p>普通搜索会匹配文件名、标签、文件夹和已有 AI 索引。</p></div> : <div className="empty-library"><div className="empty-icon"><FileImage size={28} /></div><h2>你的素材库还是空的</h2><p>拖入图片开始建立你的视觉素材库</p><button onClick={() => void importFromDialog()}>导入图片</button></div>)}
+      {!loading && assets.length === 0 && <div className="empty-library">
+        <div className="empty-icon"><FileImage size={28} /></div>
+        {similarity ? <>
+          <h2>暂时没有可比较的图片</h2><p>视觉索引会在本机后台建立；完成更多素材后结果会自动变得更完整。</p>
+        </> : hasFilters ? <>
+          <h2>没有符合当前筛选条件的素材</h2>
+          <button type="button" onClick={() => void setQuery({ formats: undefined, minRating: undefined, colorBuckets: undefined })}>清除筛选</button>
+        </> : query.naturalSearch ? <>
+          <h2>没有找到符合这些条件的素材</h2><p>可以移除上方某个条件后重新查看；Muse 不会擅自把 AND 改成 OR。</p>
+        </> : query.smartCollectionId ? <>
+          <h2>没有符合当前规则的素材</h2><p>智能集合会随着 Library 数据变化自动更新。</p>
+          <button onClick={() => { const id = query.smartCollectionId; if (id) useSmartCollectionEditorStore.getState().openEdit(id) }}>编辑规则</button>
+        </> : query.search ? <>
+          <h2>没有找到相关素材</h2><p>普通搜索会匹配文件名、标签、文件夹和已有 AI 索引。</p>
+        </> : query.unclassified ? <>
+          <h2>所有素材都已归类</h2><p>尚未加入任何文件夹的素材会显示在这里。</p>
+        </> : <>
+          <h2>你的素材库还是空的</h2><p>拖入图片开始建立你的视觉素材库</p><button onClick={() => void importFromDialog()}>导入图片</button>
+        </>}
+      </div>}
       {similarity && similarity.pendingCount > 0 && <div className="similarity-index-notice">另有 {similarity.pendingCount} 张素材正在建立本地视觉索引</div>}
       <div className="masonry-stage" style={{ height: layout.totalHeight }}>{visible}</div>
       {(dragging || importing) && <div className="drop-overlay"><div><FileImage size={32} /><strong>{importing ? '正在导入并生成缩略图…' : '释放以导入到 Muse'}</strong><span>{importing ? '请保持 Muse 打开' : '支持 JPG、PNG、WEBP、GIF'}</span></div></div>}

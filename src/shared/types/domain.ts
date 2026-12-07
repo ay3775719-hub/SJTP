@@ -1,3 +1,5 @@
+import type { ColorBucket } from '../constants/colorBuckets'
+
 export type AssetSource = 'local' | 'url' | 'browser_extension' | 'clipboard' | 'screenshot'
 export type TagSource = 'manual' | 'ai' | 'system'
 export type ThumbnailSize = 'small' | 'medium' | 'large'
@@ -490,12 +492,14 @@ export interface AssetQuery {
   /** Ephemeral, Muse-owned ranked result set. Never place full asset ids in an agent thread. */
   searchResultSetId?: string
   folderId?: string
+  unclassified?: boolean
   tagIds?: string[]
   favorite?: boolean
   deleted?: boolean
   recent?: 'added' | 'opened'
   smartCollectionId?: string
   formats?: string[]
+  colorBuckets?: ColorBucket[]
   minRating?: number
   sourceDomains?: string[]
   sourceTypes?: Array<'web'>
@@ -530,6 +534,7 @@ export interface SearchResultSetSummary {
 
 export interface LibraryStats {
   total: number
+  unclassified: number
   recentlyAdded: number
   recentlyOpened: number
   favorites: number

@@ -12,8 +12,11 @@ import { SmartCollectionService } from '../services/smartCollections/SmartCollec
 import { NaturalSearchRepository } from './repositories/NaturalSearchRepository'
 import { NaturalLanguageSearchService, shouldUseNaturalLanguageParser } from '../services/search/NaturalLanguageSearchService'
 import { SearchEntityResolver } from '../services/search/SearchEntityResolver'
+import { HybridSearchService } from '../services/search/HybridSearchService'
+import type { LocalSemanticSearchService } from '../services/search/LocalSemanticSearchService'
 import type { CodexAppServerManager } from '../services/ai/codex/CodexAppServerManager'
 import type { NaturalSearchExpression, NaturalSearchIntent } from '@shared/types/domain'
+import { COLOR_BUCKETS, type ColorBucket } from '@shared/constants/colorBuckets'
 import { rgbToLab } from '../services/thumbnails/PaletteService'
 
 describe('Muse natural language search v1', () => {
@@ -92,14 +95,72 @@ describe('Muse natural language search v1', () => {
     expect(samples).toHaveLength(30)
     expect(samples.every((sample) => JSON.stringify(sample).length < 500)).toBe(true)
   })
+
+  it('reapplies ratings and trash status to ranked results before paginating', async () => {
+    root = await mkdtemp(join(tmpdir(), 'muse-search-ratings-'))
+    database = new DatabaseService(join(root, 'muse.db'))
+    const { service, assets } = services(database, undefined, { search: async () => ({ matches: [], indexed: 0 }) } as unknown as LocalSemanticSearchService)
+    for (const name of ['sample-first', 'sample-second', 'sample-third']) {
+      insertAsset(database.db, name, 'backpack', 'outdoor', 'product_photography', false, '#58A66C', 'portrait')
+    }
+    assets.setRating(['asset-sample-second'], 4)
+    assets.setRating(['asset-sample-third'], 5)
+
+    const firstPage = await service.listHybridAssets({ search: 'sample', minRating: 4, limit: 1 })
+    expect(firstPage).toMatchObject({ total: 2, nextCursor: '1' })
+    const searchResultSetId = firstPage.resultSetId!
+    const secondPage = await service.listHybridAssets({ searchResultSetId, minRating: 4, cursor: '1', limit: 1 })
+    expect(secondPage.items[0]?.id).not.toBe(firstPage.items[0]?.id)
+    expect((await service.listHybridAssets({ searchResultSetId })).total).toBe(3)
+
+    assets.setRating(['asset-sample-first'], 5)
+    assets.softDelete(['asset-sample-third'])
+    const refreshed = await service.listHybridAssets({ searchResultSetId, minRating: 5 })
+    expect(refreshed.items.map(({ id }) => id)).toEqual(['asset-sample-first'])
+    expect(refreshed.total).toBe(1)
+  })
+
+  it('shares palette matching with natural search and reapplies color and folder filters to ranked results', async () => {
+    root = await mkdtemp(join(tmpdir(), 'muse-search-palette-'))
+    database = new DatabaseService(join(root, 'muse.db'))
+    const { service, assets, folders } = services(database, undefined, { search: async () => ({ matches: [], indexed: 0 }) } as unknown as LocalSemanticSearchService)
+    const folder = folders.create('项目')
+    insertAsset(database.db, 'sample-green', 'backpack', 'outdoor', 'product_photography', false, '#58A66C', 'portrait')
+    insertAsset(database.db, 'sample-blue', 'backpack', 'outdoor', 'product_photography', false, '#5579BD', 'portrait', folder.id)
+    insertAsset(database.db, 'sample-white', 'backpack', 'outdoor', 'product_photography', false, '#F2F2F0', 'portrait')
+    insertAsset(database.db, 'sample-trace', 'backpack', 'outdoor', 'product_photography', false, '#58A66C', 'portrait')
+    database.db.prepare('UPDATE asset_colors SET ratio = 0.019 WHERE asset_id = ?').run('asset-sample-trace')
+    database.db.prepare('UPDATE asset_colors SET ratio = NULL, population = 0.02 WHERE asset_id = ?').run('asset-sample-green')
+
+    for (const bucket of Object.keys(COLOR_BUCKETS) as ColorBucket[]) {
+      const paletteIds = assets.list({ colorBuckets: [bucket] }).items.map(({ id }) => id)
+      const naturalIds = service.listAssets({ naturalSearch: color(bucket) }).items.map(({ id }) => id)
+      expect(paletteIds).toEqual(naturalIds)
+    }
+
+    const green = await service.listHybridAssets({ naturalSearch: object('backpack'), colorBuckets: ['green'], unclassified: true })
+    expect(green.items.map(({ id }) => id)).toEqual(['asset-sample-green'])
+    const searchResultSetId = green.resultSetId!
+    expect((await service.listHybridAssets({ searchResultSetId, colorBuckets: ['blue'], unclassified: true })).total).toBe(0)
+    assets.detachFromFolder(['asset-sample-blue'], folder.id)
+    const blue = await service.listHybridAssets({ searchResultSetId, colorBuckets: ['blue'], unclassified: true })
+    expect(blue.items.map(({ id }) => id)).toEqual(['asset-sample-blue'])
+    const both = await service.listHybridAssets({ searchResultSetId, colorBuckets: ['green', 'blue'], limit: 1 })
+    expect(both).toMatchObject({ total: 2, nextCursor: '1' })
+    const cleared = await service.listHybridAssets({ searchResultSetId })
+    expect(cleared.total).toBe(4)
+    expect(cleared.items.map(({ id }) => id)).toEqual(expect.arrayContaining(['asset-sample-white', 'asset-sample-trace']))
+  })
 })
 
-function services(database: DatabaseService, codex?: CodexAppServerManager) {
+function services(database: DatabaseService, codex?: CodexAppServerManager, semantic?: LocalSemanticSearchService) {
   const assets = new AssetRepository(database.db, (path) => path), folders = new FolderRepository(database.db), tags = new TagRepository(database.db)
   const smart = new SmartCollectionService(new SmartCollectionRepository(database.db), assets)
   const fallbackCodex = { listModels: async () => [], runStructuredTextTurn: async () => { throw new Error('offline') } } as unknown as CodexAppServerManager
+  const resolver = new SearchEntityResolver(() => folders.list(), () => tags.list())
+  const hybrid = semantic ? new HybridSearchService(assets, resolver, semantic) : undefined
   const service = new NaturalLanguageSearchService(database.db, new NaturalSearchRepository(database.db), assets, smart,
-    new SearchEntityResolver(() => folders.list(), () => tags.list()), codex ?? fallbackCodex, join(tmpdir(), 'muse-natural-search-workspace'))
+    resolver, codex ?? fallbackCodex, join(tmpdir(), 'muse-natural-search-workspace'), hybrid)
   return { service, assets, folders, tags, smart }
 }
 function count(service: NaturalLanguageSearchService, expression: NaturalSearchExpression): number { return service.listAssets({ naturalSearch: expression }).total }
@@ -119,6 +180,9 @@ function insertAsset(db: DatabaseService['db'], suffix: string, objectKey: strin
   insert.run(nanoid(), id, 'object', objectKey, objectKey, now, now); insert.run(nanoid(), id, 'scene', sceneKey, sceneKey, now, now); insert.run(nanoid(), id, 'style', styleKey, styleKey, now, now)
   const rgb = hex === '#58A66C' ? [88,166,108] : hex === '#5579BD' ? [85,121,189] : [242,242,240]
   const lab = rgbToLab(rgb[0]!, rgb[1]!, rgb[2]!)
-  db.prepare(`INSERT INTO asset_colors(asset_id,position,hex,population,ratio,hue,saturation,lightness,lab_l,lab_a,lab_b) VALUES(?,0,?,.5,.5,120,.4,.5,?,?,?)`).run(id, hex, lab.l, lab.a, lab.b)
+  const [hue, saturation, lightness] = hex === '#58A66C' ? [135, .3, .5] as const
+    : hex === '#5579BD' ? [219, .44, .54] as const : [60, .07, .95] as const
+  db.prepare(`INSERT INTO asset_colors(asset_id,position,hex,population,ratio,hue,saturation,lightness,lab_l,lab_a,lab_b) VALUES(?,0,?,.5,.5,?,?,?,?,?,?)`)
+    .run(id, hex, hue, saturation, lightness, lab.l, lab.a, lab.b)
   if (folderId) db.prepare('INSERT INTO asset_folders(asset_id,folder_id,created_at) VALUES(?,?,?)').run(id, folderId, now)
 }

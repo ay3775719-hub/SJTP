@@ -1,17 +1,80 @@
-import { ArrowLeft, ArrowRight, ClockCounterClockwise, DotsThree, Export, Info, MagnifyingGlass, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
-import { useEffect, useMemo, useState } from 'react'
-import type { AIMetadata, AITermType, AIValue, AssetWebSource, ColorSwatch } from '@shared/types/domain'
+import { ArrowLeft, ArrowRight, ClockCounterClockwise, DotsThree, Export, Info, MagnifyingGlass, PencilSimple, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
+import { useEffect, useState } from 'react'
+import { renameAssetSchema } from '@shared/schemas/ipc'
+import type { AIMetadata, AITermType, AIValue, Asset, AssetWebSource, ColorSwatch } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { WindowControls } from '../../components/WindowControls'
 import { useAIStore } from '../../stores/useAIStore'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
+import { showNotice } from '../../stores/useNoticeStore'
+import { InspectorOrganization } from './InspectorOrganization'
 
 const formatBytes = (bytes: number): string => bytes < 1_000_000 ? `${(bytes / 1000).toFixed(0)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`
 const formatDate = (value: string | null): string => value ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : '—'
 
-function TagChips({ items, onClick }: { items: string[]; onClick?: (value: string) => void }): React.JSX.Element {
-  return <div className="tag-chips">{items.map((item) => <button key={item} onClick={() => onClick?.(item)}>{item}<span>›</span></button>)}</div>
+function AssetFilename({ asset }: { asset: Asset }): React.JSX.Element {
+  const renameAsset = useAssetStore((state) => state.renameAsset)
+  const [draft, setDraft] = useState<string | null>(null)
+
+  const submit = (filename: string, keepEditing: boolean): void => {
+    if (filename.trim() === asset.filename) { setDraft(null); return }
+    const result = renameAssetSchema.safeParse({ id: asset.id, filename })
+    if (!result.success) {
+      const trimmed = filename.trim()
+      const message = !trimmed ? '请输入文件名' : trimmed.length > 255 ? '文件名不能超过 255 个字符' : result.error.issues[0]?.message
+      showNotice('重命名失败', 'error', message)
+      if (!keepEditing) setDraft(null)
+      return
+    }
+    setDraft(null)
+    void renameAsset(asset.id, result.data.filename)
+  }
+
+  const startEditing = (): void => setDraft(asset.filename)
+  return <div className="file-name-editor">
+    {draft === null ? <>
+      <h2 onDoubleClick={startEditing} title={asset.filename}>{asset.filename}</h2>
+      <button type="button" className="file-rename-button" title="重命名" aria-label="重命名" onClick={startEditing}><PencilSimple size={14} /></button>
+    </> : <input
+      aria-label="文件名"
+      autoFocus
+      value={draft}
+      onFocus={(event) => {
+        const input = event.currentTarget
+        const extensionStart = input.value.lastIndexOf('.')
+        input.setSelectionRange(0, extensionStart > 0 ? extensionStart : input.value.length)
+      }}
+      onChange={(event) => setDraft(event.currentTarget.value)}
+      onBlur={(event) => submit(event.currentTarget.value, false)}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return
+        if (event.key === 'Enter' || event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          if (event.key === 'Enter') submit(event.currentTarget.value, true)
+          else setDraft(null)
+        }
+      }}
+    />}
+  </div>
+}
+
+function AssetPalette({ colors }: { colors: ColorSwatch[] }): React.JSX.Element {
+  const copyColor = async (hex: string): Promise<void> => {
+    try {
+      await navigator.clipboard.writeText(hex)
+      showNotice(`已复制颜色 ${hex}`, 'success')
+    } catch (error) { showNotice('复制颜色失败', 'error', error instanceof Error ? error.message : String(error)) }
+  }
+
+  return <section className="inspector-section palette-section">
+    <h3>主色调</h3>
+    <div className="palette">{colors.map((color, index) => {
+      const hex = color.hex.toUpperCase()
+      return <button type="button" key={`${hex}-${index}`} style={{ backgroundColor: color.hex }} title={hex} aria-label={`复制颜色 ${hex}`} onClick={() => void copyColor(hex)} />
+    })}</div>
+  </section>
 }
 
 function PrimaryRow({ label, item, assetId, type }: { label: string; item: AIValue | null; assetId: string; type: Extract<AITermType, 'object' | 'scene' | 'style'> }): React.JSX.Element {
@@ -26,7 +89,7 @@ const providerLabel = (provider: string | null): string => ({
   'openai-compatible': '自定义 API'
 })[provider ?? ''] ?? provider ?? '未知'
 
-function AIAnalysis({ assetId, metadata, colors }: { assetId: string; metadata: AIMetadata | null; colors: ColorSwatch[] }): React.JSX.Element {
+function AIAnalysis({ assetId, metadata }: { assetId: string; metadata: AIMetadata | null }): React.JSX.Element {
   const settings = useAIStore((state) => state.settings)
   const analyze = useAIStore((state) => state.analyze)
   const openSettings = useAIStore((state) => state.openSettings)
@@ -40,7 +103,6 @@ function AIAnalysis({ assetId, metadata, colors }: { assetId: string; metadata: 
     <PrimaryRow label="对象" item={metadata.primaryObject} assetId={assetId} type="object" />
     <PrimaryRow label="场景" item={metadata.primaryScene} assetId={assetId} type="scene" />
     <PrimaryRow label="风格" item={metadata.primaryStyle} assetId={assetId} type="style" />
-    <div className="analysis-row minimal-analysis-row"><span className="analysis-label">颜色</span><div className="minimal-color-row">{colors.slice(0, 6).map((color) => <span key={color.hex} style={{ backgroundColor: color.hex }} title={color.hex} />)}</div></div>
     <div className="minimal-description"><span>描述</span><p>{metadata.description ?? '—'}</p></div>
   </section>
 }
@@ -50,13 +112,12 @@ export function Inspector(): React.JSX.Element {
   const total = useAssetStore((state) => state.total)
   const focusedId = useAssetStore((state) => state.focusedId)
   const moveFocus = useAssetStore((state) => state.moveFocus)
-  const setQuery = useAssetStore((state) => state.setQuery)
   const toggleFavorite = useAssetStore((state) => state.toggleFavorite)
+  const setRating = useAssetStore((state) => state.setRating)
   const removeSelected = useAssetStore((state) => state.removeSelected)
   const restoreSelected = useAssetStore((state) => state.restoreSelected)
   const inTrash = useAssetStore((state) => state.query.deleted === true)
   const setPreviewOpen = useAssetStore((state) => state.setPreviewOpen)
-  const bootstrap = useAssetStore((state) => state.bootstrap)
   const search = useNaturalSearchStore((state) => state.input)
   const setSearch = useNaturalSearchStore((state) => state.setInput)
   const submitSearch = useNaturalSearchStore((state) => state.submit)
@@ -77,7 +138,6 @@ export function Inspector(): React.JSX.Element {
     return museApi.app.onLibraryChanged((event) => { if (event.kind !== 'asset:opened' && (!event.assetIds || event.assetIds.includes(asset.id))) load() })
   }, [asset?.id])
   const index = Math.max(0, assets.findIndex((item) => item.id === focusedId))
-  const folderPath = useMemo(() => asset?.folderIds.map((id) => bootstrap?.folders.find((folder) => folder.id === id)?.name).filter(Boolean).join(' > ') ?? '', [asset, bootstrap])
 
   return (
     <aside className="inspector">
@@ -104,10 +164,23 @@ export function Inspector(): React.JSX.Element {
         <div className="inspector-scroll">
           <div className="inspector-nav"><div><button onClick={() => moveFocus(-1)} aria-label="上一张"><ArrowLeft size={16} /></button><span>{index + 1} / {total.toLocaleString('zh-CN')}</span><button onClick={() => moveFocus(1)} aria-label="下一张"><ArrowRight size={16} /></button></div><div className="inspector-action-buttons"><button title="查看信息" onClick={() => document.getElementById('asset-metadata')?.scrollIntoView({ behavior: 'smooth' })}><Info size={17} /></button><button title="复制图片 (Ctrl+C)" onClick={() => void museApi.desktop.copyAssets([asset.id])}><Export size={17} /></button><button title="更多" onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>{moreOpen && <div className="inspector-more-menu"><button onClick={() => { setPreviewOpen(true); setMoreOpen(false) }}>打开预览</button><button onClick={() => { void museApi.desktop.showItemInFolder(asset.id); setMoreOpen(false) }}>在文件夹中显示</button>{inTrash ? <button onClick={() => { void restoreSelected(); setMoreOpen(false) }}><ClockCounterClockwise size={14} />恢复所选</button> : <button className="danger" onClick={() => { void removeSelected(); setMoreOpen(false) }}><Trash size={14} />移到回收站</button>}</div>}</div></div>
           <button className="inspector-preview" onClick={() => setPreviewOpen(true)} aria-label="打开大图预览"><img src={asset.previewUrl} alt={asset.filename} /></button>
-          <div className="file-title-row"><h2>{asset.filename}</h2><button className={asset.favorite ? 'favorite active' : 'favorite'} onClick={() => void toggleFavorite(asset.id)} aria-label="收藏"><Star size={19} weight={asset.favorite ? 'fill' : 'regular'} /></button></div>
+          <div className="file-title-row"><AssetFilename key={asset.id} asset={asset} /><button className={asset.favorite ? 'favorite active' : 'favorite'} onClick={() => void toggleFavorite(asset.id)} aria-label="收藏"><Star size={19} weight={asset.favorite ? 'fill' : 'regular'} /></button></div>
           <div id="asset-metadata" className="metadata-line"><span>{asset.extension.toUpperCase()}</span><span>{asset.width} × {asset.height}</span><span>{formatBytes(asset.size)}</span></div>
+          <div className="inspector-rating" role="group" aria-label="星级评分">
+            {[1, 2, 3, 4, 5].map((rating) => <button
+              type="button"
+              key={rating}
+              className={rating <= asset.rating ? 'active' : ''}
+              aria-label={`评分 ${rating} 星`}
+              aria-pressed={rating === asset.rating}
+              title={rating === asset.rating ? '清除评分' : `评分 ${rating} 星`}
+              disabled={inTrash}
+              onClick={() => void setRating([asset.id], rating === asset.rating ? 0 : rating)}
+            ><Star size={16} weight={rating <= asset.rating ? 'fill' : 'regular'} /></button>)}
+          </div>
           <section className="inspector-section"><h3>文件信息</h3><p>创建：{formatDate(asset.createdAt)}<br />导入：{formatDate(asset.importedAt)}{asset.lastOpenedAt ? <><br />最近使用：{formatDate(asset.lastOpenedAt)}</> : null}</p></section>
-          <AIAnalysis assetId={asset.id} metadata={asset.ai} colors={asset.colors} />
+          {asset.colors.length > 0 && <AssetPalette colors={asset.colors} />}
+          <AIAnalysis assetId={asset.id} metadata={asset.ai} />
           <section className="inspector-section source-section"><div className="source-heading"><h3>来源</h3>{sources.length > 1 && <span>{sources.length}</span>}</div>
             {sources.length ? (showAllSources ? sources : sources.slice(0, 1)).map((source) => <div className="web-source" key={source.id}>
               <strong>{source.siteName || source.domain}</strong>
@@ -118,7 +191,7 @@ export function Inspector(): React.JSX.Element {
             {sources.length > 1 && <button className="source-toggle" onClick={() => setShowAllSources((value) => !value)}>{showAllSources ? '收起' : '查看全部来源'}</button>}
             {!sources.length && <div><span>{asset.sourceDomain ?? (asset.importSource === 'local' ? '本地文件' : asset.importSource)}</span><span>{formatDate(asset.sourceSavedAt)}</span></div>}
           </section>
-          <section className="inspector-section organization-section"><div className="organization-row"><h3>文件夹</h3><span>{folderPath || '未分类'}</span></div><div className="organization-row tags-row"><h3>标签</h3>{asset.tags.length ? <TagChips items={asset.tags.map((tag) => tag.name)} onClick={(name) => { const tag = bootstrap?.tags.find((item) => item.name === name); if (tag) void setQuery({ tagIds: [tag.id], folderId: undefined, smartCollectionId: undefined, favorite: undefined, recent: undefined, deleted: false }) }} /> : <span className="muted-copy">未添加标签</span>}</div></section>
+          <InspectorOrganization key={asset.id} asset={asset} />
         </div>
       )}
     </aside>

@@ -1,9 +1,26 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
-import type { AIAnalysisStatus, AIMetadata, AITermType, AIValue, Asset, AssetPage, AssetQuery, ColorAnalysis, ColorSwatch, Tag } from '@shared/types/domain'
+import type { AIAnalysisStatus, AIMetadata, AITermType, AIValue, Asset, AssetPage, AssetQuery, ColorAnalysis, ColorSwatch, LibraryStats, Tag } from '@shared/types/domain'
+import { buildColorBucketPredicate } from '../colorBucketSql'
 import { runTransaction } from '../transaction'
 import type { SqlPredicate } from '../../services/smartCollections/SmartCollectionQueryBuilder'
 import { rgbToLab } from '../../services/thumbnails/PaletteService'
 import type { PaletteResult } from '../../services/thumbnails/PaletteService'
+
+const ASSET_AI_JOIN_SQL = 'LEFT JOIN asset_ai_analysis aia ON aia.asset_id = a.id'
+const ASSET_SELECT_SQL = `
+  SELECT a.*, aia.status AS ai_status, aia.provider AS ai_provider, aia.model AS ai_model,
+    aia.schema_version AS ai_schema_version, aia.description AS ai_description,
+    aia.prompt_version AS ai_prompt_version, aia.result_version AS ai_result_version,
+    aia.primary_object, aia.primary_object_label, aia.primary_object_confidence,
+    aia.primary_scene, aia.primary_scene_label, aia.primary_scene_confidence,
+    aia.primary_style, aia.primary_style_label, aia.primary_style_confidence,
+    aia.primary_category, aia.primary_category_label, aia.primary_category_confidence,
+    aia.secondary_category, aia.secondary_category_label, aia.secondary_category_confidence,
+    aia.tertiary_category, aia.tertiary_category_label, aia.tertiary_category_confidence,
+    aia.overall_confidence, aia.started_at AS ai_started_at, aia.analyzed_at,
+    aia.updated_at AS ai_updated_at, aia.error_message AS ai_error_message, aia.retry_count AS ai_retry_count
+  FROM assets a ${ASSET_AI_JOIN_SQL}
+`
 
 interface AssetRow {
   id: string
@@ -150,39 +167,12 @@ export class AssetRepository {
   list(query: AssetQuery = {}): AssetPage { return this.listWithPredicate(query) }
 
   countWithPredicate(predicate: SqlPredicate): number {
-    return (this.db.prepare(`SELECT COUNT(*) AS count FROM assets a LEFT JOIN asset_ai_analysis aia ON aia.asset_id=a.id WHERE a.deleted_at IS NULL AND ${predicate.sql}`).get(predicate.params) as unknown as { count: number }).count
+    return (this.db.prepare(`SELECT COUNT(*) AS count FROM assets a ${ASSET_AI_JOIN_SQL} WHERE a.deleted_at IS NULL AND ${predicate.sql}`).get(predicate.params) as unknown as { count: number }).count
   }
 
   listIdsWithPredicate(query: AssetQuery = {}, predicate?: SqlPredicate): string[] {
-    const where: string[] = [query.deleted ? 'a.deleted_at IS NOT NULL' : 'a.deleted_at IS NULL']
-    const params: Record<string, SQLInputValue> = {}
-    if (predicate) { where.push(predicate.sql); Object.assign(params, predicate.params) }
-    if (query.favorite !== undefined) { where.push('a.favorite=@favorite'); params.favorite = query.favorite ? 1 : 0 }
-    if (query.recent === 'added') where.push("a.imported_at >= datetime('now', '-30 days')")
-    if (query.recent === 'opened') where.push("a.last_opened_at >= datetime('now', '-30 days')")
-    if (query.folderId) { where.push('EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id=a.id AND af.folder_id=@folderId)'); params.folderId = query.folderId }
-    if (query.tagIds?.length) {
-      const placeholders = query.tagIds.map((_, index) => `@tag${index}`)
-      where.push(`EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id=a.id AND at.tag_id IN (${placeholders.join(',')}))`)
-      query.tagIds.forEach((id, index) => { params[`tag${index}`] = id })
-    }
-    if (query.formats?.length) {
-      const placeholders = query.formats.map((_, index) => `@format${index}`)
-      where.push(`a.extension IN (${placeholders.join(',')})`)
-      query.formats.forEach((format, index) => { params[`format${index}`] = format.toLowerCase() })
-    }
-    if (query.minRating !== undefined) { where.push('a.rating >= @minRating'); params.minRating = query.minRating }
-    if (query.sourceDomains?.length) {
-      const placeholders = query.sourceDomains.map((_, index) => `@sourceDomain${index}`)
-      where.push(`(a.source_domain IN (${placeholders.join(',')}) OR EXISTS (SELECT 1 FROM asset_sources aws WHERE aws.asset_id=a.id AND aws.domain IN (${placeholders.join(',')})))`)
-      query.sourceDomains.forEach((domain, index) => { params[`sourceDomain${index}`] = domain.toLocaleLowerCase('en-US').replace(/^www\./, '') })
-    }
-    if (query.sourceTypes?.length) where.push(`EXISTS (SELECT 1 FROM asset_sources aws WHERE aws.asset_id=a.id AND aws.source_type='web')`)
-    if (query.search) {
-      where.push(`(a.filename LIKE @search ESCAPE '\\' OR EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id=at.tag_id WHERE at.asset_id=a.id AND t.name LIKE @search ESCAPE '\\') OR EXISTS (SELECT 1 FROM asset_folders af JOIN folders f ON f.id=af.folder_id WHERE af.asset_id=a.id AND f.name LIKE @search ESCAPE '\\') OR COALESCE(aia.description,'') LIKE @search ESCAPE '\\' OR COALESCE(aia.primary_object_label,'') LIKE @search ESCAPE '\\' OR COALESCE(aia.primary_scene_label,'') LIKE @search ESCAPE '\\' OR COALESCE(aia.primary_style_label,'') LIKE @search ESCAPE '\\')`)
-      params.search = `%${query.search.replace(/[\\%_]/g, '\\$&')}%`
-    }
-    return (this.db.prepare(`SELECT a.id FROM assets a LEFT JOIN asset_ai_analysis aia ON aia.asset_id=a.id WHERE ${where.join(' AND ')}`).all(params) as unknown as Array<{ id: string }>).map((row) => row.id)
+    const { whereSql, params } = this.buildQueryFilter(query, predicate)
+    return (this.db.prepare(`SELECT a.id FROM assets a ${ASSET_AI_JOIN_SQL} WHERE ${whereSql}`).all(params) as unknown as Array<{ id: string }>).map((row) => row.id)
   }
 
   listIdsEligibleForSemantic(query: AssetQuery, field: 'object' | 'scene' | 'style' | 'description' | 'freeText', concepts: string[]): string[] {
@@ -214,14 +204,42 @@ export class AssetRepository {
   listWithPredicate(query: AssetQuery = {}, predicate?: SqlPredicate): AssetPage {
     const limit = Math.min(query.limit ?? 120, 500)
     const offset = Number.parseInt(query.cursor ?? '0', 10) || 0
+    const { whereSql, params } = this.buildQueryFilter(query, predicate, { includeAiTermsInSearch: true })
+    const orderBy: Record<NonNullable<AssetQuery['sort']>, string> = {
+      'imported-desc': 'a.imported_at DESC, a.rowid DESC',
+      'imported-asc': 'a.imported_at ASC, a.rowid ASC',
+      'name-asc': 'a.filename COLLATE NOCASE ASC, a.id ASC',
+      'name-desc': 'a.filename COLLATE NOCASE DESC, a.id DESC',
+      'size-desc': 'a.size DESC, a.id DESC',
+      'width-desc': 'a.width DESC, a.id DESC',
+      'height-desc': 'a.height DESC, a.id DESC'
+    }
+    const rows = this.db.prepare(`
+      ${ASSET_SELECT_SQL}
+      WHERE ${whereSql}
+      ORDER BY ${orderBy[query.sort ?? 'imported-desc']}
+      LIMIT @limit OFFSET @offset
+    `).all({ limit, offset, ...params }) as unknown as AssetRow[]
+    const countParams = Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'limit' && key !== 'offset'))
+    const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM assets a ${ASSET_AI_JOIN_SQL} WHERE ${whereSql}`).get(countParams) as unknown as { count: number }).count
+    const items = this.hydrate(rows)
+    return { items, total, nextCursor: offset + items.length < total ? String(offset + items.length) : null }
+  }
+
+  private buildQueryFilter(
+    query: AssetQuery,
+    predicate?: SqlPredicate,
+    options?: { includeAiTermsInSearch?: boolean }
+  ): { whereSql: string; params: Record<string, SQLInputValue> } {
     const where: string[] = [query.deleted ? 'a.deleted_at IS NOT NULL' : 'a.deleted_at IS NULL']
-    const params: Record<string, SQLInputValue> = { limit, offset }
+    const params: Record<string, SQLInputValue> = {}
     if (predicate) { where.push(predicate.sql); Object.assign(params, predicate.params) }
 
     if (query.favorite !== undefined) { where.push('a.favorite = @favorite'); params.favorite = query.favorite ? 1 : 0 }
     if (query.recent === 'added') where.push("a.imported_at >= datetime('now', '-30 days')")
     if (query.recent === 'opened') where.push("a.last_opened_at >= datetime('now', '-30 days')")
     if (query.folderId) { where.push('EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id AND af.folder_id = @folderId)'); params.folderId = query.folderId }
+    if (query.unclassified === true) where.push('NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)')
     if (query.tagIds?.length) {
       const placeholders = query.tagIds.map((_, index) => `@tag${index}`)
       where.push(`EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND at.tag_id IN (${placeholders.join(',')}))`)
@@ -233,6 +251,10 @@ export class AssetRepository {
       query.formats.forEach((format, index) => { params[`format${index}`] = format.toLowerCase() })
     }
     if (query.minRating !== undefined) { where.push('a.rating >= @minRating'); params.minRating = query.minRating }
+    if (query.colorBuckets?.length) {
+      const clauses = [...new Set(query.colorBuckets)].map((bucket, index) => buildColorBucketPredicate(bucket, `colorBucket${index}`, params))
+      where.push(`(${clauses.join(' OR ')})`)
+    }
     if (query.sourceDomains?.length) {
       const placeholders = query.sourceDomains.map((_, index) => `@sourceDomain${index}`)
       where.push(`(a.source_domain IN (${placeholders.join(',')}) OR EXISTS (SELECT 1 FROM asset_sources aws WHERE aws.asset_id=a.id AND aws.domain IN (${placeholders.join(',')})))`)
@@ -240,84 +262,32 @@ export class AssetRepository {
     }
     if (query.sourceTypes?.length) where.push(`EXISTS (SELECT 1 FROM asset_sources aws WHERE aws.asset_id=a.id AND aws.source_type='web')`)
     if (query.search) {
-      where.push(`(
-        a.filename LIKE @search ESCAPE '\\'
-        OR EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = a.id AND t.name LIKE @search ESCAPE '\\')
-        OR EXISTS (SELECT 1 FROM asset_folders af JOIN folders f ON f.id = af.folder_id WHERE af.asset_id = a.id AND f.name LIKE @search ESCAPE '\\')
-        OR aia.description LIKE @search ESCAPE '\\'
-        OR aia.primary_object_label LIKE @search ESCAPE '\\'
-        OR aia.primary_scene_label LIKE @search ESCAPE '\\'
-        OR aia.primary_style_label LIKE @search ESCAPE '\\'
-        OR EXISTS (SELECT 1 FROM asset_ai_terms ait WHERE ait.asset_id = a.id AND ait.type IN ('object','scene','style') AND (ait.value LIKE @search ESCAPE '\\' OR ait.normalized_value LIKE @search ESCAPE '\\'))
-      )`)
+      const likeSearch = `LIKE @search ESCAPE '\\'`
+      const aiColumns = ['aia.description', 'aia.primary_object_label', 'aia.primary_scene_label', 'aia.primary_style_label']
+      const matches = [
+        `a.filename ${likeSearch}`,
+        `EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = a.id AND t.name ${likeSearch})`,
+        `EXISTS (SELECT 1 FROM asset_folders af JOIN folders f ON f.id = af.folder_id WHERE af.asset_id = a.id AND f.name ${likeSearch})`,
+        ...aiColumns.map((column) => `${options?.includeAiTermsInSearch ? column : `COALESCE(${column}, '')`} ${likeSearch}`)
+      ]
+      if (options?.includeAiTermsInSearch) {
+        matches.push(`EXISTS (SELECT 1 FROM asset_ai_terms ait WHERE ait.asset_id = a.id AND ait.type IN ('object','scene','style') AND (ait.value ${likeSearch} OR ait.normalized_value ${likeSearch}))`)
+      }
+      where.push(`(${matches.join(' OR ')})`)
       params.search = `%${query.search.replace(/[\\%_]/g, '\\$&')}%`
     }
-
-    const orderBy: Record<NonNullable<AssetQuery['sort']>, string> = {
-      'imported-desc': 'a.imported_at DESC, a.rowid DESC',
-      'imported-asc': 'a.imported_at ASC, a.rowid ASC',
-      'name-asc': 'a.filename COLLATE NOCASE ASC, a.id ASC',
-      'name-desc': 'a.filename COLLATE NOCASE DESC, a.id DESC',
-      'size-desc': 'a.size DESC, a.id DESC',
-      'width-desc': 'a.width DESC, a.id DESC',
-      'height-desc': 'a.height DESC, a.id DESC'
-    }
-    const join = 'LEFT JOIN asset_ai_analysis aia ON aia.asset_id = a.id'
-    const whereSql = where.join(' AND ')
-    const rows = this.db.prepare(`
-      SELECT a.*, aia.status AS ai_status, aia.provider AS ai_provider, aia.model AS ai_model,
-        aia.schema_version AS ai_schema_version, aia.description AS ai_description,
-        aia.prompt_version AS ai_prompt_version,
-        aia.result_version AS ai_result_version,aia.primary_object,aia.primary_object_label,aia.primary_object_confidence,
-        aia.primary_scene,aia.primary_scene_label,aia.primary_scene_confidence,aia.primary_style,aia.primary_style_label,aia.primary_style_confidence,
-        aia.primary_category, aia.primary_category_label, aia.primary_category_confidence,
-        aia.secondary_category, aia.secondary_category_label, aia.secondary_category_confidence,
-        aia.tertiary_category, aia.tertiary_category_label, aia.tertiary_category_confidence,
-        aia.overall_confidence, aia.started_at AS ai_started_at, aia.analyzed_at,
-        aia.updated_at AS ai_updated_at, aia.error_message AS ai_error_message, aia.retry_count AS ai_retry_count
-      FROM assets a ${join}
-      WHERE ${whereSql}
-      ORDER BY ${orderBy[query.sort ?? 'imported-desc']}
-      LIMIT @limit OFFSET @offset
-    `).all(params) as unknown as AssetRow[]
-    const countParams = Object.fromEntries(Object.entries(params).filter(([key]) => key !== 'limit' && key !== 'offset'))
-    const total = (this.db.prepare(`SELECT COUNT(*) AS count FROM assets a ${join} WHERE ${whereSql}`).get(countParams) as unknown as { count: number }).count
-    const items = this.hydrate(rows)
-    return { items, total, nextCursor: offset + items.length < total ? String(offset + items.length) : null }
+    return { whereSql: where.join(' AND '), params }
   }
 
   get(id: string): Asset | null {
-    const row = this.db.prepare(`
-      SELECT a.*, aia.status AS ai_status, aia.provider AS ai_provider, aia.model AS ai_model,
-        aia.schema_version AS ai_schema_version, aia.description AS ai_description,
-        aia.prompt_version AS ai_prompt_version,
-        aia.result_version AS ai_result_version,aia.primary_object,aia.primary_object_label,aia.primary_object_confidence,
-        aia.primary_scene,aia.primary_scene_label,aia.primary_scene_confidence,aia.primary_style,aia.primary_style_label,aia.primary_style_confidence,
-        aia.primary_category, aia.primary_category_label, aia.primary_category_confidence,
-        aia.secondary_category, aia.secondary_category_label, aia.secondary_category_confidence,
-        aia.tertiary_category, aia.tertiary_category_label, aia.tertiary_category_confidence,
-        aia.overall_confidence, aia.started_at AS ai_started_at, aia.analyzed_at,
-        aia.updated_at AS ai_updated_at, aia.error_message AS ai_error_message, aia.retry_count AS ai_retry_count
-      FROM assets a LEFT JOIN asset_ai_analysis aia ON aia.asset_id = a.id WHERE a.id = ?
-    `).get(id) as unknown as AssetRow | undefined
+    const row = this.db.prepare(`${ASSET_SELECT_SQL} WHERE a.id = ?`).get(id) as unknown as AssetRow | undefined
     return row ? (this.hydrate([row])[0] ?? null) : null
   }
 
   getMany(ids: string[]): Asset[] {
     if (!ids.length) return []
     const placeholders = ids.map(() => '?').join(',')
-    const rows = this.db.prepare(`
-      SELECT a.*, aia.status AS ai_status, aia.provider AS ai_provider, aia.model AS ai_model,
-        aia.schema_version AS ai_schema_version, aia.description AS ai_description,aia.prompt_version AS ai_prompt_version,
-        aia.result_version AS ai_result_version,aia.primary_object,aia.primary_object_label,aia.primary_object_confidence,
-        aia.primary_scene,aia.primary_scene_label,aia.primary_scene_confidence,aia.primary_style,aia.primary_style_label,aia.primary_style_confidence,
-        aia.primary_category,aia.primary_category_label,aia.primary_category_confidence,
-        aia.secondary_category,aia.secondary_category_label,aia.secondary_category_confidence,
-        aia.tertiary_category,aia.tertiary_category_label,aia.tertiary_category_confidence,
-        aia.overall_confidence,aia.started_at AS ai_started_at,aia.analyzed_at,aia.updated_at AS ai_updated_at,
-        aia.error_message AS ai_error_message,aia.retry_count AS ai_retry_count
-      FROM assets a LEFT JOIN asset_ai_analysis aia ON aia.asset_id=a.id WHERE a.id IN (${placeholders})
-    `).all(...ids) as unknown as AssetRow[]
+    const rows = this.db.prepare(`${ASSET_SELECT_SQL} WHERE a.id IN (${placeholders})`).all(...ids) as unknown as AssetRow[]
     const byId = new Map(this.hydrate(rows).map((asset) => [asset.id, asset]))
     return ids.flatMap((id) => { const asset = byId.get(id); return asset ? [asset] : [] })
   }
@@ -335,6 +305,28 @@ export class AssetRepository {
     let affected = 0
     runTransaction(this.db, () => ids.forEach((id) => { affected += Number(statement.run(favorite ? 1 : 0, id).changes) }))
     return affected
+  }
+
+  setRating(ids: string[], rating: number): number {
+    const uniqueIds = [...new Set(ids)]
+    if (!uniqueIds.length) return 0
+    const statement = this.db.prepare("UPDATE assets SET rating = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL")
+    let affected = 0
+    runTransaction(this.db, () => uniqueIds.forEach((id) => { affected += Number(statement.run(rating, id).changes) }))
+    return affected
+  }
+
+  rename(id: string, filename: string): Asset {
+    return runTransaction(this.db, () => {
+      const result = this.db.prepare(
+        "UPDATE assets SET filename = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?"
+      ).run(filename, id)
+      if (!result.changes) throw new Error('Asset not found')
+      this.db.prepare('UPDATE assets_fts SET filename = ? WHERE asset_id = ?').run(filename, id)
+      const asset = this.get(id)
+      if (!asset) throw new Error('Asset not found')
+      return asset
+    })
   }
 
   listRecent(days = 30, limit = 50, offset = 0): AssetPage {
@@ -419,16 +411,17 @@ export class AssetRepository {
     })
   }
 
-  stats(): { total: number; recentlyAdded: number; recentlyOpened: number; favorites: number; trash: number } {
+  stats(): LibraryStats {
     return this.db.prepare(`
       SELECT
         COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS total,
+        COALESCE(SUM(CASE WHEN deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = assets.id) THEN 1 ELSE 0 END), 0) AS unclassified,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND imported_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS recentlyAdded,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND last_opened_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS recentlyOpened,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND favorite = 1 THEN 1 ELSE 0 END), 0) AS favorites,
         COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL THEN 1 ELSE 0 END), 0) AS trash
       FROM assets
-    `).get() as unknown as { total: number; recentlyAdded: number; recentlyOpened: number; favorites: number; trash: number }
+    `).get() as unknown as LibraryStats
   }
 
   private hydrate(rows: AssetRow[]): Asset[] {
