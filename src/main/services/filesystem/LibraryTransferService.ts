@@ -6,6 +6,7 @@ import { backup, DatabaseSync, type SQLInputValue } from 'node:sqlite'
 import { nanoid } from 'nanoid'
 import type { LibraryBackupResult, LibraryMergeResult, LibraryTransferStatus } from '@shared/types/domain'
 import type { LibraryDirectories } from './LibraryPaths'
+import { withLibraryFileLock } from './libraryFileLock'
 
 const MANIFEST_NAME = 'muse-library.json'
 const BACKUP_FORMAT_VERSION = 1
@@ -46,6 +47,10 @@ export class LibraryTransferService {
   status(): LibraryTransferStatus { return this.state }
 
   async backupTo(parentDirectory: string): Promise<LibraryBackupResult> {
+    return withLibraryFileLock(this.library, () => this.backup(parentDirectory))
+  }
+
+  private async backup(parentDirectory: string): Promise<LibraryBackupResult> {
     if (this.state.state === 'backing_up' || this.state.state === 'merging') throw new Error('Library 正在处理，请等待当前任务完成')
     const parent = resolve(parentDirectory)
     if (isWithin(this.library.root, parent)) throw new Error('备份位置不能放在当前 Library 内部')
@@ -94,6 +99,10 @@ export class LibraryTransferService {
   }
 
   async mergeFrom(sourceRoot: string): Promise<LibraryMergeResult> {
+    return withLibraryFileLock(this.library, () => this.merge(sourceRoot))
+  }
+
+  private async merge(sourceRoot: string): Promise<LibraryMergeResult> {
     if (this.state.state === 'backing_up' || this.state.state === 'merging') throw new Error('Library 正在处理，请等待当前任务完成')
     const sourcePath = resolve(sourceRoot)
     if (sourcePath === resolve(this.library.root)) throw new Error('不能把当前 Library 合并到自身')

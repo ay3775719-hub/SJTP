@@ -1,8 +1,9 @@
 import { create } from 'zustand'
-import type { Asset, AssetQuery, BootstrapPayload, TrashPurgeResult, VisualSimilarityResult } from '@shared/types/domain'
+import type { Asset, AssetOrientation, AssetQuery, BootstrapPayload, Folder, TrashPurgeResult, VisualSimilarityResult } from '@shared/types/domain'
 
 interface SimilarityView {
   source: Asset
+  sources: Asset[]
   scores: Record<string, number>
   tiers: Record<string, 'very_similar' | 'similar' | 'related'>
   indexedCount: number
@@ -11,11 +12,12 @@ interface SimilarityView {
 }
 
 export type FavoriteSource = 'sidebar' | 'toolbar'
-interface PreviousGalleryView { assets: Asset[]; total: number; nextCursor: string | null; query: AssetQuery; favoriteSource: FavoriteSource | undefined; selectedIds: Set<string>; focusedId: string | null; anchorId: string | null; scrollTop: number }
+interface PreviousGalleryView { assets: Asset[]; total: number; nextCursor: string | null; query: AssetQuery; favoriteSource: FavoriteSource | undefined; primaryTagId: string | undefined; selectedIds: Set<string>; focusedId: string | null; anchorId: string | null; scrollTop: number }
 interface GalleryPosition { loadedCount: number; scrollTop: number; focusedId: string | null; anchorId: string | null; selectedIds: string[] }
 const galleryViewKey = (query: AssetQuery): string => JSON.stringify(Object.entries(query).filter(([key, value]) => key !== 'cursor' && key !== 'limit' && value !== undefined).sort(([a], [b]) => a.localeCompare(b)))
 import { museApi } from '../api/client'
 import { showNotice, useNoticeStore } from './useNoticeStore'
+import { getDescendantFolderIds } from '../features/sidebar/folderTree'
 
 interface AssetState {
   bootstrap: BootstrapPayload | null
@@ -24,6 +26,7 @@ interface AssetState {
   nextCursor: string | null
   query: AssetQuery
   favoriteSource: FavoriteSource | undefined
+  primaryTagId: string | undefined
   selectedIds: Set<string>
   focusedId: string | null
   anchorId: string | null
@@ -48,9 +51,10 @@ interface AssetState {
   initialize(): Promise<void>
   refreshFromDatabase(scope?: 'all' | 'opened' | 'updated', updatedAssetIds?: string[]): Promise<void>
   recordOpened(id: string, openedAt: string): void
-  loadAssets(nextQuery?: AssetQuery, favoriteSource?: FavoriteSource): Promise<void>
+  loadAssets(nextQuery?: AssetQuery, favoriteSource?: FavoriteSource, primaryTagId?: string): Promise<void>
   loadMore(): Promise<void>
-  setQuery(patch: Partial<AssetQuery>, favoriteSource?: FavoriteSource): Promise<void>
+  setQuery(patch: Partial<AssetQuery>, favoriteSource?: FavoriteSource, primaryTagId?: string): Promise<void>
+  toggleTagFilter(id: string): Promise<void>
   select(id: string, mode: 'replace' | 'toggle' | 'range'): void
   selectAll(): void
   clearSelection(): void
@@ -66,6 +70,7 @@ interface AssetState {
   toggleFavorite(id: string): Promise<void>
   setSelectedFavorite(favorite: boolean): Promise<void>
   setRating(ids: string[], rating: number): Promise<void>
+  setNotes(id: string, notes: string): Promise<Asset | null>
   renameAsset(id: string, filename: string): Promise<Asset | null>
   importFromDialog(): Promise<void>
   importPaths(paths: string[]): Promise<void>
@@ -109,17 +114,24 @@ function refreshComparison(state: AssetState, items: Asset[], keepFiltered: bool
 }
 
 // Other filters depend on fields that asset:updated does not change, or use a full refresh.
-function matchesMetadataFilters(asset: Asset, query: AssetQuery): boolean {
+function matchesMetadataFilters(asset: Asset, query: AssetQuery, folders: readonly Folder[] = []): boolean {
   const { tagIds } = query
-  return (!query.folderId || asset.folderIds.includes(query.folderId)) &&
+  const folderIds = query.folderId ? getDescendantFolderIds(folders, query.folderId) : undefined
+  const longEdge = Math.max(asset.width, asset.height)
+  const orientation: AssetOrientation | undefined = asset.width > 0 && asset.height > 0
+    ? (Math.abs(asset.width - asset.height) * 20 <= longEdge ? 'square' : asset.width < asset.height ? 'portrait' : 'landscape')
+    : undefined
+  return (!folderIds || asset.folderIds.some(id => folderIds.has(id))) &&
     (!query.unclassified || asset.folderIds.length === 0) &&
-    (!tagIds?.length || asset.tags.some(tag => tagIds.includes(tag.id))) &&
+    (!tagIds?.length || tagIds.every((id) => asset.tags.some((tag) => tag.id === id))) &&
     (query.favorite === undefined || asset.favorite === query.favorite) &&
     (!query.minRating || asset.rating >= query.minRating) &&
+    (!query.orientation || orientation === query.orientation) &&
+    (!query.minLongEdge || longEdge >= query.minLongEdge) &&
     (!query.formats?.length || query.formats.some(format => format.toLowerCase() === asset.extension.toLowerCase()))
 }
 
-type AssetMetadataPatch = Partial<Pick<Asset, 'favorite' | 'rating' | 'filename'>>
+type AssetMetadataPatch = Partial<Pick<Asset, 'favorite' | 'rating' | 'filename' | 'notes'>>
 
 function updateAssetMetadata(state: AssetState, patches: ReadonlyMap<string, AssetMetadataPatch>): Partial<AssetState> {
   const update = (assets: Asset[]): Asset[] => assets.map((asset) => {
@@ -148,6 +160,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   assets: [], total: 0, nextCursor: null,
   query: { sort: 'imported-desc', limit: 160 },
   favoriteSource: undefined,
+  primaryTagId: undefined,
   selectedIds: new Set(),
   focusedId: null,
   anchorId: null,
@@ -208,7 +221,8 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       if (get().query !== state.query || get().loading) return
       if (scope === 'updated' && updatedAssetIds?.length && updatedAssetIds.length <= MAX_INCREMENTAL_ASSET_UPDATES) {
         const { query } = state
-        const needsFullRefresh = Boolean(state.similarity || query.smartCollectionId || query.search || query.naturalSearch || query.searchResultSetId || query.sourceDomains?.length || query.sourceTypes?.length)
+        // SQLite evaluates Lab matches, including newly analyzed colors on already visible assets.
+        const needsFullRefresh = Boolean(state.similarity || query.smartCollectionId || query.search || query.naturalSearch || query.searchResultSetId || query.sourceDomains?.length || query.sourceTypes?.length || query.similarColorHex)
         const beforeFetch = get()
         if (!needsFullRefresh || beforeFetch.previewContext || beforeFetch.previousGalleryView || beforeFetch.compareAssetIds.length) {
           const latest = new Map(await Promise.all([...new Set(updatedAssetIds)].map(async id => [id, await museApi.assets.get(id)] as const)))
@@ -230,13 +244,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
           }
           if (!needsFullRefresh) {
             const loaded = new Map(current.assets.map(asset => [asset.id, asset]))
-            const restricted = Boolean(query.folderId || query.unclassified || query.tagIds?.length || query.favorite !== undefined || query.minRating || query.formats?.length)
+            const restricted = Boolean(query.folderId || query.unclassified || query.tagIds?.length || query.favorite !== undefined || query.minRating || query.formats?.length || query.orientation || query.minLongEdge || query.similarColorHex)
             const nameSorted = usesNameSort(query)
             const removedIds = new Set<string>()
             let reloadPages = false
             for (const [id, asset] of latest) {
               const previous = loaded.get(id)
-              const matches = asset !== null && matchesMetadataFilters(asset, query)
+              const matches = asset !== null && matchesMetadataFilters(asset, query, bootstrap.folders)
               if (!previous && matches && (restricted || (nameSorted && current.nextCursor))) reloadPages = true
               if (previous && !matches) removedIds.add(id)
               if (previous && asset && nameSorted && previous.filename !== asset.filename) reloadPages = true
@@ -262,23 +276,27 @@ export const useAssetStore = create<AssetState>((set, get) => ({
         }
       }
       if (state.similarity) {
-        const result = await museApi.visualSimilarity.findSimilar(state.similarity.source.id)
+        const { source, sources } = state.similarity
+        const result = sources.length > 1
+          ? await museApi.visualSimilarity.findSimilarGroup(sources.map(({ id }) => id))
+          : await museApi.visualSimilarity.findSimilar(source.id)
         if (get().query !== state.query || get().similarity !== state.similarity || get().loading) return
         const scores = Object.fromEntries(result.results.map((item) => [item.asset.id, item.score]))
         const tiers = Object.fromEntries(result.results.map((item) => [item.asset.id, item.tier])) as SimilarityView['tiers']
         const assets = result.results.map((item) => item.asset)
-        set({ bootstrap, assets, total: assets.length, nextCursor: null, ...refreshComparison(get(), assets, scope === 'updated'), similarity: { source: result.source, scores, tiers, indexedCount: result.indexedCount, pendingCount: result.pendingCount, searchMs: result.searchMs } })
+        set({ bootstrap, assets, total: assets.length, nextCursor: null, ...refreshComparison(get(), assets, scope === 'updated'), similarity: { source: result.source, sources: result.sources ?? [result.source], scores, tiers, indexedCount: result.indexedCount, pendingCount: result.pendingCount, searchMs: result.searchMs } })
         return
       }
       const activeCollectionExists = !state.query.smartCollectionId || bootstrap.smartCollections.some((collection) => collection.id === state.query.smartCollectionId)
       const query = activeCollectionExists ? state.query : { ...state.query, smartCollectionId: undefined }
-      // A metadata change (including opening a preview) must not collapse an
-      // infinite-scroll gallery back to its first page.
-      let page = await museApi.assets.list({ ...query, cursor: undefined })
+      // Refresh text matches after metadata edits and reuse that result set for subsequent pages.
+      const searchResultSetId = (query.search || query.naturalSearch) && scope !== 'opened' ? undefined : query.searchResultSetId
+      let page = await museApi.assets.list({ ...query, searchResultSetId, cursor: undefined })
+      const refreshedQuery = page.resultSetId ? { ...query, searchResultSetId: page.resultSetId } : query
       const items = [...page.items]
       while (page.nextCursor && items.length < Math.max(state.assets.length, get().assets.length)) {
         if (get().query !== state.query || get().loading) return
-        page = await museApi.assets.list({ ...query, cursor: page.nextCursor })
+        page = await museApi.assets.list({ ...refreshedQuery, cursor: page.nextCursor })
         if (!page.items.length) break
         items.push(...page.items)
       }
@@ -288,7 +306,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       const itemIds = new Set(items.map(asset => asset.id))
       const selected = new Set([...current.selectedIds].filter(id => itemIds.has(id)))
       set({
-        bootstrap, query, assets: items, total: page.total, nextCursor: page.nextCursor,
+        bootstrap, query: refreshedQuery, assets: items, total: page.total, nextCursor: page.nextCursor,
         ...refreshComparison(current, items, scope === 'updated'),
         ...(focusedStillExists ? { selectedIds: selected } : {
           focusedId: null, selectedIds: new Set<string>(), anchorId: null,
@@ -298,7 +316,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     } catch (error) { set({ error: messageFor(error) }) }
   },
 
-  loadAssets: async (nextQuery, favoriteSource) => {
+  loadAssets: async (nextQuery, favoriteSource, primaryTagId) => {
     const previous = get()
     const query = { ...(nextQuery ?? previous.query), cursor: undefined }
     const galleryPositions = { ...previous.galleryPositions }
@@ -307,9 +325,11 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     }
     const position = galleryPositions[galleryViewKey(query)]
     const navigationRequestId = previous.navigationRequestId + 1
+    const tagId = primaryTagId ?? previous.primaryTagId
     set({
       loading: true, loadingMore: false, error: null, query, galleryPositions, navigationRequestId,
       favoriteSource: query.favorite ? favoriteSource ?? previous.favoriteSource : undefined,
+      primaryTagId: tagId && query.tagIds?.includes(tagId) ? tagId : undefined,
       previewOpen: false, previewContext: null, ...emptyComparison
     })
     try {
@@ -348,9 +368,16 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     finally { set({ loadingMore: false }) }
   },
 
-  setQuery: async (patch, favoriteSource) => {
+  setQuery: async (patch, favoriteSource, primaryTagId) => {
     const query = { ...get().query, ...patch, cursor: undefined }
-    await get().loadAssets(query, favoriteSource)
+    await get().loadAssets(query, favoriteSource, primaryTagId)
+  },
+
+  toggleTagFilter: async (id) => {
+    const { query, setQuery } = get()
+    const selected = query.tagIds ?? []
+    const tagIds = selected.includes(id) ? selected.filter((tagId) => tagId !== id) : [...selected, id]
+    await setQuery({ tagIds: tagIds.length ? tagIds : undefined })
   },
 
   select: (id, mode) => set((state) => {
@@ -428,6 +455,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     if (!ids.length) return
     try {
       const affectedCount = await museApi.assets.setFavorite(ids, favorite)
+      if (affectedCount === ids.length) set((state) => updateAssetMetadata(state, new Map(ids.map((id) => [id, { favorite }]))))
       showNotice(favorite ? `已收藏 ${affectedCount} 项素材` : `已取消收藏 ${affectedCount} 项素材`, 'success')
     } catch (error) { showNotice('收藏操作失败', 'error', messageFor(error)) }
   },
@@ -450,6 +478,16 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       }
       set((state) => updateAssetMetadata(state, patches))
     } catch (error) { showNotice('评分失败', 'error', messageFor(error)) }
+  },
+  setNotes: async (id, notes) => {
+    try {
+      const asset = await museApi.assets.setNotes(id, notes)
+      set((state) => updateAssetMetadata(state, new Map([[id, { notes: asset.notes ?? '' }]])))
+      return asset
+    } catch (error) {
+      showNotice('保存备注失败', 'error', messageFor(error))
+      return null
+    }
   },
   renameAsset: async (id, filename) => {
     try {
@@ -541,11 +579,11 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     catch (error) { set({ error: messageFor(error) }) }
   },
   enterSimilarity: (result) => set((state) => {
-    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, favoriteSource: state.favoriteSource, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
+    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, favoriteSource: state.favoriteSource, primaryTagId: state.primaryTagId, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
     const scores = Object.fromEntries(result.results.map((item) => [item.asset.id, item.score]))
     const tiers = Object.fromEntries(result.results.map((item) => [item.asset.id, item.tier])) as SimilarityView['tiers']
     const assets = result.results.map((item) => item.asset), focusedId = assets[0]?.id ?? null
-    return { previousGalleryView, agentResultTitle: null, similarity: { source: result.source, scores, tiers, indexedCount: result.indexedCount, pendingCount: result.pendingCount, searchMs: result.searchMs }, assets, total: assets.length, nextCursor: null, focusedId, selectedIds: focusedId ? new Set([focusedId]) : new Set<string>(), anchorId: focusedId, loading: false, galleryScrollTop: 0, ...emptyComparison }
+    return { previousGalleryView, agentResultTitle: null, similarity: { source: result.source, sources: result.sources ?? [result.source], scores, tiers, indexedCount: result.indexedCount, pendingCount: result.pendingCount, searchMs: result.searchMs }, assets, total: assets.length, nextCursor: null, focusedId, selectedIds: focusedId ? new Set([focusedId]) : new Set<string>(), anchorId: focusedId, loading: false, galleryScrollTop: 0, ...emptyComparison }
   }),
   exitSimilarity: () => set((state) => {
     if (!state.previousGalleryView) return { similarity: null, previousGalleryView: null, ...emptyComparison }
@@ -554,13 +592,13 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   }),
   enterAgentSearch: async (title, resultSetId) => {
     const state = get()
-    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, favoriteSource: state.favoriteSource, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
+    const previousGalleryView = state.previousGalleryView ?? { assets: state.assets, total: state.total, nextCursor: state.nextCursor, query: state.query, favoriteSource: state.favoriteSource, primaryTagId: state.primaryTagId, selectedIds: state.selectedIds, focusedId: state.focusedId, anchorId: state.anchorId, scrollTop: readPendingGalleryScrollTop?.() ?? state.galleryScrollTop }
     set({ loading: true, error: null, ...emptyComparison })
     try {
       const query: AssetQuery = { searchResultSetId: resultSetId, sort: 'imported-desc', limit: 160 }
       const page = await museApi.assets.list(query)
       const focusedId = page.items[0]?.id ?? null
-      set({ previousGalleryView, agentResultTitle: title, similarity: null, query, favoriteSource: undefined, assets: page.items, total: page.total, nextCursor: page.nextCursor, focusedId, selectedIds: focusedId ? new Set([focusedId]) : new Set<string>(), anchorId: focusedId, loading: false, galleryScrollTop: 0 })
+      set({ previousGalleryView, agentResultTitle: title, similarity: null, query, favoriteSource: undefined, primaryTagId: undefined, assets: page.items, total: page.total, nextCursor: page.nextCursor, focusedId, selectedIds: focusedId ? new Set([focusedId]) : new Set<string>(), anchorId: focusedId, loading: false, galleryScrollTop: 0 })
     } catch (error) { set({ error: messageFor(error), loading: false }) }
   },
   exitAgentResult: () => set((state) => {

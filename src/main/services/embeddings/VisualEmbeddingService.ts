@@ -1,10 +1,10 @@
 import type { AssetRepository } from '../../database/repositories/AssetRepository'
 import type { EmbeddingRepository } from '../../database/repositories/EmbeddingRepository'
 import type { SettingsRepository } from '../../database/repositories/SettingsRepository'
-import type { VisualIndexStatus, VisualSimilarityResult } from '@shared/types/domain'
+import type { Asset, VisualIndexStatus, VisualSimilarityResult } from '@shared/types/domain'
 import { MuseError } from '../../errors'
 import { EmbeddingModelManager, BUILTIN_EMBEDDING_MODEL } from './EmbeddingModelManager'
-import { EmbeddingWorkerClient } from './EmbeddingWorkerClient'
+import { EmbeddingWorkerClient, type SearchResult } from './EmbeddingWorkerClient'
 import { EmbeddingQueue } from './EmbeddingQueue'
 
 export class VisualEmbeddingService {
@@ -65,7 +65,23 @@ export class VisualEmbeddingService {
     const source = this.assets.get(sourceAssetId)
     if (!source) throw new MuseError('ASSET_NOT_FOUND', '找不到要查询的素材')
     await this.queue.ensure(sourceAssetId)
-    const result = await this.worker.search(sourceAssetId, limit, minimumScore)
+    return this.buildSimilarityResult(source, await this.worker.search(sourceAssetId, limit, minimumScore))
+  }
+
+  async findSimilarGroup(sourceAssetIds: string[], limit = 100, minimumScore?: number): Promise<VisualSimilarityResult> {
+    const ids = [...new Set(sourceAssetIds)]
+    if (ids.length < 2 || ids.length > 4) throw new MuseError('INVALID_INPUT', '请选择 2–4 张不同的参考图')
+    if (this.modelState !== 'ready') throw new MuseError('MODEL_NOT_INSTALLED', '首次使用需要准备本地视觉模型')
+    const sources = this.assets.getMany(ids)
+    if (sources.length !== ids.length || ids.some((id) => this.assets.isTrashed(id))) {
+      throw new MuseError('ASSET_NOT_FOUND', '找不到要查询的参考图')
+    }
+    for (const id of ids) await this.queue.ensure(id)
+    const result = await this.worker.searchGroup(ids, limit, minimumScore)
+    return { ...this.buildSimilarityResult(sources[0]!, result), sources }
+  }
+
+  private buildSimilarityResult(source: Asset, result: SearchResult): VisualSimilarityResult {
     const orderedAssets = this.assets.getMany(result.results.map((item) => item.assetId))
     const scores = new Map(result.results.map((item) => [item.assetId, item.score]))
     const counts = this.repository.counts()

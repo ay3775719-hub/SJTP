@@ -1,4 +1,4 @@
-import { mkdir, stat } from 'node:fs/promises'
+import { mkdir, stat, unlink } from 'node:fs/promises'
 import { dirname, join } from 'node:path'
 import sharp from 'sharp'
 import type { ThumbnailSize } from '@shared/types/domain'
@@ -16,12 +16,14 @@ export interface GeneratedThumbnail {
 export class ThumbnailService {
   constructor(private readonly thumbnailsRoot: string) {}
 
-  async generate(assetId: string, sourcePath: string): Promise<GeneratedThumbnail[]> {
+  async generate(assetId: string, sourcePath: string | Buffer): Promise<GeneratedThumbnail[]> {
     const directory = join(this.thumbnailsRoot, assetId.slice(0, 2))
     await mkdir(directory, { recursive: true })
 
-    return Promise.all((Object.keys(widths) as ThumbnailSize[]).map(async (size) => {
-      const outputPath = join(directory, `${assetId}-${size}.webp`)
+    const outputs = (Object.keys(widths) as ThumbnailSize[]).map((size) => ({
+      size, outputPath: join(directory, `${assetId}-${size}.webp`)
+    }))
+    const generated = await Promise.allSettled(outputs.map(async ({ size, outputPath }) => {
       const metadata = await sharp(sourcePath, { animated: false, pages: 1 })
         .rotate()
         .resize({ width: widths[size], withoutEnlargement: true })
@@ -30,6 +32,15 @@ export class ThumbnailService {
       const file = await stat(outputPath)
       return { size, path: outputPath, width: metadata.width, height: metadata.height, bytes: file.size }
     }))
+    const thumbnails: GeneratedThumbnail[] = []
+    for (const result of generated) {
+      if (result.status === 'rejected') {
+        await Promise.allSettled(outputs.map(({ outputPath }) => unlink(outputPath)))
+        throw result.reason
+      }
+      thumbnails.push(result.value)
+    }
+    return thumbnails
   }
 
   async ensureParent(outputPath: string): Promise<void> {

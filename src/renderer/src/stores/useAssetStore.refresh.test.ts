@@ -2,9 +2,14 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Asset, AssetPage, AssetQuery } from '@shared/types/domain'
 
-const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), rename: vi.fn(), getBootstrap: vi.fn() }))
-vi.mock('../api/client', () => ({ museApi: { assets: { list: api.list, get: api.get, rename: api.rename }, app: { getBootstrap: api.getBootstrap } } }))
+const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), rename: vi.fn(), getBootstrap: vi.fn(), prepare: vi.fn(), findSimilar: vi.fn(), findSimilarGroup: vi.fn() }))
+vi.mock('../api/client', () => ({ museApi: {
+  assets: { list: api.list, get: api.get, rename: api.rename },
+  app: { getBootstrap: api.getBootstrap },
+  visualSimilarity: { prepare: api.prepare, findSimilar: api.findSimilar, findSimilarGroup: api.findSimilarGroup }
+} }))
 import { useAssetStore } from './useAssetStore'
+import { useVisualSimilarityStore } from './useVisualSimilarityStore'
 
 const assets = Array.from({ length: 1120 }, (_, index): Asset => ({
   id: `asset-${index}`, filename: `${index}.jpg`, originalFilename: `${index}.jpg`, extension: 'jpg', mimeType: 'image/jpeg',
@@ -24,6 +29,46 @@ beforeEach(() => {
   api.getBootstrap.mockResolvedValue({ smartCollections: [] })
   api.list.mockImplementation(async (query: AssetQuery) => pageFor(query))
   useAssetStore.setState({ ...useAssetStore.getInitialState(), loading: false, assets: assets.slice(0, 640), total: assets.length, nextCursor: '640', focusedId: 'asset-530', selectedIds: new Set(['asset-530']), anchorId: 'asset-530', previewOpen: true, galleryScrollTop: 19000 })
+  useVisualSimilarityStore.setState(useVisualSimilarityStore.getInitialState())
+})
+
+describe('Tag and visual search refresh', () => {
+  it('removes an asset when an incremental update leaves only one of the required tags', async () => {
+    const first = { id: 'cold', name: '冷调', type: 'manual' } as const
+    const second = { id: 'studio', name: '棚拍', type: 'manual' } as const
+    const match = { ...assets[0]!, tags: [first, second] }
+    useAssetStore.setState({ assets: [match], total: 1, nextCursor: null, query: { tagIds: [first.id, second.id] } })
+    api.get.mockResolvedValue({ ...match, tags: [first] })
+    await useAssetStore.getState().refreshFromDatabase('updated', [match.id])
+    expect(useAssetStore.getState().assets).toEqual([])
+    expect(useAssetStore.getState().total).toBe(0)
+    expect(api.list).not.toHaveBeenCalled()
+  })
+
+  it('resumes the same group after model setup and keeps its reference IDs on refresh', async () => {
+    const [source, second, candidate] = assets
+    const sources = [source!, second!]
+    const ids = sources.map(({ id }) => id)
+    const result = {
+      source: source!, sources, results: [{ asset: candidate!, score: 0.9, tier: 'very_similar' }],
+      indexedCount: 3, totalEligible: 3, pendingCount: 0, searchMs: 1
+    }
+    api.prepare.mockResolvedValue({ modelState: 'ready' })
+    api.findSimilarGroup.mockResolvedValue(result)
+    const visual = useVisualSimilarityStore.getState()
+    await visual.findSimilarGroup([...ids, ids[0]!])
+    expect(useVisualSimilarityStore.getState()).toMatchObject({ setupOpen: true, pendingAssetIds: ids })
+    expect(api.findSimilarGroup).not.toHaveBeenCalled()
+
+    await visual.prepare()
+    expect(useVisualSimilarityStore.getState()).toMatchObject({ setupOpen: false, pendingAssetIds: [], loading: false })
+    expect(useAssetStore.getState().similarity?.sources).toEqual(sources)
+    expect(api.findSimilarGroup).toHaveBeenCalledExactlyOnceWith(ids)
+    await useAssetStore.getState().refreshFromDatabase()
+    expect(api.findSimilarGroup.mock.calls).toEqual([[ids], [ids]])
+    expect(api.findSimilar).not.toHaveBeenCalled()
+    expect(useAssetStore.getState().assets).toEqual([candidate])
+  })
 })
 
 describe('Gallery refresh while previewing paginated results', () => {
@@ -91,6 +136,24 @@ describe('Gallery refresh while previewing paginated results', () => {
     await useAssetStore.getState().refreshFromDatabase()
     expect(useAssetStore.getState().previewOpen).toBe(false)
     expect(useAssetStore.getState().focusedId).toBeNull()
+  })
+
+  it('rebuilds the keyword result set after a metadata change and reuses it across pages', async () => {
+    useAssetStore.setState({ query: { search: '棚拍提示词', searchResultSetId: 'old', limit: 160 } })
+    api.list.mockImplementation(async (query: AssetQuery) => ({ ...pageFor(query), resultSetId: 'new' }))
+    await useAssetStore.getState().refreshFromDatabase('updated', ['asset-530'])
+    expect(api.list.mock.calls.map(([query]) => query.searchResultSetId)).toEqual([undefined, 'new', 'new', 'new'])
+    expect(useAssetStore.getState().query.searchResultSetId).toBe('new')
+    expect(useAssetStore.getState().assets).toHaveLength(640)
+  })
+
+  it('refreshes a Lab filter in SQLite when the color of a visible asset changes', async () => {
+    const query = { similarColorHex: '#D93829', limit: 160 }
+    useAssetStore.setState({ query })
+    api.list.mockImplementation(async (page: AssetQuery) => pageFor(page, assets.filter((asset) => asset.id !== 'asset-530')))
+    await useAssetStore.getState().refreshFromDatabase('updated', ['asset-530'])
+    expect(api.list).toHaveBeenCalledWith(expect.objectContaining(query))
+    expect(useAssetStore.getState().assets.some(({ id }) => id === 'asset-530')).toBe(false)
   })
 
   it('ignores an obsolete load-more response after a refresh already advanced its cursor', async () => {
@@ -178,6 +241,18 @@ describe('Incremental metadata refresh', () => {
     expect(state.previewContext?.assets[0]).toBe(updated)
     expect(state.total).toBe(1120)
     expect(state.nextCursor).toBe('640')
+  })
+
+  it('keeps a moved asset that still matches its ancestor and dimensions', async () => {
+    const folders = [{ id: 'source', parentId: null }, { id: 'child', parentId: 'source' }, { id: 'target', parentId: 'child' }]
+    const asset = { ...updated, width: 1026, height: 1080 }
+    useAssetStore.setState({ query: { folderId: 'source', orientation: 'square', minLongEdge: 1080 } })
+    api.getBootstrap.mockResolvedValueOnce({ smartCollections: [], folders })
+    api.get.mockResolvedValueOnce(asset)
+    await useAssetStore.getState().refreshFromDatabase('updated', [original.id])
+    expect(api.list).not.toHaveBeenCalled()
+    expect(useAssetStore.getState().assets[530]).toBe(asset)
+    expect(useAssetStore.getState().selectedIds.has(original.id)).toBe(true)
   })
 
   it.each([{ folderId: 'source' }, { unclassified: true }])('removes an asset that leaves %j and keeps the next page contiguous', async (filter) => {

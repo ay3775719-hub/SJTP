@@ -82,7 +82,7 @@ export class NaturalLanguageSearchService {
     // Apply gallery filters and folder membership against current SQLite data.
     const limit = Math.min(500, Math.max(1, query.limit ?? 120))
     const resultSetId = query.searchResultSetId ?? (await this.hybrid.create({
-      ...query, minRating: undefined, favorite: undefined, formats: undefined, colorBuckets: undefined, unclassified: undefined
+      ...query, minRating: undefined, favorite: undefined, formats: undefined, colorBuckets: undefined, similarColorHex: undefined, unclassified: undefined, tagIds: undefined
     }, Math.min(limit, 10))).id
     const rankedIds = this.hybrid.debug(resultSetId).map(({ assetId }) => assetId)
     if (rankedIds.length === 0) return { items: [], total: 0, nextCursor: null, resultSetId }
@@ -90,7 +90,7 @@ export class NaturalLanguageSearchService {
     const matching = new Set(this.assets.listIdsWithPredicate(
       {
         minRating: query.minRating, favorite: query.favorite, formats: query.formats, colorBuckets: query.colorBuckets,
-        unclassified: query.unclassified, deleted: query.deleted
+        similarColorHex: query.similarColorHex, unclassified: query.unclassified, deleted: query.deleted, tagIds: query.tagIds
       },
       { sql: 'a.id IN (SELECT value FROM json_each(@candidateIds))', params: { candidateIds: JSON.stringify(rankedIds) } }
     ))

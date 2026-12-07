@@ -1,6 +1,7 @@
-import { ArrowLeft, ArrowRight, ClockCounterClockwise, DotsThree, Export, Info, MagnifyingGlass, PencilSimple, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
-import { useEffect, useState } from 'react'
+import { ArrowLeft, ArrowRight, ClockCounterClockwise, DotsThree, Export, Info, MagnifyingGlass, PencilSimple, Play, PushPin, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
+import { useEffect, useRef, useState } from 'react'
 import { renameAssetSchema } from '@shared/schemas/ipc'
+import { formatMediaTime } from '@shared/formatMediaTime'
 import type { AIMetadata, AITermType, AIValue, Asset, AssetWebSource, ColorSwatch } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
@@ -9,6 +10,7 @@ import { useAIStore } from '../../stores/useAIStore'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { showNotice } from '../../stores/useNoticeStore'
 import { InspectorOrganization } from './InspectorOrganization'
+import { pinAsset } from '../pin/pinAsset'
 
 const formatBytes = (bytes: number): string => bytes < 1_000_000 ? `${(bytes / 1000).toFixed(0)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`
 const formatDate = (value: string | null): string => value ? new Intl.DateTimeFormat('zh-CN', { dateStyle: 'short', timeStyle: 'short' }).format(new Date(value)) : '—'
@@ -60,7 +62,59 @@ function AssetFilename({ asset }: { asset: Asset }): React.JSX.Element {
   </div>
 }
 
+function AssetNotes({ asset, inTrash }: { asset: Asset; inTrash: boolean }): React.JSX.Element {
+  const setNotes = useAssetStore((state) => state.setNotes)
+  const [draft, setDraft] = useState<string | null>(null)
+  const [savedCount, setSavedCount] = useState(0)
+  const pending = useRef<{ value: string; promise: Promise<void> } | null>(null)
+  const cancelBlur = useRef(false)
+  const saved = asset.notes ?? ''
+
+  useEffect(() => {
+    if (!savedCount) return
+    const timer = window.setTimeout(() => setSavedCount(0), 1600)
+    return () => window.clearTimeout(timer)
+  }, [savedCount])
+
+  const save = (value: string): void => {
+    const previous = pending.current
+    if (inTrash || value === (previous?.value ?? saved)) return
+    const promise = (previous?.promise ?? Promise.resolve()).then(async () => {
+      const updated = await setNotes(asset.id, value)
+      if (pending.current?.promise === promise) pending.current = null
+      if (!updated) return
+      setDraft((current) => current === value ? null : current)
+      setSavedCount((count) => count + 1)
+    })
+    pending.current = { value, promise }
+  }
+
+  return <section className="inspector-section asset-notes">
+    <div className="section-heading"><h3>备注 / 提示词</h3>{savedCount > 0 && <span role="status">已保存</span>}</div>
+    <textarea aria-label="备注" placeholder="记录生图提示词、机位或参考要点…" maxLength={4000} rows={3}
+      value={draft ?? saved} disabled={inTrash} onChange={(event) => setDraft(event.currentTarget.value)}
+      onBlur={(event) => { if (!cancelBlur.current) save(event.currentTarget.value) }}
+      onKeyDown={(event) => {
+        if (event.nativeEvent.isComposing) return
+        if (event.key === 'Escape') {
+          event.preventDefault()
+          event.stopPropagation()
+          cancelBlur.current = true
+          setDraft(null)
+          event.currentTarget.blur()
+          cancelBlur.current = false
+        } else if (event.key === 'Enter' && (event.ctrlKey || event.metaKey)) {
+          event.preventDefault()
+          event.stopPropagation()
+          save(event.currentTarget.value)
+        }
+      }} />
+  </section>
+}
+
 function AssetPalette({ colors }: { colors: ColorSwatch[] }): React.JSX.Element {
+  const setQuery = useAssetStore((state) => state.setQuery)
+  const primaryHex = colors[0]?.hex.toUpperCase()
   const copyColor = async (hex: string): Promise<void> => {
     try {
       await navigator.clipboard.writeText(hex)
@@ -69,10 +123,15 @@ function AssetPalette({ colors }: { colors: ColorSwatch[] }): React.JSX.Element 
   }
 
   return <section className="inspector-section palette-section">
-    <h3>主色调</h3>
+    <div className="section-heading"><h3>主色调</h3>
+      {primaryHex && <button type="button" className="palette-find" aria-label="按主色调找同色系"
+        onClick={() => void setQuery({ similarColorHex: primaryHex })}>找同色系</button>}
+    </div>
     <div className="palette">{colors.map((color, index) => {
       const hex = color.hex.toUpperCase()
-      return <button type="button" key={`${hex}-${index}`} style={{ backgroundColor: color.hex }} title={hex} aria-label={`复制颜色 ${hex}`} onClick={() => void copyColor(hex)} />
+      return <button type="button" key={`${hex}-${index}`} style={{ backgroundColor: color.hex }}
+        title={`${hex}（点击复制 · 右键找同色系）`} aria-label={`复制颜色 ${hex}`} onClick={() => void copyColor(hex)}
+        onContextMenu={(event) => { event.preventDefault(); void setQuery({ similarColorHex: hex }) }} />
     })}</div>
   </section>
 }
@@ -165,12 +224,28 @@ export function Inspector(): React.JSX.Element {
         </div>
         <WindowControls />
       </div>
-      {!asset ? <div className="inspector-empty"><Info size={28} /><strong>未选择素材</strong><span>选择一张图片以查看详细信息</span></div> : (
+      {!asset ? <div className="inspector-empty"><Info size={28} /><strong>未选择素材</strong><span>选择一项素材以查看详细信息</span></div> : (
         <div className="inspector-scroll">
-          <div className="inspector-nav"><div><button onClick={() => moveFocus(-1)} aria-label="上一张"><ArrowLeft size={16} /></button><span>{index + 1} / {total.toLocaleString('zh-CN')}</span><button onClick={() => moveFocus(1)} aria-label="下一张"><ArrowRight size={16} /></button></div><div className="inspector-action-buttons"><button title="查看信息" onClick={() => document.getElementById('asset-metadata')?.scrollIntoView({ behavior: 'smooth' })}><Info size={17} /></button><button title="复制图片 (Ctrl+C)" onClick={() => void museApi.desktop.copyAssets([asset.id])}><Export size={17} /></button><button title="更多" onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>{moreOpen && <div className="inspector-more-menu"><button onClick={() => { setPreviewOpen(true); setMoreOpen(false) }}>打开预览</button><button onClick={() => { void museApi.desktop.showItemInFolder(asset.id); setMoreOpen(false) }}>在文件夹中显示</button>{inTrash ? <button onClick={() => { void restoreSelected(); setMoreOpen(false) }}><ClockCounterClockwise size={14} />恢复所选</button> : <button className="danger" onClick={() => { void removeSelected(); setMoreOpen(false) }}><Trash size={14} />移到回收站</button>}</div>}</div></div>
-          <button className="inspector-preview" onClick={() => setPreviewOpen(true)} aria-label="打开大图预览"><img src={asset.previewUrl} alt={asset.filename} /></button>
+          <div className="inspector-nav">
+            <div><button onClick={() => moveFocus(-1)} aria-label="上一张"><ArrowLeft size={16} /></button><span>{index + 1} / {total.toLocaleString('zh-CN')}</span><button onClick={() => moveFocus(1)} aria-label="下一张"><ArrowRight size={16} /></button></div>
+            <div className="inspector-action-buttons">
+              <button title="查看信息" onClick={() => document.getElementById('asset-metadata')?.scrollIntoView({ behavior: 'smooth' })}><Info size={17} /></button>
+              <button title="复制图片 (Ctrl+C)" onClick={() => void museApi.desktop.copyAssets([asset.id])}><Export size={17} /></button>
+              <button type="button" title="置顶参考小窗" aria-label="置顶参考小窗" onClick={() => void pinAsset(asset.id)}><PushPin size={17} /></button>
+              <button title="更多" onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>
+              {moreOpen && <div className="inspector-more-menu"><button onClick={() => { setPreviewOpen(true); setMoreOpen(false) }}>打开预览</button><button onClick={() => { void museApi.desktop.showItemInFolder(asset.id); setMoreOpen(false) }}>在文件夹中显示</button>{inTrash ? <button onClick={() => { void restoreSelected(); setMoreOpen(false) }}><ClockCounterClockwise size={14} />恢复所选</button> : <button className="danger" onClick={() => { void removeSelected(); setMoreOpen(false) }}><Trash size={14} />移到回收站</button>}</div>}
+            </div>
+          </div>
+          <button className="inspector-preview" onClick={() => setPreviewOpen(true)}
+            aria-label={asset.mediaType === 'video' ? '播放视频预览' : '打开大图预览'}>
+            <img src={asset.mediaType === 'video' ? asset.thumbnailUrl : asset.previewUrl} alt={asset.filename} />
+            {asset.mediaType === 'video' && <span className="inspector-video-play" aria-hidden="true"><Play size={24} weight="fill" /></span>}
+          </button>
           <div className="file-title-row"><AssetFilename key={asset.id} asset={asset} /><button className={asset.favorite ? 'favorite active' : 'favorite'} onClick={() => void toggleFavorite(asset.id)} aria-label="收藏"><Star size={19} weight={asset.favorite ? 'fill' : 'regular'} /></button></div>
-          <div id="asset-metadata" className="metadata-line"><span>{asset.extension.toUpperCase()}</span><span>{asset.width} × {asset.height}</span><span>{formatBytes(asset.size)}</span></div>
+          <div id="asset-metadata" className="metadata-line">
+            <span>{asset.extension.toUpperCase()}</span><span>{asset.width} × {asset.height}</span><span>{formatBytes(asset.size)}</span>
+            {asset.mediaType === 'video' && <span title="视频时长">{asset.durationMs ? formatMediaTime(asset.durationMs) : '—'}</span>}
+          </div>
           <div className="inspector-rating" role="group" aria-label="星级评分">
             {[1, 2, 3, 4, 5].map((rating) => <button
               type="button"
@@ -184,6 +259,7 @@ export function Inspector(): React.JSX.Element {
             ><Star size={16} weight={rating <= asset.rating ? 'fill' : 'regular'} /></button>)}
           </div>
           <section className="inspector-section"><h3>文件信息</h3><p>创建：{formatDate(asset.createdAt)}<br />导入：{formatDate(asset.importedAt)}{asset.lastOpenedAt ? <><br />最近使用：{formatDate(asset.lastOpenedAt)}</> : null}</p></section>
+          <AssetNotes key={asset.id} asset={asset} inTrash={inTrash} />
           {asset.colors.length > 0 && <AssetPalette colors={asset.colors} />}
           <AIAnalysis assetId={asset.id} metadata={asset.ai} />
           <section className="inspector-section source-section"><div className="source-heading"><h3>来源</h3>{sources.length > 1 && <span>{sources.length}</span>}</div>
@@ -196,7 +272,7 @@ export function Inspector(): React.JSX.Element {
             {sources.length > 1 && <button className="source-toggle" onClick={() => setShowAllSources((value) => !value)}>{showAllSources ? '收起' : '查看全部来源'}</button>}
             {!sources.length && <div><span>{asset.sourceDomain ?? (asset.importSource === 'local' ? '本地文件' : asset.importSource)}</span><span>{formatDate(asset.sourceSavedAt)}</span></div>}
           </section>
-          <InspectorOrganization key={asset.id} asset={asset} />
+          <InspectorOrganization key={`organization-${asset.id}`} asset={asset} />
         </div>
       )}
     </aside>

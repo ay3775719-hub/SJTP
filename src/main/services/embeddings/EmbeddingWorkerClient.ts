@@ -8,7 +8,7 @@ import { logger } from '../../logger'
 interface WorkerResponse { id: number; ok: boolean; value?: unknown; error?: { code: string; message: string } }
 interface PendingRequest { resolve(value: unknown): void; reject(error: unknown): void }
 interface EmbedResult { vector: ArrayBuffer; inferenceMs: number }
-interface SearchResult { results: Array<{ assetId: string; score: number }>; indexedCount: number; searchMs: number }
+export interface SearchResult { results: Array<{ assetId: string; score: number }>; indexedCount: number; searchMs: number }
 
 export class EmbeddingWorkerClient {
   private worker: Worker | null = null
@@ -26,6 +26,10 @@ export class EmbeddingWorkerClient {
 
   async search(sourceAssetId: string, limit: number, minimumScore?: number): Promise<SearchResult> {
     return this.request('search', { sourceAssetId, limit, minimumScore }) as Promise<SearchResult>
+  }
+
+  async searchGroup(sourceAssetIds: string[], limit: number, minimumScore?: number): Promise<SearchResult> {
+    return this.request('search', { sourceAssetIds, limit, minimumScore }) as Promise<SearchResult>
   }
 
   async dispose(): Promise<void> {

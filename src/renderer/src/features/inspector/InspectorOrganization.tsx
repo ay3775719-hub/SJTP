@@ -6,6 +6,7 @@ import { useAssetStore } from '../../stores/useAssetStore'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { showNotice, useNoticeStore } from '../../stores/useNoticeStore'
+import { flattenFolderTree } from '../sidebar/folderTree'
 
 type Membership = 'folder' | 'tag'
 type NamedItem = { id: string; name: string }
@@ -44,7 +45,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
   const folders = bootstrap?.folders ?? []
   const tags = bootstrap?.tags ?? []
   const attachedFolders = folders.filter((folder) => asset.folderIds.includes(folder.id))
-  const availableFolders = folders.filter((folder) => !asset.folderIds.includes(folder.id))
+  const availableFolders = flattenFolderTree(folders).filter(({ folder }) => !asset.folderIds.includes(folder.id))
   const attachedTagIds = new Set(asset.tags.map((tag) => tag.id))
   const availableTags = tags.filter((tag) => !attachedTagIds.has(tag.id))
 
@@ -55,7 +56,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
       if (event.target instanceof Node && !pickerRef.current?.contains(event.target)) setPicker(null)
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape' || event.isComposing) return
+      if (event.key !== 'Escape' || event.isComposing || pickerRef.current?.closest('[inert]')) return
       event.preventDefault()
       event.stopImmediatePropagation()
       pickerRef.current?.querySelector('button')?.focus()
@@ -133,7 +134,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
       <div className="organization-picker-anchor" ref={picker === 'folder' ? pickerRef : undefined}>
         <button type="button" className="organization-add" title="添加到文件夹" aria-label="添加到文件夹" aria-expanded={picker === 'folder'} onClick={() => setPicker(picker === 'folder' ? null : 'folder')}><Plus size={14} /></button>
         {picker === 'folder' && <div className="selection-popover organization-picker" role="group" aria-label="选择文件夹">
-          {availableFolders.map((folder) => <button type="button" key={folder.id} disabled={busy} onClick={() => void changeMembership('folder', () => folder, true)}>{folder.name}</button>)}
+          {availableFolders.map(({ folder, pathLabel }) => <button type="button" key={folder.id} title={pathLabel} disabled={busy} onClick={() => void changeMembership('folder', () => ({ id: folder.id, name: pathLabel }), true)}>{pathLabel}</button>)}
           {!availableFolders.length && <p>没有可添加的文件夹</p>}
         </div>}
       </div>

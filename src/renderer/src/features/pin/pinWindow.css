@@ -1,0 +1,38 @@
+.pin-window {
+  position: fixed;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: #111317;
+  user-select: none;
+  -webkit-app-region: drag;
+}
+
+.pin-window img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; pointer-events: none; }
+.pin-window img.mirrored { transform: scaleX(-1); }
+.pin-window [role="status"] { position: absolute; bottom: 12px; padding: 5px 8px; border-radius: 5px; background: #111317; }
+
+.pin-hud {
+  position: absolute;
+  top: 6px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(234px, calc(100% - 16px));
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 5px;
+  border: 1px solid #ffffff2b;
+  border-radius: 7px;
+  background: #111317e8;
+  color: #e4e8ee;
+  opacity: 0;
+  transition: opacity 120ms ease;
+  -webkit-app-region: no-drag;
+}
+
+.pin-window:hover .pin-hud, .pin-hud:focus-within { opacity: 1; }
+.pin-hud button { flex: 0 0 27px; height: 26px; display: grid; place-items: center; border-radius: 4px; }
+.pin-hud button:hover, .pin-hud button[aria-pressed="true"] { background: #ffffff24; }
+.pin-hud input { flex: 1 1 auto; min-width: 0; margin: 0 3px; accent-color: #c5d7ee; }

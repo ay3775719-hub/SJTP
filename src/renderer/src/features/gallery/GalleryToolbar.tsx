@@ -1,13 +1,14 @@
 import { ArrowLeft, ArrowsOutSimple, Check, Funnel, GridFour, SlidersHorizontal, SquaresFour, Trash, WarningCircle } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
 import { COLOR_BUCKETS, type ColorBucket } from '@shared/constants/colorBuckets'
-import type { AssetQuery } from '@shared/types/domain'
+import type { AssetOrientation, AssetQuery } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { GalleryZoomControl } from './GalleryZoomControl'
 import { GallerySelectionBar } from './GallerySelectionBar'
-import { clearToolbarFilters, hasFavoriteFilter } from './ActiveFilterBar'
+import { clearToolbarFilters, hasFavoriteFilter, hasTagFilters } from './ActiveFilterBar'
+import { LONG_EDGE_LABELS, ORIENTATION_LABELS } from './dimensionFilters'
 
 const SORT_OPTIONS: ReadonlyArray<readonly [NonNullable<AssetQuery['sort']>, string]> = [
   ['imported-desc', '最新采集在前'],
@@ -23,8 +24,10 @@ export function GalleryToolbar(): React.JSX.Element {
   const total = useAssetStore((state) => state.total)
   const query = useAssetStore((state) => state.query)
   const favoriteSource = useAssetStore((state) => state.favoriteSource)
+  const primaryTagId = useAssetStore((state) => state.primaryTagId)
   const bootstrap = useAssetStore((state) => state.bootstrap)
   const setQuery = useAssetStore((state) => state.setQuery)
+  const toggleTagFilter = useAssetStore((state) => state.toggleTagFilter)
   const setZoom = useAssetStore((state) => state.setZoom)
   const viewMode = useAssetStore((state) => state.viewMode)
   const setViewMode = useAssetStore((state) => state.setViewMode)
@@ -44,9 +47,11 @@ export function GalleryToolbar(): React.JSX.Element {
   const [emptyingTrash, setEmptyingTrash] = useState(false)
   const canShowPopovers = !similarity && selectedCount === 0 && !previewOpen && !compareOpen
   const favoriteFilter = hasFavoriteFilter(query, favoriteSource)
+  const tagFilter = hasTagFilters(query, primaryTagId)
   const favoriteView = query.favorite === true && !favoriteFilter
   const activeFilterCount = (query.formats?.length ? 1 : 0) + (query.minRating ? 1 : 0)
     + (query.colorBuckets?.length ? 1 : 0) + (favoriteFilter ? 1 : 0)
+    + (query.orientation ? 1 : 0) + (query.minLongEdge ? 1 : 0) + (query.similarColorHex ? 1 : 0) + (tagFilter ? 1 : 0)
 
   useEffect(() => {
     if (!filterOpen && !sortOpen) return
@@ -59,7 +64,7 @@ export function GalleryToolbar(): React.JSX.Element {
       if (!actionsRef.current?.contains(event.target as Node)) close()
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (event.key !== 'Escape') return
+      if (event.key !== 'Escape' || actionsRef.current?.closest('[inert]')) return
       event.preventDefault()
       event.stopImmediatePropagation()
       close()
@@ -75,11 +80,11 @@ export function GalleryToolbar(): React.JSX.Element {
   let title = '全部素材'
   if (similarity) title = '相似图片'
   else if (agentResultTitle) title = agentResultTitle
+  else if (query.tagIds?.length && !query.folderId) title = query.tagIds.map((id) => bootstrap?.tags.find((tag) => tag.id === id)?.name ?? '标签').join(' + ')
   else if (query.naturalSearch) title = `搜索：${naturalQuery || '自然语言'}`
   else if (query.search) title = `搜索：${query.search}`
   else if (query.smartCollectionId) title = bootstrap?.smartCollections.find((collection) => collection.id === query.smartCollectionId)?.name ?? '智能集合'
   else if (query.folderId) title = bootstrap?.folders.find((folder) => folder.id === query.folderId)?.name ?? '文件夹'
-  else if (query.tagIds?.length) title = bootstrap?.tags.find((tag) => tag.id === query.tagIds?.[0])?.name ?? '标签'
   else if (query.unclassified) title = '未分类'
   else if (favoriteView) title = '收藏'
   else if (query.deleted) title = '回收站'
@@ -100,10 +105,14 @@ export function GalleryToolbar(): React.JSX.Element {
         if (!(event.target instanceof Element && event.target.closest('.no-drag'))) museApi.window.toggleMaximize()
       }}
     >
-      <div className="gallery-title no-drag">
+      <div className={`gallery-title no-drag ${similarity ? 'similarity-title' : ''}`}>
         {(similarity || agentResultTitle) && <button className="similarity-back" onClick={similarity ? exitSimilarity : exitAgentResult} title="返回之前的素材视图"><ArrowLeft size={16} /></button>}
-        {similarity && <img className="similarity-source-thumb" src={similarity.source.thumbnailUrl} alt="" />}
-        <div><strong>{title}</strong><span>{similarity ? `基于 ${similarity.source.filename} · ${total.toLocaleString('zh-CN')} 项` : `${total.toLocaleString('zh-CN')} 项素材`}</span></div>
+        {similarity && <span className="similarity-source-stack">
+          {similarity.sources.slice(0, 4).map((asset) => <img key={asset.id} className="similarity-source-thumb" src={asset.thumbnailUrl} alt="" title={asset.filename} />)}
+        </span>}
+        <div><strong>{title}</strong><span>{similarity
+          ? `基于 ${similarity.sources.length > 1 ? `${similarity.sources.length} 张参考图` : similarity.source.filename} · ${total.toLocaleString('zh-CN')} 项`
+          : `${total.toLocaleString('zh-CN')} 项素材`}</span></div>
       </div>
       <div className="toolbar-actions no-drag" ref={actionsRef}>
         {selectedCount > 0 ? <GallerySelectionBar /> : <>
@@ -129,15 +138,43 @@ export function GalleryToolbar(): React.JSX.Element {
         {!similarity && filterOpen && <div className="filter-popover">
           <div className="filter-header">
             <div className="filter-title">筛选</div>
-            {activeFilterCount > 0 && <button type="button" className="filter-reset" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter))}>重置筛选</button>}
+            {activeFilterCount > 0 && <button type="button" className="filter-reset" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter, tagFilter, primaryTagId))}>重置筛选</button>}
           </div>
           {!favoriteView && <label><input type="checkbox" checked={favoriteFilter} onChange={(event) => void setQuery({ favorite: event.target.checked || undefined }, 'toolbar')} /> 仅收藏</label>}
           <div className="filter-title">格式</div>
-          <div className="filter-chips">{['jpg', 'png', 'webp', 'gif'].map((format) => {
+          <div className="filter-chips">{['jpg', 'png', 'webp', 'gif', 'mp4', 'mov', 'webm'].map((format) => {
             const active = query.formats?.includes(format) ?? false
             const nextFormats = active ? query.formats?.filter((item) => item !== format) : [...(query.formats ?? []), format]
             return <button key={format} className={active ? 'active' : ''} onClick={() => void setQuery({ formats: nextFormats?.length ? nextFormats : undefined })}>{format.toUpperCase()}</button>
           })}</div>
+          {!!bootstrap?.tags.length && <div className="rating-filter" role="group" aria-label="标签筛选">
+            <div className="filter-title">标签</div>
+            <div className="filter-chips tag-filter-chips">{bootstrap.tags.map((tag) => {
+              const active = query.tagIds?.includes(tag.id) ?? false
+              return <button type="button" key={tag.id} className={active ? 'active' : ''} aria-pressed={active} title={tag.name}
+                onClick={() => void toggleTagFilter(tag.id)}>{tag.name}</button>
+            })}</div>
+          </div>}
+          <div className="rating-filter" role="group" aria-label="构图方向">
+            <div className="filter-title">构图方向</div>
+            <div className="filter-chips">
+              <button type="button" className={!query.orientation ? 'active' : ''} aria-pressed={!query.orientation} onClick={() => void setQuery({ orientation: undefined })}>不限</button>
+              {(Object.keys(ORIENTATION_LABELS) as AssetOrientation[]).map((orientation) => {
+                const active = query.orientation === orientation
+                return <button type="button" key={orientation} className={active ? 'active' : ''} aria-pressed={active} onClick={() => void setQuery({ orientation: active ? undefined : orientation })}>{ORIENTATION_LABELS[orientation]}</button>
+              })}
+            </div>
+          </div>
+          <div className="rating-filter" role="group" aria-label="清晰度">
+            <div className="filter-title">清晰度</div>
+            <div className="filter-chips">
+              <button type="button" className={!query.minLongEdge ? 'active' : ''} aria-pressed={!query.minLongEdge} onClick={() => void setQuery({ minLongEdge: undefined })}>不限</button>
+              {LONG_EDGE_LABELS.map(([edge, label]) => {
+                const active = query.minLongEdge === edge
+                return <button type="button" key={edge} className={active ? 'active' : ''} aria-pressed={active} onClick={() => void setQuery({ minLongEdge: active ? undefined : edge })}>{label}</button>
+              })}
+            </div>
+          </div>
           <div className="rating-filter" role="group" aria-label="最低评分">
             <div className="filter-title">最低评分</div>
             <div className="filter-chips">

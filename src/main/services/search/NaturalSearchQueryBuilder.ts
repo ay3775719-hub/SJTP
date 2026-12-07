@@ -27,6 +27,7 @@ export class NaturalSearchQueryBuilder {
       const key = `ns${index}`
       params[key] = `%${escapeLike(condition.value)}%`
       return `(a.filename LIKE @${key} ESCAPE '\\' OR COALESCE(aia.description,'') LIKE @${key} ESCAPE '\\'
+        OR COALESCE(a.notes,'') LIKE @${key} ESCAPE '\\'
         OR COALESCE(aia.primary_object,'') LIKE @${key} ESCAPE '\\'
         OR COALESCE(aia.primary_object_label,'') LIKE @${key} ESCAPE '\\'
         OR COALESCE(aia.primary_scene,'') LIKE @${key} ESCAPE '\\'

@@ -60,7 +60,7 @@ export class DuplicateDetectionService {
       for (const candidate of candidates) {
         if (this.cancelled) { this.repository.finishRun(runId, 'cancelled', 0, 0); this.emit(); return this.status() }
         const fingerprint = `${candidate.hash}:${candidate.size}`
-        if (candidate.pHashStatus !== 'completed' || candidate.sourceFingerprint !== fingerprint || !candidate.pHash) {
+        if (candidate.path && (candidate.pHashStatus !== 'completed' || candidate.sourceFingerprint !== fingerprint || !candidate.pHash)) {
           try { this.repository.savePerceptualHash(candidate.id, fingerprint, await computePerceptualHash(candidate.path)) }
           catch (error) { this.repository.failPerceptualHash(candidate.id, fingerprint, 'hash_failed', error instanceof Error ? error.message : String(error)) }
           hashesSinceProgress += 1

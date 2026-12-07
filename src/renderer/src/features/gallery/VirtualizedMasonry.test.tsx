@@ -2,11 +2,12 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import type { Asset } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { VirtualizedMasonry } from './VirtualizedMasonry'
 
-const list = vi.hoisted(() => vi.fn())
-vi.mock('../../api/client', () => ({ museApi: { assets: { list } } }))
+const { list, toggleFavorite } = vi.hoisted(() => ({ list: vi.fn(), toggleFavorite: vi.fn() }))
+vi.mock('../../api/client', () => ({ museApi: { assets: { list, toggleFavorite } } }))
 
 let root: Root
 let container: HTMLDivElement
@@ -73,6 +74,55 @@ describe('Gallery empty states', () => {
     await act(async () => container.querySelector<HTMLButtonElement>('.empty-library button')!.click())
     expect(container.querySelector('.empty-library h2')?.textContent).toBe('所有素材都已归类')
     expect(container.querySelector('.empty-library button')).toBeNull()
+  })
+})
+
+describe('Gallery card actions', () => {
+  const asset = { id: 'rated', filename: 'rated.png', extension: 'png', width: 120, height: 90, rating: 4, favorite: false } as Asset
+  const card = (): HTMLElement => container.querySelector('.asset-card[role="button"][aria-label="rated.png"]')!
+
+  it('toggles the favorite control without altering the selection or opening preview', async () => {
+    const selectedIds = new Set(['other', 'another'])
+    toggleFavorite.mockResolvedValueOnce({ ...asset, favorite: true }).mockResolvedValueOnce(asset)
+    act(() => useAssetStore.setState({ assets: [asset], selectedIds, focusedId: 'other' }))
+    const control = card().querySelector<HTMLButtonElement>('.asset-quick-favorite')!
+    expect(control.getAttribute('aria-label')).toBe('收藏')
+    expect(control.getAttribute('aria-pressed')).toBe('false')
+    expect(card().querySelector('.asset-rating-badge[aria-label="评分 4 星"]')?.textContent).toBe('4')
+
+    await act(async () => control.click())
+    expect(toggleFavorite).toHaveBeenCalledExactlyOnceWith('rated')
+    expect(control.className).toBe('asset-favorite')
+    expect(control.getAttribute('aria-pressed')).toBe('true')
+    expect(control.getAttribute('aria-label')).toBe('取消收藏')
+    act(() => {
+      control.dispatchEvent(new MouseEvent('click', { detail: 2, bubbles: true }))
+      control.dispatchEvent(new MouseEvent('dblclick', { detail: 2, bubbles: true }))
+      control.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }))
+    })
+    expect(toggleFavorite).toHaveBeenCalledTimes(1)
+    await act(async () => control.click())
+    expect(control.className).toBe('asset-quick-favorite')
+    expect(useAssetStore.getState().selectedIds).toBe(selectedIds)
+    expect(useAssetStore.getState().focusedId).toBe('other')
+    expect(useAssetStore.getState().previewOpen).toBe(false)
+  })
+
+  it('opens the focused card with Enter and hides an unrated card’s quick favorite in trash', () => {
+    act(() => useAssetStore.setState({ assets: [{ ...asset, rating: 0 }], query: { deleted: true } }))
+    expect(card().tabIndex).toBe(0)
+    expect(card().querySelector('.asset-rating-badge, .asset-quick-favorite')).toBeNull()
+    act(() => card().dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })))
+    expect(useAssetStore.getState().focusedId).toBe('rated')
+    expect(useAssetStore.getState().previewOpen).toBe(true)
+  })
+
+  it('keeps the existing selection when Space previews its focused card', () => {
+    const selectedIds = new Set([asset.id, 'other'])
+    act(() => useAssetStore.setState({ assets: [asset], selectedIds, focusedId: asset.id }))
+    act(() => card().dispatchEvent(new KeyboardEvent('keydown', { key: ' ', bubbles: true, cancelable: true })))
+    expect(useAssetStore.getState().selectedIds).toBe(selectedIds)
+    expect(useAssetStore.getState().previewOpen).toBe(true)
   })
 })
 

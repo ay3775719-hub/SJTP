@@ -22,7 +22,9 @@ const api: MuseAPI = {
     minimize: () => ipcRenderer.send(IPC.window.minimize),
     toggleMaximize: () => ipcRenderer.send(IPC.window.toggleMaximize),
     close: () => ipcRenderer.send(IPC.window.close),
-    toggleFullscreen: () => ipcRenderer.send(IPC.window.toggleFullscreen)
+    toggleFullscreen: () => ipcRenderer.send(IPC.window.toggleFullscreen),
+    setOpacity: (opacity) => ipcRenderer.invoke(IPC.window.setOpacity, opacity),
+    setAlwaysOnTop: (value) => ipcRenderer.invoke(IPC.window.setAlwaysOnTop, value)
   },
   ai: {
     getSettings: () => ipcRenderer.invoke(IPC.ai.getSettings),
@@ -53,10 +55,13 @@ const api: MuseAPI = {
     get: (id) => ipcRenderer.invoke(IPC.assets.get, id),
     pickAndImport: (folderId) => ipcRenderer.invoke(IPC.assets.pickAndImport, folderId),
     importPaths: (paths, folderId) => ipcRenderer.invoke(IPC.assets.importPaths, { paths, source: 'local', folderId }),
+    saveCapturedFrame: (input) => ipcRenderer.invoke(IPC.assets.saveCapturedFrame, input),
     importClipboard: (folderId) => ipcRenderer.invoke(IPC.assets.importClipboard, folderId),
     toggleFavorite: (id) => ipcRenderer.invoke(IPC.assets.toggleFavorite, id),
     setFavorite: (assetIds, favorite) => ipcRenderer.invoke(IPC.assets.setFavorite, { assetIds, favorite }),
     setRating: (assetIds, rating) => ipcRenderer.invoke(IPC.assets.setRating, { assetIds, rating }),
+    setNotes: (id, notes) => ipcRenderer.invoke(IPC.assets.setNotes, { id, notes }),
+    export: (options) => ipcRenderer.invoke(IPC.assets.export, options),
     rename: (id, filename) => ipcRenderer.invoke(IPC.assets.rename, { id, filename }),
     remove: (ids) => ipcRenderer.invoke(IPC.assets.remove, ids),
     restore: (ids) => ipcRenderer.invoke(IPC.assets.restore, ids),
@@ -73,8 +78,13 @@ const api: MuseAPI = {
   },
   files: { getPath: (file) => webUtils.getPathForFile(file) },
   desktop: {
+    inspectLibraryHealth: () => ipcRenderer.invoke(IPC.desktop.inspectLibraryHealth),
+    cleanupOrphanThumbnails: () => ipcRenderer.invoke(IPC.desktop.cleanupOrphanThumbnails),
+    compactDatabase: () => ipcRenderer.invoke(IPC.desktop.compactDatabase),
     openFileDialog: (folderId) => ipcRenderer.invoke(IPC.desktop.openFileDialog, folderId),
     openFolderDialog: () => ipcRenderer.invoke(IPC.desktop.openFolderDialog),
+    pinAsset: (assetId) => ipcRenderer.invoke(IPC.desktop.pinAsset, assetId),
+    openLastExportFolder: () => ipcRenderer.invoke(IPC.desktop.openLastExportFolder),
     showItemInFolder: (assetId) => ipcRenderer.invoke(IPC.desktop.showItemInFolder, assetId),
     openExternal: (url) => ipcRenderer.invoke(IPC.desktop.openExternal, url),
     copyFile: (assetId) => ipcRenderer.invoke(IPC.desktop.copyFile, assetId),
@@ -101,6 +111,9 @@ const api: MuseAPI = {
   tags: {
     list: () => ipcRenderer.invoke(IPC.tags.list),
     create: (name) => ipcRenderer.invoke(IPC.tags.create, { name }),
+    rename: (id, name) => ipcRenderer.invoke(IPC.tags.rename, { id, name }),
+    remove: (id) => ipcRenderer.invoke(IPC.tags.remove, id),
+    merge: (sourceId, targetId) => ipcRenderer.invoke(IPC.tags.merge, { sourceId, targetId }),
     attach: (assetIds, tagId) => ipcRenderer.invoke(IPC.tags.attach, { assetIds, tagId }),
     detach: (assetIds, tagId) => ipcRenderer.invoke(IPC.tags.detach, { assetIds, tagId })
   },
@@ -130,6 +143,7 @@ const api: MuseAPI = {
     getStatus: () => ipcRenderer.invoke(IPC.visualSimilarity.getStatus),
     prepare: () => ipcRenderer.invoke(IPC.visualSimilarity.prepare),
     findSimilar: (sourceAssetId, limit = 100, minimumScore) => ipcRenderer.invoke(IPC.visualSimilarity.findSimilar, { sourceAssetId, limit, minimumScore }),
+    findSimilarGroup: (sourceAssetIds, limit = 100, minimumScore) => ipcRenderer.invoke(IPC.visualSimilarity.findSimilarGroup, { sourceAssetIds, limit, minimumScore }),
     pause: () => ipcRenderer.invoke(IPC.visualSimilarity.pause),
     resume: () => ipcRenderer.invoke(IPC.visualSimilarity.resume),
     rebuild: () => ipcRenderer.invoke(IPC.visualSimilarity.rebuild),

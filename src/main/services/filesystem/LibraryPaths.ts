@@ -1,5 +1,10 @@
 import { existsSync, mkdirSync } from 'node:fs'
-import { join } from 'node:path'
+import { isAbsolute, join, relative, sep } from 'node:path'
+
+export function isWithin(root: string, candidate: string): boolean {
+  const path = relative(root, candidate)
+  return path !== '' && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path)
+}
 
 export interface LibraryDirectories {
   root: string

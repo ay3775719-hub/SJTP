@@ -7,6 +7,7 @@ import { rgbToLab } from '../../services/thumbnails/PaletteService'
 import type { PaletteResult } from '../../services/thumbnails/PaletteService'
 
 const ASSET_AI_JOIN_SQL = 'LEFT JOIN asset_ai_analysis aia ON aia.asset_id = a.id'
+type AssetMediaKind = 'preview' | 'thumbnail'
 const ASSET_SELECT_SQL = `
   SELECT a.*, aia.status AS ai_status, aia.provider AS ai_provider, aia.model AS ai_model,
     aia.schema_version AS ai_schema_version, aia.description AS ai_description,
@@ -29,12 +30,14 @@ interface AssetRow {
   path: string
   thumbnail_path: string | null
   mime_type: string
+  duration_ms: number | null
   extension: string
   width: number
   height: number
   size: number
   favorite: number
   rating: number
+  notes?: string | null
   created_at: string
   imported_at: string
   last_opened_at: string | null
@@ -72,6 +75,7 @@ export interface NewAssetRecord {
   path: string
   thumbnailPath: string
   mimeType: string
+  durationMs?: number | null
   extension: string
   width: number
   height: number
@@ -84,6 +88,8 @@ export interface NewAssetRecord {
   colorAnalysis: ColorAnalysis
   thumbnails: Array<{ size: string; path: string; width: number; height: number; bytes: number }>
   folderId?: string
+  additionalFolderIds?: string[]
+  notes?: string
 }
 
 const parseStringArray = (value: string | null): string[] => {
@@ -99,7 +105,7 @@ const parseStringArray = (value: string | null): string[] => {
 export class AssetRepository {
   constructor(
     private readonly db: DatabaseSync,
-    private readonly toLocalUrl: (absolutePath: string) => string
+    private readonly toLocalUrl: (absolutePath: string, id: string, kind: AssetMediaKind) => string
   ) {}
 
   findIdByHash(hash: string): string | null {
@@ -112,10 +118,10 @@ export class AssetRepository {
       this.db.prepare(`
         INSERT INTO assets (
           id, filename, original_filename, path, thumbnail_path, mime_type, extension,
-          width, height, size, hash, import_source, created_at, updated_at, imported_at
+          width, height, duration_ms, size, hash, import_source, created_at, updated_at, imported_at, notes
         ) VALUES (
           @id, @filename, @originalFilename, @path, @thumbnailPath, @mimeType, @extension,
-          @width, @height, @size, @hash, @importSource, @createdAt, @importedAt, @importedAt
+          @width, @height, @durationMs, @size, @hash, @importSource, @createdAt, @importedAt, @importedAt, @notes
         )
       `).run({
         id: record.id,
@@ -127,11 +133,13 @@ export class AssetRepository {
         extension: record.extension,
         width: record.width,
         height: record.height,
+        durationMs: record.durationMs ?? null,
         size: record.size,
         hash: record.hash,
         importSource: record.importSource,
         createdAt: record.createdAt,
-        importedAt: record.importedAt
+        importedAt: record.importedAt,
+        notes: record.notes ?? ''
       })
 
       const thumbnailStatement = this.db.prepare(`
@@ -154,9 +162,11 @@ export class AssetRepository {
       this.db.prepare(`INSERT INTO asset_color_analysis (asset_id,average_hex,brightness,saturation,temperature,analyzed_at) VALUES (?,?,?,?,?,?)`)
         .run(record.id, record.colorAnalysis.averageHex, record.colorAnalysis.brightness, record.colorAnalysis.saturation, record.colorAnalysis.temperature, record.importedAt)
 
-      if (record.folderId) {
-        this.db.prepare('INSERT INTO asset_folders (asset_id, folder_id, created_at) VALUES (?, ?, ?)')
-          .run(record.id, record.folderId, record.importedAt)
+      const folderIds = new Set(record.additionalFolderIds)
+      if (record.folderId) folderIds.add(record.folderId)
+      if (folderIds.size) {
+        const attach = this.db.prepare('INSERT INTO asset_folders (asset_id, folder_id, created_at) VALUES (?, ?, ?)')
+        for (const folderId of folderIds) attach.run(record.id, folderId, record.importedAt)
       }
       this.db.prepare('INSERT INTO assets_fts (asset_id, filename, description, tags, folders) VALUES (?, ?, ?, ?, ?)')
         .run(record.id, record.filename, '', '', '')
@@ -238,22 +248,61 @@ export class AssetRepository {
     if (query.favorite !== undefined) { where.push('a.favorite = @favorite'); params.favorite = query.favorite ? 1 : 0 }
     if (query.recent === 'added') where.push("a.imported_at >= datetime('now', '-30 days')")
     if (query.recent === 'opened') where.push("a.last_opened_at >= datetime('now', '-30 days')")
-    if (query.folderId) { where.push('EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id AND af.folder_id = @folderId)'); params.folderId = query.folderId }
-    if (query.unclassified === true) where.push('NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)')
-    if (query.tagIds?.length) {
-      const placeholders = query.tagIds.map((_, index) => `@tag${index}`)
-      where.push(`EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND at.tag_id IN (${placeholders.join(',')}))`)
-      query.tagIds.forEach((id, index) => { params[`tag${index}`] = id })
+    if (query.folderId) {
+      where.push(`a.id IN (
+        WITH RECURSIVE subtree(id) AS (
+          SELECT @folderId
+          UNION
+          SELECT f.id FROM folders f JOIN subtree s ON f.parent_id = s.id
+        )
+        SELECT af.asset_id FROM asset_folders af JOIN subtree s ON af.folder_id = s.id
+      )`)
+      params.folderId = query.folderId
     }
+    if (query.unclassified === true) where.push('NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = a.id)')
+    const tagIds = [...new Set(query.tagIds)]
+    tagIds.forEach((id, index) => {
+      const parameter = `tag${index}`
+      where.push(`EXISTS (SELECT 1 FROM asset_tags at WHERE at.asset_id = a.id AND at.tag_id = @${parameter})`)
+      params[parameter] = id
+    })
     if (query.formats?.length) {
       const placeholders = query.formats.map((_, index) => `@format${index}`)
       where.push(`a.extension IN (${placeholders.join(',')})`)
       query.formats.forEach((format, index) => { params[`format${index}`] = format.toLowerCase() })
     }
     if (query.minRating !== undefined) { where.push('a.rating >= @minRating'); params.minRating = query.minRating }
+    if (query.orientation) {
+      where.push('a.width > 0 AND a.height > 0')
+      if (query.orientation === 'square') where.push('ABS(a.width - a.height) * 20 <= MAX(a.width, a.height)')
+      else {
+        where.push('ABS(a.width - a.height) * 20 > MAX(a.width, a.height)')
+        where.push(query.orientation === 'portrait' ? 'a.height > a.width' : 'a.width > a.height')
+      }
+    }
+    if (query.minLongEdge !== undefined && query.minLongEdge > 0) {
+      where.push('MAX(a.width, a.height) >= @minLongEdge')
+      params.minLongEdge = query.minLongEdge
+    }
     if (query.colorBuckets?.length) {
       const clauses = [...new Set(query.colorBuckets)].map((bucket, index) => buildColorBucketPredicate(bucket, `colorBucket${index}`, params))
       where.push(`(${clauses.join(' OR ')})`)
+    }
+    if (query.similarColorHex) {
+      const { r, g, b } = hexToRgb(query.similarColorHex)
+      const { l, a, b: labB } = rgbToLab(r, g, b)
+      const delta = 24
+      Object.assign(params, { similarL: l, similarA: a, similarB: labB, similarDelta: delta, similarDistSq: delta * delta })
+      where.push(`EXISTS (
+        SELECT 1 FROM asset_colors sc WHERE sc.asset_id = a.id
+          AND sc.lab_l BETWEEN @similarL - @similarDelta AND @similarL + @similarDelta
+          AND sc.lab_a BETWEEN @similarA - @similarDelta AND @similarA + @similarDelta
+          AND sc.lab_b BETWEEN @similarB - @similarDelta AND @similarB + @similarDelta
+          AND COALESCE(sc.ratio, sc.population, 0) >= 0.05
+          AND (sc.lab_l - @similarL) * (sc.lab_l - @similarL)
+            + (sc.lab_a - @similarA) * (sc.lab_a - @similarA)
+            + (sc.lab_b - @similarB) * (sc.lab_b - @similarB) <= @similarDistSq
+      )`)
     }
     if (query.sourceDomains?.length) {
       const placeholders = query.sourceDomains.map((_, index) => `@sourceDomain${index}`)
@@ -266,6 +315,7 @@ export class AssetRepository {
       const aiColumns = ['aia.description', 'aia.primary_object_label', 'aia.primary_scene_label', 'aia.primary_style_label']
       const matches = [
         `a.filename ${likeSearch}`,
+        `COALESCE(a.notes, '') ${likeSearch}`,
         `EXISTS (SELECT 1 FROM asset_tags at JOIN tags t ON t.id = at.tag_id WHERE at.asset_id = a.id AND t.name ${likeSearch})`,
         `EXISTS (SELECT 1 FROM asset_folders af JOIN folders f ON f.id = af.folder_id WHERE af.asset_id = a.id AND f.name ${likeSearch})`,
         ...aiColumns.map((column) => `${options?.includeAiTermsInSearch ? column : `COALESCE(${column}, '')`} ${likeSearch}`)
@@ -316,6 +366,16 @@ export class AssetRepository {
     return affected
   }
 
+  setNotes(id: string, notes: string): Asset {
+    const result = this.db.prepare(
+      "UPDATE assets SET notes = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL"
+    ).run(notes, id)
+    if (!result.changes) throw new Error('Asset not found')
+    const asset = this.get(id)
+    if (!asset) throw new Error('Asset not found')
+    return asset
+  }
+
   rename(id: string, filename: string): Asset {
     return runTransaction(this.db, () => {
       const result = this.db.prepare(
@@ -357,8 +417,17 @@ export class AssetRepository {
     return openedAt
   }
 
-  getFilePath(id: string): string | null {
-    const row = this.db.prepare('SELECT path FROM assets WHERE id = ?').get(id) as unknown as { path: string } | undefined
+  getFilePath(id: string, kind: AssetMediaKind = 'preview'): string | null {
+    const row = this.db.prepare(
+      "SELECT CASE WHEN ? = 'thumbnail' THEN COALESCE(thumbnail_path, path) ELSE path END AS path FROM assets WHERE id = ?"
+    ).get(kind, id) as unknown as { path: string } | undefined
+    return row?.path ?? null
+  }
+
+  getAnalysisImagePath(id: string): string | null {
+    const row = this.db.prepare(
+      "SELECT CASE WHEN mime_type LIKE 'video/%' THEN thumbnail_path ELSE path END AS path FROM assets WHERE id = ?"
+    ).get(id) as unknown as { path: string | null } | undefined
     return row?.path ?? null
   }
 
@@ -368,7 +437,10 @@ export class AssetRepository {
   }
 
   listMissingColorAnalysis(limit = 25): Array<{ id: string; path: string }> {
-    return this.db.prepare(`SELECT a.id,a.path FROM assets a LEFT JOIN asset_color_analysis aca ON aca.asset_id=a.id WHERE aca.asset_id IS NULL ORDER BY a.imported_at LIMIT ?`).all(limit) as unknown as Array<{ id: string; path: string }>
+    return this.db.prepare(`SELECT a.id,CASE WHEN a.mime_type LIKE 'video/%' THEN a.thumbnail_path ELSE a.path END AS path
+      FROM assets a LEFT JOIN asset_color_analysis aca ON aca.asset_id=a.id
+      WHERE aca.asset_id IS NULL AND (a.mime_type NOT LIKE 'video/%' OR a.thumbnail_path IS NOT NULL)
+      ORDER BY a.imported_at LIMIT ?`).all(limit) as unknown as Array<{ id: string; path: string }>
   }
 
   saveColorAnalysis(assetId: string, palette: PaletteResult): void {
@@ -463,11 +535,13 @@ export class AssetRepository {
       const colorAnalysisRow = colorAnalysisByAsset.get(row.id)
       return {
         id: row.id, filename: row.filename, originalFilename: row.original_filename, mimeType: row.mime_type,
+        mediaType: row.mime_type.startsWith('video/') ? 'video' : 'image', durationMs: row.duration_ms ?? null,
         extension: row.extension, width: row.width, height: row.height, size: row.size, favorite: row.favorite === 1,
-        rating: row.rating, createdAt: row.created_at, importedAt: row.imported_at, lastOpenedAt: row.last_opened_at,
+        rating: row.rating, notes: row.notes ?? '', createdAt: row.created_at, importedAt: row.imported_at, lastOpenedAt: row.last_opened_at,
         sourceUrl: row.source_url, sourceDomain: row.source_domain, sourceTitle: row.source_title, sourceAuthor: row.source_author,
         sourceSavedAt: row.source_saved_at, importSource: row.import_source,
-        thumbnailUrl: this.toLocalUrl(row.thumbnail_path ?? row.path), previewUrl: this.toLocalUrl(row.path),
+        thumbnailUrl: this.toLocalUrl(row.thumbnail_path ?? row.path, row.id, 'thumbnail'),
+        previewUrl: this.toLocalUrl(row.path, row.id, 'preview'),
         colors: (colorsByAsset.get(row.id) ?? []).map(({ hex, population, ratio, hue, saturation, lightness }) => ({ hex, population: population ?? undefined, ratio: ratio ?? undefined, hue: hue ?? undefined, saturation: saturation ?? undefined, lightness: lightness ?? undefined })),
         colorAnalysis: colorAnalysisRow ? { averageHex: colorAnalysisRow.average_hex, brightness: colorAnalysisRow.brightness, saturation: colorAnalysisRow.saturation, temperature: colorAnalysisRow.temperature } : null,
         tags: (tagsByAsset.get(row.id) ?? []).map(({ asset_id: _assetId, ...tag }) => tag),

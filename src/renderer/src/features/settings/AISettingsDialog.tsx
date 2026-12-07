@@ -4,6 +4,7 @@ import type { AIProviderId, AIRunMode, LibraryBackupResult, LibraryMergeResult, 
 import { useAIStore } from '../../stores/useAIStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { museApi } from '../../api/client'
+import { LibraryHealthSettings } from './LibraryHealthSettings'
 
 export { AIQueueStatusBar, VisualIndexStatusBar } from './StatusBars'
 
@@ -48,6 +49,7 @@ export function AISettingsDialog(): React.JSX.Element | null {
       <header><div><h2 id="ai-settings-title">Muse 设置</h2><p>管理 Library 迁移、本地索引和可选 AI 能力。</p></div><button onClick={store.closeSettings} aria-label="关闭"><X size={18} /></button></header>
       <div className="ai-settings-content">
         <LibraryTransferSettings />
+        <LibraryHealthSettings />
         <div className="settings-group"><span className="settings-group-label">AI 模式</span><div className="ai-mode-switch">{(Object.keys(MODE_COPY) as AIRunMode[]).map((mode) => <button key={mode} className={settings.runMode === mode ? 'active' : ''} onClick={() => selectMode(mode)}>{mode === 'local-only' ? <Cpu size={15} /> : mode === 'cloud-only' ? <Cloud size={15} /> : <PlugsConnected size={15} />}{MODE_COPY[mode].label}</button>)}</div></div>
         <div className="settings-field"><span>AI 引擎</span><select value={settings.providerId} onChange={(event) => selectProvider(event.target.value as AIProviderId)}>{allowedProviders.map((item) => <option key={item.id} value={item.id}>{item.name}{item.id === 'codex-chatgpt' ? ' · 推荐' : ` · ${item.kind === 'local' ? '本地' : item.kind === 'cloud' ? '云端' : '自定义'}`}</option>)}</select></div>
 

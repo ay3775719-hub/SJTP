@@ -11,7 +11,7 @@ import { Inspector } from './Inspector'
 const api = vi.hoisted(() => ({
   app: { onLibraryChanged: vi.fn() },
   window: { toggleMaximize: vi.fn() },
-  assets: { sources: vi.fn(), setRating: vi.fn(), rename: vi.fn() },
+  assets: { sources: vi.fn(), setRating: vi.fn(), rename: vi.fn(), setNotes: vi.fn() },
   folders: { attachAssets: vi.fn(), detachAssets: vi.fn() },
   tags: { attach: vi.fn(), detach: vi.fn(), create: vi.fn() }
 }))
@@ -25,7 +25,7 @@ const asset: Asset = {
   createdAt: '2026-01-01T00:00:00.000Z', importedAt: '2026-01-02T00:00:00.000Z', lastOpenedAt: null,
   sourceUrl: null, sourceDomain: null, sourceTitle: null, sourceAuthor: null, sourceSavedAt: null, importSource: 'local',
   thumbnailUrl: 'muse://local/thumb.png', previewUrl: 'muse://local/sample.png',
-  colors: [{ hex: '#ab12cd' }], colorAnalysis: null, tags: [attachedTag], folderIds: ['inbox'], ai: null
+  colors: [{ hex: '#ab12cd' }, { hex: '#1969dc' }], colorAnalysis: null, tags: [attachedTag], folderIds: ['inbox'], ai: null
 }
 const bootstrap: BootstrapPayload = {
   appVersion: 'test', platform: 'darwin', libraryName: 'test', libraryPath: '',
@@ -50,6 +50,7 @@ beforeEach(async () => {
   api.assets.sources.mockResolvedValue([])
   api.assets.setRating.mockResolvedValue(1)
   api.assets.rename.mockImplementation(async (id: string, filename: string) => ({ ...asset, id, filename }))
+  api.assets.setNotes.mockImplementation(async (id: string, notes: string) => ({ ...asset, id, notes }))
   api.app.onLibraryChanged.mockReturnValue(() => {})
   api.tags.create.mockImplementation(async (name: string) => ({ id: 'new-tag', name, type: 'manual' }))
   useAIStore.setState(useAIStore.getInitialState())
@@ -76,9 +77,11 @@ const labeledButton = (label: string): HTMLButtonElement => container.querySelec
 const namedButton = (name: string, within: ParentNode = container): HTMLButtonElement =>
   [...within.querySelectorAll<HTMLButtonElement>('button')].find((element) => element.textContent === name)!
 const nameInput = (): HTMLInputElement => container.querySelector<HTMLInputElement>('input[aria-label="文件名"]')!
+const noteInput = (): HTMLTextAreaElement => container.querySelector<HTMLTextAreaElement>('textarea[aria-label="备注"]')!
 
-function type(input: HTMLInputElement, value: string): void {
-  Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(input, value)
+function type(input: HTMLInputElement | HTMLTextAreaElement, value: string): void {
+  const prototype = input instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype
+  Object.getOwnPropertyDescriptor(prototype, 'value')!.set!.call(input, value)
   input.dispatchEvent(new Event('input', { bubbles: true }))
 }
 
@@ -145,6 +148,51 @@ describe('Inspector editing', () => {
     await act(async () => labeledButton('复制颜色 #AB12CD').click())
     expect(writeText).toHaveBeenCalledExactlyOnceWith('#AB12CD')
     expect(useNoticeStore.getState().notice).toMatchObject({ message: '已复制颜色 #AB12CD', tone: 'success' })
+  })
+
+  it('saves notes on blur and Ctrl+Enter and patches the gallery, comparison and preview', async () => {
+    act(() => useAssetStore.setState({ comparedAssets: [asset], previewContext: { assets: [asset], focusedId: asset.id } }))
+    const textarea = noteInput()
+    act(() => { textarea.focus(); type(textarea, '法式冷感棚拍提示词') })
+    await act(async () => textarea.blur())
+    expect(api.assets.setNotes).toHaveBeenCalledExactlyOnceWith(asset.id, '法式冷感棚拍提示词')
+    expect(container.querySelector('.asset-notes [role="status"]')?.textContent).toBe('已保存')
+    const updated = useAssetStore.getState()
+    expect(updated.assets[0]?.notes).toBe('法式冷感棚拍提示词')
+    expect(updated.comparedAssets[0]?.notes).toBe('法式冷感棚拍提示词')
+    expect(updated.previewContext?.assets[0]?.notes).toBe('法式冷感棚拍提示词')
+
+    act(() => { textarea.focus(); type(textarea, '低机位') })
+    const shortcut = new KeyboardEvent('keydown', { key: 'Enter', ctrlKey: true, bubbles: true, cancelable: true })
+    await act(async () => { textarea.dispatchEvent(shortcut) })
+    expect(shortcut.defaultPrevented).toBe(true)
+    expect(api.assets.setNotes).toHaveBeenLastCalledWith(asset.id, '低机位')
+    await act(async () => textarea.blur())
+    expect(api.assets.setNotes).toHaveBeenCalledTimes(2)
+  })
+
+  it('cancels the unsaved draft on Escape, resets it on asset change and disables editing in trash', async () => {
+    act(() => useAssetStore.setState(({ assets }) => ({ assets: [{ ...assets[0]!, notes: '已存备注' }, assets[1]!] })))
+    const textarea = noteInput()
+    act(() => { textarea.focus(); type(textarea, '放弃这次修改') })
+    await act(async () => press(textarea, 'Escape'))
+    expect(textarea.value).toBe('已存备注')
+    expect(document.activeElement).not.toBe(textarea)
+    expect(api.assets.setNotes).not.toHaveBeenCalled()
+    act(() => { textarea.focus(); type(textarea, '临时草稿') })
+    await act(async () => useAssetStore.setState({ focusedId: 'other', query: { deleted: true } }))
+    expect(noteInput().value).toBe('')
+    expect(noteInput().disabled).toBe(true)
+  })
+
+  it('filters by the primary swatch button and by the right-clicked swatch', async () => {
+    await act(async () => labeledButton('按主色调找同色系').click())
+    expect(setQuery).toHaveBeenLastCalledWith({ similarColorHex: '#AB12CD' })
+    const context = new MouseEvent('contextmenu', { bubbles: true, cancelable: true, button: 2 })
+    await act(async () => { labeledButton('复制颜色 #1969DC').dispatchEvent(context) })
+    expect(context.defaultPrevented).toBe(true)
+    expect(setQuery).toHaveBeenLastCalledWith({ similarColorHex: '#1969DC' })
+    expect(writeText).not.toHaveBeenCalled()
   })
 
   it('navigates by folder, detaches with undo, and lists only available folders when adding', async () => {

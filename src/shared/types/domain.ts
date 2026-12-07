@@ -174,12 +174,15 @@ export interface Asset {
   filename: string
   originalFilename: string
   mimeType: string
+  mediaType?: 'image' | 'video'
+  durationMs?: number | null
   extension: string
   width: number
   height: number
   size: number
   favorite: boolean
   rating: number
+  notes?: string
   createdAt: string
   importedAt: string
   lastOpenedAt: string | null
@@ -196,6 +199,27 @@ export interface Asset {
   tags: Tag[]
   folderIds: string[]
   ai: AIMetadata | null
+}
+
+export type AssetExportFormat = 'original' | 'jpg' | 'png' | 'webp'
+export type AssetExportNaming = 'original' | 'sequence'
+
+export interface AssetExportOptions {
+  assetIds: string[]
+  destinationDir: string
+  format: AssetExportFormat
+  quality?: number
+  maxLongEdge?: number | null
+  naming: AssetExportNaming
+  prefix?: string
+}
+
+export interface AssetExportResult {
+  exportedCount: number
+  failedCount: number
+  destinationDir: string
+  files: string[]
+  failures: Array<{ assetId: string; filename: string; message: string }>
 }
 
 export interface VisualIndexStatus {
@@ -227,6 +251,7 @@ export interface VisualSimilarityItem {
 
 export interface VisualSimilarityResult {
   source: Asset
+  sources?: Asset[]
   results: VisualSimilarityItem[]
   indexedCount: number
   totalEligible: number
@@ -486,6 +511,8 @@ export interface SmartCollection {
   updatedAt: string
 }
 
+export type AssetOrientation = 'portrait' | 'landscape' | 'square'
+
 export interface AssetQuery {
   search?: string
   naturalSearch?: NaturalSearchExpression
@@ -500,7 +527,10 @@ export interface AssetQuery {
   smartCollectionId?: string
   formats?: string[]
   colorBuckets?: ColorBucket[]
+  similarColorHex?: string
   minRating?: number
+  orientation?: AssetOrientation
+  minLongEdge?: number
   sourceDomains?: string[]
   sourceTypes?: Array<'web'>
   sort?: 'imported-desc' | 'imported-asc' | 'name-asc' | 'name-desc' | 'size-desc' | 'width-desc' | 'height-desc'
@@ -560,6 +590,29 @@ export interface LibraryMergeResult {
   failureCount: number
 }
 
+export interface LibraryHealthReport {
+  totalAssets: number
+  missingOriginals: Array<{ assetId: string; filename: string }>
+  missingOriginalCount: number
+  orphanThumbnailCount: number
+  orphanThumbnailBytes: number
+  databaseBytes: number
+  reclaimableDbBytes: number
+  unanalyzedAiCount: number
+  checkedAt: string
+}
+
+export interface OrphanCleanupResult {
+  removedCount: number
+  freedBytes: number
+}
+
+export interface DatabaseCompactResult {
+  beforeBytes: number
+  afterBytes: number
+  freedBytes: number
+}
+
 export type LibraryTransferStatus =
   | { state: 'idle' }
   | { state: 'backing_up'; destinationPath: string }
@@ -614,6 +667,7 @@ export type DesktopAction =
   | { type: 'delete-smart-collection'; smartCollectionId: string }
   | { type: 'analyze-assets'; assetIds: string[] }
   | { type: 'find-similar'; assetId: string }
+  | { type: 'find-similar-group'; assetIds: string[] }
   | { type: 'open-duplicates' }
   | { type: 'open-ai-settings' }
   | { type: 'open-muse-ai' }

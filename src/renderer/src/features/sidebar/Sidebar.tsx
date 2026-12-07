@@ -1,17 +1,18 @@
-import { useEffect, useRef, useState, type ComponentType } from 'react'
+import { useEffect, useMemo, useRef, useState, type ComponentType, type MouseEventHandler } from 'react'
 import type { IconProps } from '@phosphor-icons/react'
-import { ChatCircleDots, ClockCounterClockwise, Copy, DotsThree, Folder, FolderSimpleDashed, FunnelSimple, Gear, Heart, ImageSquare, PencilSimple, Plus, Sparkle, Tag as TagIcon, Trash, Tray, WarningCircle } from '@phosphor-icons/react'
-import type { Folder as MuseFolder } from '@shared/types/domain'
+import { CaretDown, CaretRight, ChatCircleDots, ClockCounterClockwise, Copy, DotsThree, Folder, FolderSimpleDashed, FunnelSimple, Gear, Heart, ImageSquare, PencilSimple, Plus, Sparkle, Tag as TagIcon, Trash, Tray, WarningCircle } from '@phosphor-icons/react'
+import type { Folder as MuseFolder, Tag } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { useSmartCollectionEditorStore } from '../smartCollections/useSmartCollectionEditorStore'
 import { useAIStore } from '../../stores/useAIStore'
 import { useCollectionSuggestionStore } from '../smartCollections/useCollectionSuggestionStore'
-import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
 import { useMuseAgentStore } from '../../stores/useMuseAgentStore'
 import { showNotice, useNoticeStore } from '../../stores/useNoticeStore'
 import { clearDraggingAssets, getDraggingAssets } from '../gallery/assetDragState'
+import { flattenFolderTree, getDescendantFolderIds, type FolderTreeRow } from './folderTree'
+import { cleanView, navigateAssetView } from './navigateAssetView'
 import museIcon from '../../assets/muse-icon.png'
 
 interface NavItemProps {
@@ -19,15 +20,10 @@ interface NavItemProps {
   label: string
   count?: number
   active: boolean
-  onClick(): void
+  onClick: MouseEventHandler<HTMLButtonElement>
 }
 
 const formatCount = (value: number): string => value.toLocaleString('zh-CN')
-const cleanView = {
-  search: undefined, naturalSearch: undefined, searchResultSetId: undefined,
-  favorite: undefined, deleted: false, folderId: undefined, unclassified: undefined,
-  tagIds: undefined, recent: undefined, smartCollectionId: undefined
-}
 
 function SidebarRow({ icon: Icon, label, count, active, onClick }: NavItemProps): React.JSX.Element {
   return (
@@ -49,9 +45,25 @@ function SidebarSectionHeader({ title, badge, actionLabel, disabled, onAction }:
   )
 }
 
-function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRename(folder: MuseFolder): void; onRemove(folder: MuseFolder): void }): React.JSX.Element {
+const COLLAPSED_FOLDERS_KEY = 'muse:collapsed-folders'
+
+function readCollapsedFolders(): Set<string> {
+  try {
+    const value: unknown = JSON.parse(localStorage.getItem(COLLAPSED_FOLDERS_KEY) ?? '[]')
+    return new Set(Array.isArray(value) ? value.filter((id): id is string => typeof id === 'string') : [])
+  } catch { return new Set() }
+}
+
+function FolderItem({ row, collapsed, onToggle, onCreateChild, onRename, onRemove }: {
+  row: FolderTreeRow
+  collapsed: boolean
+  onToggle(): void
+  onCreateChild(folder: MuseFolder): void
+  onRename(folder: MuseFolder): void
+  onRemove(row: FolderTreeRow): void
+}): React.JSX.Element {
+  const { folder, depth, hasChildren, pathLabel } = row
   const query = useAssetStore((state) => state.query)
-  const setQuery = useAssetStore((state) => state.setQuery)
   const [over, setOver] = useState(false)
   const [overCount, setOverCount] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -67,6 +79,8 @@ function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRena
     <div
       ref={rowRef}
       className={`folder-sidebar-row ${over ? 'folder-drop-target' : ''}`}
+      style={{ marginInlineStart: depth * 14 }}
+      title={pathLabel}
       onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false) }}
       onKeyDown={(event) => { if (event.key === 'Escape') setMenuOpen(false) }}
       onContextMenu={(event) => { event.preventDefault(); setMenuOpen(true) }}
@@ -110,15 +124,126 @@ function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRena
         })()
       }}
     >
-      <SidebarRow icon={Folder} label={folder.name} count={folder.assetCount} active={query.folderId === folder.id} onClick={() => { useDuplicateStore.getState().closePage(); useNaturalSearchStore.getState().resetPresentation(); void setQuery({ ...cleanView, folderId: folder.id }) }} />
+      {hasChildren && <button type="button" className="folder-tree-toggle" aria-expanded={!collapsed} aria-label={`${collapsed ? '展开' : '折叠'} ${folder.name}`} onClick={onToggle}>
+        {collapsed ? <CaretRight size={12} /> : <CaretDown size={12} />}
+      </button>}
+      <SidebarRow icon={Folder} label={folder.name} count={folder.assetCount} active={query.folderId === folder.id} onClick={() => void navigateAssetView({ folderId: folder.id })} />
       {over && <span className="folder-drop-cue">{query.folderId ? '移动' : '添加'} {overCount} 项</span>}
       <button type="button" className="folder-actions-button" aria-label={`${folder.name}的更多操作`} aria-haspopup="menu" aria-expanded={menuOpen} title="文件夹操作" onClick={() => setMenuOpen((open) => !open)}><DotsThree size={17} weight="bold" /></button>
       {menuOpen && <div className="folder-actions-menu" role="menu">
+        <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onCreateChild(folder) }}><Plus size={15} />新建子文件夹</button>
         <button type="button" role="menuitem" onClick={() => { setMenuOpen(false); onRename(folder) }}><PencilSimple size={15} />重命名</button>
-        <button type="button" role="menuitem" className="danger" onClick={() => { setMenuOpen(false); onRemove(folder) }}><Trash size={15} />删除文件夹…</button>
+        <button type="button" role="menuitem" className="danger" onClick={() => { setMenuOpen(false); onRemove(row) }}><Trash size={15} />删除文件夹…</button>
       </div>}
     </div>
   )
+}
+
+type TagAction = { type: 'rename' | 'merge' | 'remove'; tag: Tag }
+
+function TagItem({ tag, active, canMerge, onAction }: {
+  tag: Tag
+  active: boolean
+  canMerge: boolean
+  onAction(action: TagAction): void
+}): React.JSX.Element {
+  const [menuOpen, setMenuOpen] = useState(false)
+  const rowRef = useRef<HTMLDivElement>(null)
+  const [openAbove, setOpenAbove] = useState(false)
+  const openMenu = (): void => {
+    const row = rowRef.current
+    const bounds = row?.closest('.sidebar-scroll')?.getBoundingClientRect()
+    setOpenAbove(Boolean(row && bounds && bounds.bottom - row.getBoundingClientRect().bottom < 110))
+    setMenuOpen(true)
+  }
+  useEffect(() => {
+    if (!menuOpen) return
+    const close = (event: PointerEvent): void => { if (!rowRef.current?.contains(event.target as Node)) setMenuOpen(false) }
+    window.addEventListener('pointerdown', close)
+    return () => window.removeEventListener('pointerdown', close)
+  }, [menuOpen])
+  const choose = (type: TagAction['type']): void => {
+    setMenuOpen(false)
+    onAction({ type, tag })
+  }
+  return (
+    <div ref={rowRef} className={`tag-sidebar-row ${openAbove ? 'tag-menu-above' : ''}`}
+      onContextMenu={(event) => { event.preventDefault(); openMenu() }}
+      onBlur={(event) => { if (!event.currentTarget.contains(event.relatedTarget)) setMenuOpen(false) }}
+      onKeyDown={(event) => { if (event.key === 'Escape' && menuOpen) { event.stopPropagation(); setMenuOpen(false) } }}>
+      <SidebarRow icon={TagIcon} label={tag.name} count={tag.assetCount ?? 0} active={active}
+        onClick={(event) => {
+          if (event.ctrlKey || event.metaKey) void useAssetStore.getState().toggleTagFilter(tag.id)
+          else void navigateAssetView({ tagIds: [tag.id] })
+        }} />
+      <button type="button" className="folder-actions-button" aria-label={`${tag.name}的更多操作`} aria-haspopup="menu" aria-expanded={menuOpen}
+        title="标签操作" onClick={() => { if (menuOpen) setMenuOpen(false); else openMenu() }}><DotsThree size={17} weight="bold" /></button>
+      {menuOpen && <div className="folder-actions-menu" role="menu">
+        <button type="button" role="menuitem" onClick={() => choose('rename')}><PencilSimple size={15} />重命名</button>
+        {canMerge && <button type="button" role="menuitem" onClick={() => choose('merge')}><TagIcon size={15} />合并到其他标签…</button>}
+        <button type="button" role="menuitem" className="danger" onClick={() => choose('remove')}><Trash size={15} />删除标签…</button>
+      </div>}
+    </div>
+  )
+}
+
+function TagManagementDialog({ action, tags, onClose }: { action: TagAction; tags: Tag[]; onClose(): void }): React.JSX.Element {
+  const { type, tag } = action
+  const [name, setName] = useState(tag.name)
+  const [targetId, setTargetId] = useState('')
+  const [busy, setBusy] = useState(false)
+  const [error, setError] = useState<string | null>(null)
+  const target = tags.find(({ id }) => id === targetId)
+  const title = type === 'rename' ? '重命名标签' : type === 'merge' ? '合并标签' : `删除“${tag.name}”？`
+  const submit = async (): Promise<void> => {
+    if (busy || (type === 'merge' && !target) || (type === 'rename' && !name.trim())) return
+    setBusy(true)
+    setError(null)
+    try {
+      if (type === 'rename') await museApi.tags.rename(tag.id, name)
+      else {
+        if (type === 'merge' && target) await museApi.tags.merge(tag.id, target.id)
+        else await museApi.tags.remove(tag.id)
+        const { query, primaryTagId, setQuery } = useAssetStore.getState()
+        if (query.tagIds?.includes(tag.id)) {
+          const replacement = type === 'merge' ? target?.id : undefined
+          const tagIds = [...new Set(query.tagIds.flatMap((id) => id === tag.id ? (replacement ? [replacement] : []) : [id]))]
+          await setQuery({ tagIds: tagIds.length ? tagIds : undefined }, undefined, primaryTagId === tag.id ? replacement : undefined)
+        }
+      }
+      onClose()
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason)
+      setError(message.replace(/^(?:Error invoking remote method '[^']+': Error: )?[A-Z_]+:\s*/, ''))
+      setBusy(false)
+    }
+  }
+  const close = (): void => { if (!busy) onClose() }
+  return <div className="input-dialog-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) close() }}>
+    <form className={`input-dialog tag-management-dialog ${type === 'remove' ? 'delete-confirm' : ''}`} role="dialog" aria-modal="true" aria-label={title}
+      onSubmit={(event) => { event.preventDefault(); void submit() }}
+      onKeyDown={(event) => { event.stopPropagation(); if (event.key === 'Escape') close() }}>
+      <strong>{title}</strong>
+      {type === 'rename' && <input autoFocus aria-label="标签名称" value={name} disabled={busy} maxLength={80}
+        onFocus={(event) => event.currentTarget.select()} onChange={(event) => setName(event.target.value)} />}
+      {type === 'merge' && <>
+        <select autoFocus aria-label="目标标签" value={targetId} disabled={busy} onChange={(event) => setTargetId(event.target.value)}>
+          <option value="">选择目标标签</option>
+          {tags.filter(({ id }) => id !== tag.id).map(({ id, name: label }) => <option key={id} value={id}>{label}</option>)}
+        </select>
+        {target && <p>将“{tag.name}”下的素材合并到“{target.name}”，并删除“{tag.name}”。</p>}
+      </>}
+      {type === 'remove' && <p>只会删除这个标签，不会删除其中的素材。</p>}
+      {error && <p className="dialog-error" role="alert">{error}</p>}
+      <div>
+        <button type="button" autoFocus={type === 'remove'} disabled={busy} onClick={close}>取消</button>
+        <button type="submit" className={type === 'remove' ? 'danger-button' : 'primary'}
+          disabled={busy || (type === 'merge' && !target) || (type === 'rename' && (!name.trim() || name.trim() === tag.name))}>
+          {type === 'rename' ? '保存' : type === 'merge' ? '合并' : '删除标签'}
+        </button>
+      </div>
+    </form>
+  </div>
 }
 
 export function Sidebar(): React.JSX.Element {
@@ -127,9 +252,17 @@ export function Sidebar(): React.JSX.Element {
   const favoriteFilter = useAssetStore((state) => state.favoriteSource === 'toolbar')
   const setQuery = useAssetStore((state) => state.setQuery)
   const [dialog, setDialog] = useState<'folder' | 'tag' | null>(null)
+  const [parentFolder, setParentFolder] = useState<MuseFolder | null>(null)
+  const [collapsedIds, setCollapsedIds] = useState(readCollapsedFolders)
+  const folders = bootstrap?.folders
+  const folderRows = useMemo(() => flattenFolderTree(folders ?? [], collapsedIds), [folders, collapsedIds])
+  useEffect(() => {
+    try { localStorage.setItem(COLLAPSED_FOLDERS_KEY, JSON.stringify([...collapsedIds])) } catch { return }
+  }, [collapsedIds])
   const [name, setName] = useState('')
   const [renameFolder, setRenameFolder] = useState<MuseFolder | null>(null)
-  const [deleteFolder, setDeleteFolder] = useState<MuseFolder | null>(null)
+  const [deleteFolder, setDeleteFolder] = useState<FolderTreeRow | null>(null)
+  const [tagAction, setTagAction] = useState<TagAction | null>(null)
   const [actionError, setActionError] = useState<string | null>(null)
   const suggestionCount = useCollectionSuggestionStore((state) => state.result?.items.length ?? 0)
   const suggestionsOpen = useCollectionSuggestionStore((state) => state.open)
@@ -140,7 +273,10 @@ export function Sidebar(): React.JSX.Element {
     const value = name.trim()
     if (!value || !dialog) return
     try {
-      if (dialog === 'folder') await museApi.folders.create(value)
+      if (dialog === 'folder') {
+        await museApi.folders.create(value, parentFolder?.id)
+        if (parentFolder) setCollapsedIds((current) => new Set([...current].filter((id) => id !== parentFolder.id)))
+      }
       else await museApi.tags.create(value)
       setDialog(null); setName(''); setActionError(null)
     } catch (error) { setActionError(error instanceof Error ? error.message : String(error)) }
@@ -148,11 +284,7 @@ export function Sidebar(): React.JSX.Element {
 
   if (!bootstrap) return <aside className="sidebar sidebar-loading" />
   const { stats } = bootstrap
-  const navigate = (patch: Partial<typeof query>): void => {
-    useDuplicateStore.getState().closePage()
-    useNaturalSearchStore.getState().resetPresentation()
-    void setQuery(patch, patch.favorite ? 'sidebar' : undefined)
-  }
+  const navigate = (patch: Partial<typeof query>): void => { void navigateAssetView(patch) }
   const submitRename = async (): Promise<void> => {
     const value = name.trim()
     if (!renameFolder || !value) return
@@ -164,10 +296,13 @@ export function Sidebar(): React.JSX.Element {
   const confirmRemoveFolder = async (): Promise<void> => {
     if (!deleteFolder) return
     try {
-      const removedId = deleteFolder.id
+      const removedId = deleteFolder.folder.id
+      const removedIds = getDescendantFolderIds(bootstrap.folders, removedId)
       await museApi.folders.remove(removedId)
       setDeleteFolder(null); setActionError(null)
-      if (query.folderId === removedId) await setQuery(cleanView)
+      setCollapsedIds((current) => new Set([...current].filter((id) => !removedIds.has(id))))
+      const current = useAssetStore.getState().query.folderId
+      if (current && removedIds.has(current)) await setQuery(cleanView)
     } catch (error) { setActionError(error instanceof Error ? error.message : String(error)) }
   }
   return (
@@ -199,14 +334,23 @@ export function Sidebar(): React.JSX.Element {
         </section>
 
         <section className="sidebar-section">
-          <SidebarSectionHeader title="文件夹" actionLabel="新建文件夹" onAction={() => { setActionError(null); setName(''); setDialog('folder') }} />
-          {bootstrap.folders.map((folder) => <FolderItem key={folder.id} folder={folder} onRename={(item) => { setActionError(null); setName(item.name); setRenameFolder(item) }} onRemove={(item) => { setActionError(null); setDeleteFolder(item) }} />)}
+          <SidebarSectionHeader title="文件夹" actionLabel="新建文件夹" onAction={() => { setActionError(null); setName(''); setParentFolder(null); setDialog('folder') }} />
+          {folderRows.map((row) => <FolderItem key={row.folder.id} row={row} collapsed={collapsedIds.has(row.folder.id)}
+            onToggle={() => setCollapsedIds((current) => {
+              const next = new Set(current)
+              if (!next.delete(row.folder.id)) next.add(row.folder.id)
+              return next
+            })}
+            onCreateChild={(item) => { setActionError(null); setName(''); setParentFolder(item); setDialog('folder') }}
+            onRename={(item) => { setActionError(null); setName(item.name); setRenameFolder(item) }}
+            onRemove={(item) => { setActionError(null); setDeleteFolder(item) }} />)}
           {bootstrap.folders.length === 0 && <p className="sidebar-empty">还没有文件夹</p>}
         </section>
 
         <section className="sidebar-section">
           <SidebarSectionHeader title="标签" actionLabel="新建标签" onAction={() => { setActionError(null); setName(''); setDialog('tag') }} />
-          {bootstrap.tags.map((tag) => <SidebarRow key={tag.id} icon={TagIcon} label={tag.name} count={tag.assetCount ?? 0} active={query.tagIds?.includes(tag.id) ?? false} onClick={() => navigate({ ...cleanView, tagIds: [tag.id] })} />)}
+          {bootstrap.tags.map((tag) => <TagItem key={tag.id} tag={tag} active={query.tagIds?.includes(tag.id) ?? false}
+            canMerge={bootstrap.tags.length > 1} onAction={setTagAction} />)}
           {bootstrap.tags.length === 0 && <p className="sidebar-empty">还没有标签</p>}
         </section>
       </div>
@@ -218,7 +362,7 @@ export function Sidebar(): React.JSX.Element {
       {dialog && (
         <div className="input-dialog-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setDialog(null) }}>
           <form className="input-dialog" onSubmit={(event) => { event.preventDefault(); void submit() }}>
-            <strong>{dialog === 'folder' ? '新建文件夹' : '新建标签'}</strong>
+            <strong>{dialog === 'tag' ? '新建标签' : parentFolder ? `在“${parentFolder.name}”下新建子文件夹` : '新建文件夹'}</strong>
             <input autoFocus value={name} onChange={(event) => setName(event.target.value)} maxLength={dialog === 'folder' ? 120 : 80} />
             {actionError && <p className="dialog-error">{actionError}</p>}
             <div><button type="button" onClick={() => setDialog(null)}>取消</button><button type="submit" className="primary" disabled={!name.trim()}>创建</button></div>
@@ -238,14 +382,16 @@ export function Sidebar(): React.JSX.Element {
       {deleteFolder && (
         <div className="input-dialog-backdrop" onMouseDown={(event) => { if (event.currentTarget === event.target) setDeleteFolder(null) }}>
           <div className="input-dialog delete-confirm folder-delete-confirm">
-            <strong><WarningCircle size={18} />删除“{deleteFolder.name}”？</strong>
-            <p>只会删除这个文件夹，不会删除其中的 <b>{formatCount(deleteFolder.assetCount)}</b> 项素材。</p>
-            <p>素材仍会保留在“全部素材”中。</p>
+            <strong><WarningCircle size={18} />删除“{deleteFolder.folder.name}”？</strong>
+            {deleteFolder.descendantCount > 0
+              ? <p>将同时删除其下 {formatCount(deleteFolder.descendantCount)} 个子文件夹，素材仍会保留在“全部素材”中。</p>
+              : <p>不会删除其中的 <b>{formatCount(deleteFolder.folder.assetCount)}</b> 项素材，素材仍会保留在“全部素材”中。</p>}
             {actionError && <p className="dialog-error">{actionError}</p>}
             <div><button type="button" onClick={() => setDeleteFolder(null)}>取消</button><button type="button" className="danger-button" onClick={() => void confirmRemoveFolder()}>删除文件夹</button></div>
           </div>
         </div>
       )}
+      {tagAction && <TagManagementDialog action={tagAction} tags={bootstrap.tags} onClose={() => setTagAction(null)} />}
     </aside>
   )
 }

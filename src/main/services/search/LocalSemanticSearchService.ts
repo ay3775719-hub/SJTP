@@ -16,11 +16,12 @@ export class LocalSemanticSearchService {
     return this.initialized
   }
   async search(text: string, minimumScore = 0.215): Promise<{ matches: LocalSemanticMatch[]; indexed: number; queryMs: number }> {
+    const candidates = this.repository.listCandidates().filter((item) => item.status === 'completed')
+    if (candidates.length === 0) return { matches: [], indexed: 0, queryMs: 0 }
     await this.initialize()
     const started = performance.now(), normalized = normalizeSearchConcept(text), queryPrompts = queryVariants(normalized).map(promptForSearchConcept)
     const queries = await Promise.all(queryPrompts.map((prompt) => this.textVector(prompt)))
     const competitors = await Promise.all(competitorsFor(normalized).map(async (concept) => ({ concept, vector: await this.textVector(promptForSearchConcept(concept)) })))
-    const candidates = this.repository.listCandidates().filter((item) => item.status === 'completed')
     const vectors = this.repository.getCompletedVectors(candidates.map((item) => item.id)), matches: LocalSemanticMatch[] = []
     for (const [assetId, vector] of vectors) {
       const score = Math.max(...queries.map((query) => cosineForNormalized(query, vector)))

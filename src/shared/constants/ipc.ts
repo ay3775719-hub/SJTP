@@ -9,16 +9,22 @@ export const IPC = {
     queueChanged: 'ai:queue-changed', addTerm: 'ai:add-term', removeTerm: 'ai:remove-term', suggestions: 'ai:suggestions',
     codexAccount: 'ai:codex-account', codexLogin: 'ai:codex-login', codexLogout: 'ai:codex-logout', codexUsage: 'ai:codex-usage', codexChanged: 'ai:codex-changed'
   },
-  window: { minimize: 'window:minimize', toggleMaximize: 'window:toggle-maximize', close: 'window:close', toggleFullscreen: 'window:toggle-fullscreen' },
+  window: {
+    minimize: 'window:minimize', toggleMaximize: 'window:toggle-maximize', close: 'window:close', toggleFullscreen: 'window:toggle-fullscreen',
+    setOpacity: 'window:set-opacity', setAlwaysOnTop: 'window:set-always-on-top'
+  },
   assets: {
     list: 'assets:list',
     get: 'assets:get',
     pickAndImport: 'assets:pick-and-import',
     importPaths: 'assets:import-paths',
+    saveCapturedFrame: 'assets:save-captured-frame',
     importClipboard: 'assets:import-clipboard',
     toggleFavorite: 'assets:toggle-favorite',
     setFavorite: 'assets:set-favorite',
     setRating: 'assets:set-rating',
+    setNotes: 'assets:set-notes',
+    export: 'assets:export',
     rename: 'assets:rename',
     remove: 'assets:remove',
     restore: 'assets:restore',
@@ -34,17 +40,24 @@ export const IPC = {
   files: { getPath: 'files:get-path' },
   desktop: {
     openFileDialog: 'desktop:open-file-dialog', openFolderDialog: 'desktop:open-folder-dialog',
+    pinAsset: 'desktop:pin-asset', openLastExportFolder: 'desktop:open-last-export-folder',
     showItemInFolder: 'desktop:show-item-in-folder', openExternal: 'desktop:open-external',
     copyFile: 'desktop:copy-file', copyImage: 'desktop:copy-image', copyAssets: 'desktop:copy-assets', startAssetDrag: 'desktop:start-asset-drag', getLibraryPath: 'desktop:get-library-path',
     openLibraryFolder: 'desktop:open-library-folder', getPlatform: 'desktop:get-platform',
+    inspectLibraryHealth: 'desktop:inspect-library-health',
+    cleanupOrphanThumbnails: 'desktop:cleanup-orphan-thumbnails',
+    compactDatabase: 'desktop:compact-database',
     libraryTransferStatus: 'desktop:library-transfer-status', backupLibrary: 'desktop:backup-library', mergeLibrary: 'desktop:merge-library', openExistingLibrary: 'desktop:open-existing-library'
   },
   folders: {
     list: 'folders:list', create: 'folders:create', rename: 'folders:rename', remove: 'folders:remove',
     attachAssets: 'folders:attach-assets', detachAssets: 'folders:detach-assets', moveAssets: 'folders:move-assets'
   },
-  tags: { list: 'tags:list', create: 'tags:create', attach: 'tags:attach', detach: 'tags:detach' }
-  ,smartCollections: {
+  tags: {
+    list: 'tags:list', create: 'tags:create', rename: 'tags:rename', remove: 'tags:remove', merge: 'tags:merge',
+    attach: 'tags:attach', detach: 'tags:detach'
+  },
+  smartCollections: {
     list: 'smart-collections:list', create: 'smart-collections:create', update: 'smart-collections:update',
     remove: 'smart-collections:remove', duplicate: 'smart-collections:duplicate', preview: 'smart-collections:preview',
     showContextMenu: 'smart-collections:show-context-menu'
@@ -58,6 +71,7 @@ export const IPC = {
   },
   visualSimilarity: {
     getStatus: 'visual-similarity:get-status', prepare: 'visual-similarity:prepare', findSimilar: 'visual-similarity:find-similar',
+    findSimilarGroup: 'visual-similarity:find-similar-group',
     pause: 'visual-similarity:pause', resume: 'visual-similarity:resume', rebuild: 'visual-similarity:rebuild',
     regenerate: 'visual-similarity:regenerate', updatePreferences: 'visual-similarity:update-preferences', statusChanged: 'visual-similarity:status-changed'
   },

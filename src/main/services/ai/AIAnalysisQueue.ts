@@ -112,7 +112,7 @@ export class AIAnalysisQueue {
     const previewDirectory = join(tmpdir(), 'muse-ai-analysis', `batch-${Date.now()}-${Math.random().toString(36).slice(2)}`)
     try {
       const inputs = await Promise.all(assetIds.map(async (assetId) => {
-        const path = this.assets.getFilePath(assetId)
+        const path = this.assets.getAnalysisImagePath(assetId)
         if (!path) throw new MuseError('ASSET_NOT_FOUND', `找不到待分析素材 ${assetId}`)
         return { assetId, localImagePath: await this.preview.createFile(path, previewDirectory, assetId) }
       }))
@@ -157,7 +157,7 @@ export class AIAnalysisQueue {
     const attempts = this.repository.markAnalyzing(assetId)
     this.onAssetChanged(assetId); this.emitStatus()
     try {
-      const path = this.assets.getFilePath(assetId)
+      const path = this.assets.getAnalysisImagePath(assetId)
       if (!path) throw new MuseError('ASSET_NOT_FOUND', '找不到待分析的素材文件')
       const provider = this.providerFactory(snapshot)
       const preview = await this.preview.createDataUrl(path)

@@ -1,8 +1,10 @@
 import { app, BrowserWindow, Menu, net, protocol, session } from 'electron'
 import { existsSync } from 'node:fs'
-import { join, normalize, relative, sep } from 'node:path'
+import { realpath } from 'node:fs/promises'
+import { basename, extname, join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { IPC } from '@shared/constants/ipc'
+import { idSchema } from '@shared/schemas/ipc'
 import { affectsCollectionSuggestions, affectsDuplicateScan } from '@shared/libraryChanges'
 import type { DesktopAction, LibraryChangeKind } from '@shared/types/domain'
 import { DatabaseService } from './database/DatabaseService'
@@ -14,12 +16,18 @@ import { SmartCollectionRepository } from './database/repositories/SmartCollecti
 import { SmartCollectionService } from './services/smartCollections/SmartCollectionService'
 import { CollectionSuggestionRepository } from './database/repositories/CollectionSuggestionRepository'
 import { CollectionSuggestionService } from './services/smartCollections/CollectionSuggestionService'
-import { ensureLibrary, type LibraryDirectories } from './services/filesystem/LibraryPaths'
+import { ensureLibrary, isWithin, type LibraryDirectories } from './services/filesystem/LibraryPaths'
 import { AssetImporter } from './services/assets/AssetImporter'
+import { AssetExportService } from './services/assets/AssetExportService'
+import { createElectronVideoExtractor, VIDEO_POSTER_PAGE, VIDEO_POSTER_PARTITION } from './services/assets/VideoPosterExtractor'
+import { streamMediaResponse } from './services/assets/mediaResponse'
+import { videoMimeTypes } from './services/assets/videoMetadata'
 import { TrashService } from './services/assets/TrashService'
 import { WindowStateService } from './services/desktop/WindowStateService'
+import { PinWindowService } from './services/desktop/PinWindowService'
 import { attachQaCaptureHarness } from './services/desktop/qaCaptureHarness'
 import { LibraryLocationService } from './services/desktop/LibraryLocationService'
+import { LibraryHealthService } from './services/desktop/LibraryHealthService'
 import { registerIpc } from './ipc/registerIpc'
 import { logger, serializeError } from './logger'
 import { AIAnalysisRepository } from './database/repositories/AIAnalysisRepository'
@@ -58,10 +66,13 @@ import { registerNativeMessagingHost } from './services/webCollector/NativeMessa
 import { LibraryTransferService, relocateManagedPaths } from './services/filesystem/LibraryTransferService'
 
 if (process.env.MUSE_DISABLE_HARDWARE_ACCELERATION === '1') app.disableHardwareAcceleration()
-protocol.registerSchemesAsPrivileged([{ scheme: 'muse', privileges: { standard: true, secure: true, supportFetchAPI: true, stream: true } }])
+protocol.registerSchemesAsPrivileged([{ scheme: 'muse', privileges: { standard: true, secure: true, supportFetchAPI: true, corsEnabled: true, stream: true } }])
 
 let database: DatabaseService | null = null
+let mainWindow: BrowserWindow | null = null
+let pinWindows: PinWindowService | null = null
 let library: LibraryDirectories | null = null
+let videoExtractor: ReturnType<typeof createElectronVideoExtractor> | null = null
 let codexManager: CodexAppServerManager | null = null
 let visualEmbedding: VisualEmbeddingService | null = null
 let localSemanticSearch: LocalSemanticSearchService | null = null
@@ -74,20 +85,12 @@ if (customUserDataPath) app.setPath('userData', customUserDataPath)
 const singleInstance = app.requestSingleInstanceLock()
 if (!singleInstance) app.quit()
 else app.on('second-instance', () => {
-  const window = BrowserWindow.getAllWindows()[0]
+  const window = mainWindow
   if (window) { if (window.isMinimized()) window.restore(); window.show(); window.focus() }
 })
 
-const encodePath = (absolutePath: string): string => Buffer.from(absolutePath, 'utf8').toString('base64url')
-const decodePath = (encoded: string): string => Buffer.from(encoded, 'base64url').toString('utf8')
-
-function isWithin(root: string, candidate: string): boolean {
-  const result = relative(normalize(root), normalize(candidate))
-  return result !== '' ? !result.startsWith(`..${sep}`) && result !== '..' && !result.startsWith(sep) : true
-}
-
 function sendDesktopAction(action: DesktopAction): void {
-  BrowserWindow.getFocusedWindow()?.webContents.send(IPC.app.desktopAction, action)
+  mainWindow?.webContents.send(IPC.app.desktopAction, action)
 }
 
 function resolveBundledSibling(directory: 'preload' | 'renderer', filename: string): string {
@@ -101,7 +104,7 @@ function installApplicationMenu(): void {
     ...(isMac ? [{ role: 'appMenu' as const }] : []),
     {
       label: '文件', submenu: [
-        { label: '导入图片…', accelerator: 'CmdOrCtrl+I', click: () => sendDesktopAction({ type: 'import' }) },
+        { label: '导入图片与视频…', accelerator: 'CmdOrCtrl+I', click: () => sendDesktopAction({ type: 'import' }) },
         { label: '打开 Library 文件夹', click: () => { if (library) void import('electron').then(({ shell }) => shell.openPath(library!.root)) } },
         { type: 'separator' }, { role: isMac ? 'close' : 'quit' }
       ]
@@ -134,6 +137,11 @@ function createWindow(stateService: WindowStateService): BrowserWindow {
     }
   })
 
+  mainWindow = window
+  window.once('closed', () => {
+    mainWindow = null
+    pinWindows?.closeAll()
+  })
   stateService.track(window)
   if (state.maximized) window.maximize()
   window.webContents.on('console-message', (_event, level, message) => logger.info(`Renderer[${level}]: ${message}`))
@@ -163,11 +171,15 @@ app.whenReady().then(async () => {
   const libraryRoot = await libraryLocation.resolve()
   if (!libraryRoot) { app.quit(); return }
   library = ensureLibrary(libraryRoot)
+  const canonicalLibraryRoot = await realpath(library.root)
+  const originalsRoot = library.originals
   database = new DatabaseService(library.database)
   const relocatedAssets = relocateManagedPaths(database.db, library.root)
   if (relocatedAssets) logger.info('Relocated managed Library paths', { root: library.root, assets: relocatedAssets })
-  const toLocalUrl = (path: string): string => `muse://local/${encodePath(path)}`
-  const assets = new AssetRepository(database.db, toLocalUrl)
+  const assets = new AssetRepository(database.db, (_path, id, kind) => `muse://local/${kind}/${encodeURIComponent(id)}`)
+  const libraryHealth = new LibraryHealthService(database.db, library)
+  const assetExport = new AssetExportService(assets)
+  pinWindows = new PinWindowService(assets, resolveBundledSibling('preload', 'index.cjs'), resolveBundledSibling('renderer', 'index.html'))
   await new WebAssetFormatNormalizer(database.db, library.backups).normalizeLegacyAssets()
   const trash = new TrashService(database.db, library)
   const folders = new FolderRepository(database.db)
@@ -218,6 +230,25 @@ app.whenReady().then(async () => {
   agent = new MuseAgentService(agentRepository, codexManager, agentBridge, agentApproval, agentContext, join(app.getPath('userData'), 'muse-agent-workspace'))
   visualEmbedding.onStatus((status) => { if (status.modelState === 'ready' && status.queued === 0 && status.generating === 0) duplicates.invalidate() })
   ai.queue.onStatus((status) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.ai.queueChanged, status)))
+  // Only the extractor's isolated session can request an original before its ID is committed.
+  const pendingVideos = new Map<string, string>()
+  const posterSession = session.fromPartition(VIDEO_POSTER_PARTITION)
+  posterSession.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  posterSession.setPermissionCheckHandler(() => false)
+  posterSession.protocol.handle('muse', async (request) => {
+    if (request.url === VIDEO_POSTER_PAGE) {
+      return new Response('<!doctype html><meta charset="utf-8"><title>Muse</title>', {
+        headers: { 'Content-Type': 'text/html; charset=utf-8', 'Content-Security-Policy': "default-src 'none'; media-src 'self'" }
+      })
+    }
+    const path = pendingVideos.get(request.url)
+    const canonicalPath = path && isWithin(originalsRoot, path) ? await realpath(path).catch(() => null) : null
+    if (!canonicalPath || !isWithin(canonicalLibraryRoot, canonicalPath)) return new Response('Media unavailable', { status: 404 })
+    return streamMediaResponse(canonicalPath, request)
+  })
+  const posterUrl = (path: string): string => `muse://local/import-video/${encodeURIComponent(basename(path))}`
+  const extractor = createElectronVideoExtractor(posterUrl)
+  videoExtractor = extractor
   const importer = new AssetImporter(library, assets, (assetIds) => {
     ai.autoAnalyze(assetIds)
     // Keep local inference outside the import transaction and never allow a
@@ -232,6 +263,11 @@ app.whenReady().then(async () => {
       }
       duplicates.invalidate()
     })()
+  }, async (path) => {
+    const url = posterUrl(path)
+    pendingVideos.set(url, path)
+    try { return await extractor(path) }
+    finally { pendingVideos.delete(url) }
   })
   const assetSources = new AssetSourceRepository(database.db)
   const webCollectorRepository = new WebCollectorRepository(database.db)
@@ -251,20 +287,28 @@ app.whenReady().then(async () => {
   webCollectorNativeBridge = new WebCollectorNativeBridge(webCollectorRepository, webCollector)
   const localColors = new LocalColorAnalysisService(assets, (assetId) => emitLibraryChange('ai:updated', [assetId]))
 
-  protocol.handle('muse', (request) => {
+  protocol.handle('muse', async (request) => {
     try {
-      if (!library) return new Response('Library unavailable', { status: 503 })
       const url = new URL(request.url)
-      const requestedPath = decodePath(url.pathname.slice(1))
-      if (!isWithin(library.root, requestedPath)) return new Response('Forbidden', { status: 403 })
-      return net.fetch(pathToFileURL(requestedPath).toString())
+      const [, kind, encodedId, ...extra] = url.pathname.split('/')
+      if (url.host !== 'local' || (kind !== 'preview' && kind !== 'thumbnail') || !encodedId || extra.length) {
+        return new Response('Bad request', { status: 400 })
+      }
+      const id = idSchema.parse(decodeURIComponent(encodedId))
+      const path = assets.getFilePath(id, kind)
+      const canonicalPath = path && isWithin(libraryRoot, path) ? await realpath(path).catch(() => null) : null
+      if (!canonicalPath || !isWithin(canonicalLibraryRoot, canonicalPath)) return new Response('Media unavailable', { status: 404 })
+      if (videoMimeTypes[extname(canonicalPath).toLowerCase()] || request.headers.has('range')) {
+        return await streamMediaResponse(canonicalPath, request)
+      }
+      return await net.fetch(pathToFileURL(canonicalPath).toString())
     } catch (error) {
       logger.warn('Invalid muse protocol request', serializeError(error))
       return new Response('Bad request', { status: 400 })
     }
   })
 
-  registerIpc({ assets, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation })
+  registerIpc({ assets, assetExport, pinWindows, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation, libraryHealth })
   ai.queue.start()
   localColors.startBackfill()
   if (!isE2eMode) {
@@ -279,14 +323,18 @@ app.whenReady().then(async () => {
     void registerNativeMessagingHost().catch((error) => logger.warn('Native Messaging host registration failed', serializeError(error)))
   }
   duplicates.invalidate()
-  app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(stateService) })
+  app.on('activate', () => { if (!mainWindow) createWindow(stateService) })
 }).catch((error) => {
   logger.error('App initialization failed', serializeError(error))
   app.quit()
 })
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
-app.on('before-quit', () => database?.close())
+app.on('before-quit', () => {
+  videoExtractor?.dispose()
+  pinWindows?.closeAll()
+  database?.close()
+})
 app.on('before-quit', () => { void codexManager?.shutdown() })
 app.on('before-quit', () => { void visualEmbedding?.dispose() })
 app.on('before-quit', () => { void localSemanticSearch?.dispose() })

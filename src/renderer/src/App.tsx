@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Sidebar } from './features/sidebar/Sidebar'
 import { Gallery } from './features/gallery/Gallery'
 import { Inspector } from './features/inspector/Inspector'
@@ -18,9 +18,12 @@ import type { WebCollectorPairingRequest } from '@shared/types/domain'
 import { NoticeToast } from './components/NoticeToast'
 import { showNotice } from './stores/useNoticeStore'
 import { registerClipboardPaste } from './features/gallery/registerClipboardPaste'
+import { useExportDialogStore } from './features/export/useExportDialogStore'
 
 const PreviewOverlay = lazy(() => import('./features/preview/PreviewOverlay').then(({ PreviewOverlay }) => ({ default: PreviewOverlay })))
 const CompareOverlay = lazy(() => import('./features/compare/CompareOverlay'))
+const QuickActionModal = lazy(() => import('./features/command/QuickActionModal'))
+const ExportDialog = lazy(() => import('./features/export/ExportDialog'))
 const SmartCollectionEditor = lazy(() => import('./features/smartCollections/SmartCollectionEditor').then(({ SmartCollectionEditor }) => ({ default: SmartCollectionEditor })))
 const CollectionSuggestionPanel = lazy(() => import('./features/smartCollections/CollectionSuggestionPanel').then(({ CollectionSuggestionPanel }) => ({ default: CollectionSuggestionPanel })))
 const AISettingsDialog = lazy(() => import('./features/settings/AISettingsDialog').then(({ AISettingsDialog }) => ({ default: AISettingsDialog })))
@@ -42,7 +45,17 @@ export function App(): React.JSX.Element {
   const [sidebarWidth, setSidebarWidth] = useState(243)
   const [inspectorWidth, setInspectorWidth] = useState(402)
   const [pairing, setPairing] = useState<WebCollectorPairingRequest | null>(null)
+  const [quickActionOpen, setQuickActionOpen] = useState(false)
+  const exportAssetIds = useExportDialogStore((state) => state.assetIds)
+  const quickActionTrigger = useRef<HTMLElement | null>(null)
   const [subscribeAgentContext] = useState(() => createAgentContextSync(museApi.agent.updateContext))
+
+  useEffect(() => {
+    if (!quickActionOpen) {
+      quickActionTrigger.current?.focus()
+      quickActionTrigger.current = null
+    }
+  }, [quickActionOpen])
 
   useEffect(() => {
     let disposed = false
@@ -169,6 +182,7 @@ export function App(): React.JSX.Element {
     if (action.type === 'delete-smart-collection') useSmartCollectionEditorStore.getState().requestDelete(action.smartCollectionId)
     if (action.type === 'analyze-assets') void useAIStore.getState().analyze(action.assetIds)
     if (action.type === 'find-similar') void useVisualSimilarityStore.getState().findSimilar(action.assetId)
+    if (action.type === 'find-similar-group') void useVisualSimilarityStore.getState().findSimilarGroup(action.assetIds)
     if (action.type === 'open-duplicates') void useDuplicateStore.getState().openPage()
     if (action.type === 'open-ai-settings') useAIStore.getState().openSettings()
     if (action.type === 'open-muse-ai') void useMuseAgentStore.getState().openPanel()
@@ -179,10 +193,30 @@ export function App(): React.JSX.Element {
   useEffect(subscribeAgentContext, [subscribeAgentContext])
   useEffect(() => registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [])
   useEffect(() => {
-    const onKeyDown = (event: KeyboardEvent): void => {
-      const target = event.target
-      const editing = target instanceof HTMLElement ? target.matches('input, textarea, [contenteditable="true"]') : false
+    const openQuickAction = (): void => {
+      if (quickActionOpen) return
+      quickActionTrigger.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+      setQuickActionOpen(true)
+    }
+    const onCommandKey = (event: KeyboardEvent): void => {
+      if (event.isComposing || useExportDialogStore.getState().assetIds) return
       const store = useAssetStore.getState()
+      if (store.previewOpen || store.compareAssetIds.length || useDuplicateStore.getState().comparison) return
+      if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
+        event.preventDefault()
+        if (!event.repeat) openQuickAction()
+      }
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (useExportDialogStore.getState().assetIds) return
+      const target = event.target
+      const editing = target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
+      const store = useAssetStore.getState()
+      if (quickActionOpen) {
+        if (event.key === 'Escape' && !event.isComposing) setQuickActionOpen(false)
+        return
+      }
+      if (event.defaultPrevented || event.isComposing) return
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && !editing) {
         const ids = [...store.selectedIds]
         if (!ids.length) return
@@ -192,12 +226,30 @@ export function App(): React.JSX.Element {
           .catch((error) => showNotice('复制失败', 'error', error instanceof Error ? error.message : '请重试'))
         return
       }
-      if (store.previewOpen || store.compareAssetIds.length > 0) return
+      const duplicates = useDuplicateStore.getState()
+      if (store.previewOpen || store.compareAssetIds.length > 0 || duplicates.comparison) return
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); document.getElementById('asset-search')?.focus(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') { event.preventDefault(); void store.importFromDialog(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !editing) { event.preventDefault(); store.selectAll(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z' && !editing) { event.preventDefault(); void store.undo(); return }
       if (editing) return
+      const plainKey = !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat
+      const key = event.key.toLowerCase()
+      if (plainKey && (key === 'g' || key === 'f' || /^[0-5]$/.test(key))) {
+        const hasOverlay = editorOpen || suggestionsOpen || settingsOpen || setupOpen || assistantOpen || pairing || Boolean(document.querySelector(
+          '[aria-modal="true"], [role="menu"], .input-dialog-backdrop, .filter-popover, .sort-popover, .selection-popover, .search-history-popover, .inspector-more-menu'
+        ))
+        if (!hasOverlay && key === 'g') { event.preventDefault(); openQuickAction(); return }
+        if (!hasOverlay && !store.query.deleted && !store.loading && !duplicates.open && store.selectedIds.size) {
+          if (/^[0-5]$/.test(key)) { event.preventDefault(); void store.setRating([...store.selectedIds], Number(key)); return }
+          if (key === 'f') {
+            const allFavorite = store.assets.filter(({ id, favorite }) => favorite && store.selectedIds.has(id)).length === store.selectedIds.size
+            event.preventDefault()
+            void store.setSelectedFavorite(!allFavorite)
+            return
+          }
+        }
+      }
       if (event.key.toLowerCase() === 'c' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
           !event.isComposing && !event.repeat && store.selectedIds.size >= 2 && store.selectedIds.size <= 4 &&
           !(target instanceof HTMLElement && target.closest('select, [contenteditable]:not([contenteditable="false"])'))) {
@@ -209,7 +261,7 @@ export function App(): React.JSX.Element {
         event.preventDefault()
         if (!store.query.deleted) void store.removeSelected()
       }
-      if (event.key === ' ' && !(target instanceof Element && target.closest('button:not(.asset-card)'))) {
+      if (event.key === ' ' && !(target instanceof Element && target.closest('button'))) {
         event.preventDefault()
         if (!event.repeat) store.setPreviewOpen(true)
       }
@@ -220,9 +272,13 @@ export function App(): React.JSX.Element {
       if (event.key === 'ArrowUp') store.moveFocus(-step)
       if (event.key === 'ArrowDown') store.moveFocus(step)
     }
+    window.addEventListener('keydown', onCommandKey, true)
     window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [])
+    return () => {
+      window.removeEventListener('keydown', onCommandKey, true)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [quickActionOpen, editorOpen, suggestionsOpen, settingsOpen, setupOpen, assistantOpen, pairing])
 
   const startResize = (pane: Pane, event: React.PointerEvent): void => {
     event.currentTarget.setPointerCapture(event.pointerId)
@@ -247,7 +303,7 @@ export function App(): React.JSX.Element {
 
   return (
     <ErrorBoundary>
-      <div className="app-shell" inert={compareOpen} style={{ '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
+      <div className="app-shell" inert={compareOpen || quickActionOpen || Boolean(exportAssetIds)} style={{ '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
         <Sidebar />
         <div className="pane-resizer sidebar-resizer" onPointerDown={(event) => startResize('sidebar', event)} />
         <Gallery />
@@ -256,6 +312,8 @@ export function App(): React.JSX.Element {
       </div>
       {previewOpen && <Suspense fallback={null}><PreviewOverlay /></Suspense>}
       {compareOpen && <Suspense fallback={null}><CompareOverlay /></Suspense>}
+      {quickActionOpen && <Suspense fallback={null}><QuickActionModal onClose={() => setQuickActionOpen(false)} /></Suspense>}
+      {exportAssetIds && <Suspense fallback={null}><ExportDialog assetIds={exportAssetIds} onClose={() => useExportDialogStore.getState().close()} /></Suspense>}
       {editorOpen && <Suspense fallback={null}><SmartCollectionEditor /></Suspense>}
       {suggestionsOpen && <Suspense fallback={null}><CollectionSuggestionPanel /></Suspense>}
       <SmartCollectionDeleteConfirmation />

@@ -6,7 +6,7 @@ import type { EmbeddingModelIdentity } from './EmbeddingRepository'
 import { runTransaction } from '../transaction'
 
 export interface DuplicateCandidateRow {
-  id: string; path: string; hash: string; width: number; height: number; size: number; favorite: number
+  id: string; path: string | null; hash: string; width: number; height: number; size: number; favorite: number
   importedAt: string; pHash: string | null; pHashStatus: string | null; sourceFingerprint: string | null
   manualTagCount: number; folderCount: number
 }
@@ -25,7 +25,8 @@ export class DuplicateRepository {
 
   candidates(): DuplicateCandidateRow[] {
     return this.db.prepare(`
-      SELECT a.id,a.path,a.hash,a.width,a.height,a.size,a.favorite,a.imported_at AS importedAt,
+      SELECT a.id,CASE WHEN a.mime_type LIKE 'video/%' THEN a.thumbnail_path ELSE a.path END AS path,
+        a.hash,a.width,a.height,a.size,a.favorite,a.imported_at AS importedAt,
         aph.hash_hex AS pHash,aph.status AS pHashStatus,aph.source_fingerprint AS sourceFingerprint,
         (SELECT COUNT(*) FROM asset_tags at WHERE at.asset_id=a.id AND at.source='manual') AS manualTagCount,
         (SELECT COUNT(*) FROM asset_folders af WHERE af.asset_id=a.id) AS folderCount

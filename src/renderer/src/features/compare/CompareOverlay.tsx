@@ -217,10 +217,12 @@ export default function CompareOverlay(): React.JSX.Element | null {
 
 function CompareImage({ asset, scale, x, y }: { asset: Asset; scale: number; x: number; y: number }): React.JSX.Element {
   const [failedUrl, setFailedUrl] = useState<string>()
-  if (failedUrl === asset.previewUrl) return <span className="compare-image-error" role="status">无法加载原图</span>
+  const isVideo = asset.mediaType === 'video'
+  const source = isVideo ? asset.thumbnailUrl : asset.previewUrl
+  if (failedUrl === source) return <span className="compare-image-error" role="status">{isVideo ? '无法加载视频封面' : '无法加载原图'}</span>
   return <div className="compare-image" style={{ left: `${50 + x * 100}%`, top: `${50 + y * 100}%` }}>
-    <img src={asset.previewUrl} alt={asset.filename} width={asset.width} height={asset.height}
-      style={{ transform: `scale(${scale})` }} decoding="async" draggable={false} onError={() => setFailedUrl(asset.previewUrl)} />
+    <img src={source} alt={asset.filename} width={asset.width} height={asset.height}
+      style={{ transform: `scale(${scale})` }} decoding="async" draggable={false} onError={() => setFailedUrl(source)} />
   </div>
 }
 

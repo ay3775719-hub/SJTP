@@ -1,8 +1,10 @@
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
+import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import { z } from 'zod'
 import { IPC } from '@shared/constants/ipc'
 import { affectsCollectionSuggestions, affectsDuplicateScan } from '@shared/libraryChanges'
-import { assetQuerySchema, createFolderSchema, createTagSchema, folderAssetSchema, idSchema, importPathsSchema, moveFolderAssetsSchema, renameAssetSchema, renameFolderSchema, setFavoriteSchema, setRatingSchema, tagAssetSchema } from '@shared/schemas/ipc'
+import { assetQuerySchema, createFolderSchema, createTagSchema, exportAssetsSchema, folderAssetSchema, idSchema, importPathsSchema, mergeTagSchema, moveFolderAssetsSchema, renameAssetSchema, renameFolderSchema, renameTagSchema, setFavoriteSchema, setNotesSchema, setRatingSchema, tagAssetSchema } from '@shared/schemas/ipc'
+import { saveCapturedFrameSchema } from '@shared/schemas/ipc'
 import type { AppPreferences, DesktopAction, LibraryChangeEvent, LibraryChangeKind } from '@shared/types/domain'
 import type { AssetImporter } from '../services/assets/AssetImporter'
 import type { AssetRepository } from '../database/repositories/AssetRepository'
@@ -14,14 +16,14 @@ import type { CollectionSuggestionService } from '../services/smartCollections/C
 import { smartCollectionInputSchema, smartCollectionPreviewSchema, smartCollectionUpdateSchema } from '@shared/schemas/smartCollections'
 import type { LibraryDirectories } from '../services/filesystem/LibraryPaths'
 import { logger, serializeError } from '../logger'
-import { toPublicError } from '../errors'
+import { MuseError, toPublicError } from '../errors'
 import type { AIAnalysisService } from '../services/ai/AIService'
 import { aiAnalyzeAssetsSchema, aiProviderRequestSchema, aiProviderSecretSchema, aiSettingsPatchSchema, aiTermMutationSchema } from '@shared/schemas/ai'
 import { ruleSignatureSchema } from '@shared/schemas/collectionSuggestions'
 import { naturalSearchHistoryLimitSchema, naturalSearchParseRequestSchema, naturalSearchRemoveChipSchema, naturalSearchSaveSchema } from '@shared/schemas/naturalSearch'
 import type { NaturalLanguageSearchService } from '../services/search/NaturalLanguageSearchService'
 import type { VisualEmbeddingService } from '../services/embeddings/VisualEmbeddingService'
-import { findSimilarSchema, regenerateEmbeddingSchema, visualIndexPreferenceSchema } from '@shared/schemas/visualSimilarity'
+import { findSimilarGroupSchema, findSimilarSchema, regenerateEmbeddingSchema, visualIndexPreferenceSchema } from '@shared/schemas/visualSimilarity'
 import { duplicateCleanupSchema, duplicateKindSchema } from '@shared/schemas/duplicates'
 import type { DuplicateDetectionService } from '../services/duplicates/DuplicateDetectionService'
 import type { MuseAgentService } from '../services/agent/MuseAgentService'
@@ -35,9 +37,15 @@ import { ClipboardImportService } from '../services/clipboard/ClipboardImportSer
 import type { LibraryTransferService } from '../services/filesystem/LibraryTransferService'
 import { validateExistingLibrary } from '../services/filesystem/LibraryTransferService'
 import type { LibraryLocationService } from '../services/desktop/LibraryLocationService'
+import { validateExportDirectory, type AssetExportService } from '../services/assets/AssetExportService'
+import type { PinWindowService } from '../services/desktop/PinWindowService'
+import type { LibraryHealthService } from '../services/desktop/LibraryHealthService'
+import { saveCapturedFrame } from '../services/assets/saveCapturedFrame'
 
 interface IpcDependencies {
   assets: AssetRepository
+  assetExport: AssetExportService
+  pinWindows: PinWindowService
   trash: TrashService
   importer: AssetImporter
   folders: FolderRepository
@@ -56,6 +64,7 @@ interface IpcDependencies {
   webCollectorPairing: WebCollectorPairingService
   libraryTransfer: LibraryTransferService
   libraryLocation: LibraryLocationService
+  libraryHealth: LibraryHealthService
 }
 
 const idListSchema = z.array(idSchema).min(1).max(5000)
@@ -71,6 +80,7 @@ const preferenceSchema = z.object({
 export function registerIpc(dependencies: IpcDependencies): void {
   const clipboardService = new ClipboardService()
   const clipboardImporter = new ClipboardImportService(clipboardService, dependencies.importer, dependencies.library)
+  const exportDirectories = new WeakMap<WebContents, { selected: string; canonical: string }>()
   const emitChange = (kind: LibraryChangeKind, assetIds?: string[]): void => {
     if (affectsCollectionSuggestions(kind)) dependencies.collectionSuggestions.invalidate()
     if (affectsDuplicateScan(kind)) dependencies.duplicates.invalidate()
@@ -84,9 +94,9 @@ export function registerIpc(dependencies: IpcDependencies): void {
     dependencies.ai.queue.cancel(ids)
     emitChange('asset:deleted', ids)
   }
-  const handle = <T>(channel: string, schema: z.ZodType<T>, handler: (value: T) => unknown | Promise<unknown>): void => {
-    ipcMain.handle(channel, async (_event, payload) => {
-      try { return await handler(schema.parse(payload)) }
+  const handle = <T>(channel: string, schema: z.ZodType<T>, handler: (value: T, event: IpcMainInvokeEvent) => unknown): void => {
+    ipcMain.handle(channel, async (event, payload) => {
+      try { return await handler(schema.parse(payload), event) }
       catch (error) {
         logger.error(`IPC handler failed: ${channel}`, serializeError(error))
         throw toPublicError(error)
@@ -94,9 +104,15 @@ export function registerIpc(dependencies: IpcDependencies): void {
     })
   }
   const importWithDialog = async (folderId?: string) => {
+    const images = ['jpg', 'jpeg', 'png', 'webp', 'gif']
+    const videos = ['mp4', 'mov', 'webm']
     const result = await dialog.showOpenDialog({
-      title: '导入图片到 Muse', properties: ['openFile', 'multiSelections'],
-      filters: [{ name: '图片', extensions: ['jpg', 'jpeg', 'png', 'webp', 'gif'] }]
+      title: '导入图片与视频到 Muse', properties: ['openFile', 'multiSelections'],
+      filters: [
+        { name: '图片与视频', extensions: [...images, ...videos] },
+        { name: '图片', extensions: images },
+        { name: '视频', extensions: videos }
+      ]
     })
     if (result.canceled) return { imported: [], duplicateIds: [], failures: [] }
     const imported = await dependencies.importer.import(result.filePaths, 'local', folderId)
@@ -153,6 +169,18 @@ export function registerIpc(dependencies: IpcDependencies): void {
     emitChange('asset:updated', assetIds)
     return affectedCount
   })
+  handle(IPC.assets.setNotes, setNotesSchema, ({ id, notes }) => {
+    const asset = dependencies.assets.setNotes(id, notes)
+    emitChange('asset:updated', [id])
+    return asset
+  })
+  handle(IPC.assets.export, exportAssetsSchema, (options, event) => {
+    const directory = exportDirectories.get(event.sender)
+    if (options.destinationDir !== directory?.selected) {
+      throw new MuseError('INVALID_EXPORT_DIRECTORY', '请先选择导出文件夹')
+    }
+    return dependencies.assetExport.export(options, directory.canonical)
+  })
   handle(IPC.assets.rename, renameAssetSchema, ({ id, filename }) => {
     const asset = dependencies.assets.rename(id, filename)
     emitChange('asset:updated', [id])
@@ -180,13 +208,18 @@ export function registerIpc(dependencies: IpcDependencies): void {
     if (result.imported.length) emitChange('asset:created', result.imported.map((asset) => asset.id))
     return result
   })
-  ipcMain.handle(IPC.assets.pickAndImport, async (_event, folderId?: string) => importWithDialog(folderId))
+  handle(IPC.assets.saveCapturedFrame, saveCapturedFrameSchema, async (input) => {
+    const created = await saveCapturedFrame(input, dependencies.assets, dependencies.importer, dependencies.library.cache)
+    emitChange('asset:created', [created.id])
+    return created
+  })
+  handle(IPC.assets.pickAndImport, idSchema.optional(), importWithDialog)
   handle(IPC.assets.importClipboard, idSchema.optional(), async (folderId) => {
     const result = await clipboardImporter.import(folderId)
     if (result.imported.length) emitChange('asset:created', result.imported.map((asset) => asset.id))
     return result
   })
-  ipcMain.handle(IPC.desktop.openFileDialog, async (_event, folderId?: string) => importWithDialog(folderId))
+  handle(IPC.desktop.openFileDialog, idSchema.optional(), importWithDialog)
 
   ipcMain.handle(IPC.folders.list, () => dependencies.folders.list())
   handle(IPC.folders.create, createFolderSchema, ({ name, parentId }) => { const folder = dependencies.folders.create(name, parentId ?? null); emitChange('folder:created'); return folder })
@@ -201,6 +234,20 @@ export function registerIpc(dependencies: IpcDependencies): void {
 
   ipcMain.handle(IPC.tags.list, () => dependencies.tags.list())
   handle(IPC.tags.create, createTagSchema, ({ name }) => { const tag = dependencies.tags.create(name); emitChange('tag:created'); return tag })
+  handle(IPC.tags.rename, renameTagSchema, ({ id, name }) => {
+    const tag = dependencies.tags.rename(id, name)
+    emitChange('tag:updated')
+    return tag
+  })
+  handle(IPC.tags.remove, idSchema, (id) => {
+    dependencies.tags.remove(id)
+    emitChange('tag:deleted')
+  })
+  handle(IPC.tags.merge, mergeTagSchema, ({ sourceId, targetId }) => {
+    const target = dependencies.tags.merge(sourceId, targetId)
+    emitChange('tag:deleted')
+    return target
+  })
   handle(IPC.tags.attach, tagAssetSchema, ({ assetIds, tagId }) => { dependencies.tags.attach(assetIds, tagId); emitChange('asset:updated', assetIds) })
   handle(IPC.tags.detach, tagAssetSchema, ({ assetIds, tagId }) => { dependencies.tags.detach(assetIds, tagId); emitChange('asset:updated', assetIds) })
 
@@ -251,6 +298,7 @@ export function registerIpc(dependencies: IpcDependencies): void {
   ipcMain.handle(IPC.visualSimilarity.getStatus, () => dependencies.visualSimilarity.status())
   ipcMain.handle(IPC.visualSimilarity.prepare, () => dependencies.visualSimilarity.prepare())
   handle(IPC.visualSimilarity.findSimilar, findSimilarSchema, ({ sourceAssetId, limit, minimumScore }) => dependencies.visualSimilarity.findSimilar(sourceAssetId, limit, minimumScore))
+  handle(IPC.visualSimilarity.findSimilarGroup, findSimilarGroupSchema, ({ sourceAssetIds, limit, minimumScore }) => dependencies.visualSimilarity.findSimilarGroup(sourceAssetIds, limit, minimumScore))
   ipcMain.handle(IPC.visualSimilarity.pause, () => dependencies.visualSimilarity.pause())
   ipcMain.handle(IPC.visualSimilarity.resume, () => dependencies.visualSimilarity.resume())
   ipcMain.handle(IPC.visualSimilarity.rebuild, () => dependencies.visualSimilarity.rebuild())
@@ -309,11 +357,30 @@ export function registerIpc(dependencies: IpcDependencies): void {
     }
   })
   handle(IPC.desktop.openExternal, z.string().url(), async (url) => { if (!/^https?:/i.test(url)) throw new Error('Only http(s) links are allowed'); await shell.openExternal(url) })
-  ipcMain.handle(IPC.desktop.openFolderDialog, async () => { const result = await dialog.showOpenDialog({ properties: ['openDirectory', 'createDirectory'] }); return result.filePaths[0] ?? null })
+  handle(IPC.desktop.openFolderDialog, z.undefined(), async (_value, event) => {
+    const parent = BrowserWindow.fromWebContents(event.sender)
+    const options: Electron.OpenDialogOptions = { properties: ['openDirectory', 'createDirectory'] }
+    const result = await (parent ? dialog.showOpenDialog(parent, options) : dialog.showOpenDialog(options))
+    const selected = result.canceled ? undefined : result.filePaths[0]
+    if (!selected) return null
+    const canonical = await validateExportDirectory(selected)
+    exportDirectories.set(event.sender, { selected, canonical })
+    return selected
+  })
+  handle(IPC.desktop.pinAsset, idSchema, (id) => dependencies.pinWindows.open(id))
+  handle(IPC.desktop.openLastExportFolder, z.undefined(), async () => {
+    const directory = await dependencies.assetExport.getLastExportDirectory()
+    if (!directory || await shell.openPath(directory)) {
+      throw new MuseError('EXPORT_FOLDER_UNAVAILABLE', '无法打开最近的导出文件夹')
+    }
+  })
   ipcMain.handle(IPC.desktop.getLibraryPath, () => dependencies.library.root)
   ipcMain.handle(IPC.desktop.openLibraryFolder, () => shell.openPath(dependencies.library.root))
   ipcMain.handle(IPC.desktop.getPlatform, () => normalizePlatform())
   ipcMain.handle(IPC.desktop.libraryTransferStatus, () => dependencies.libraryTransfer.status())
+  handle(IPC.desktop.inspectLibraryHealth, z.undefined(), () => dependencies.libraryHealth.inspect())
+  handle(IPC.desktop.cleanupOrphanThumbnails, z.undefined(), () => dependencies.libraryHealth.cleanupOrphanThumbnails())
+  handle(IPC.desktop.compactDatabase, z.undefined(), () => dependencies.libraryHealth.compactDatabase())
   ipcMain.handle(IPC.desktop.backupLibrary, async () => {
     const selected = await dialog.showOpenDialog({
       title: '选择 Muse Library 备份保存位置',
@@ -373,16 +440,21 @@ export function registerIpc(dependencies: IpcDependencies): void {
     return { switched: true, path: selected }
   })
 
-  handle(IPC.assets.showContextMenu, contextMenuSchema, ({ assetId, selectedAssetIds }) => {
-    const window = BrowserWindow.getFocusedWindow()
+  handle(IPC.assets.showContextMenu, contextMenuSchema, ({ assetId, selectedAssetIds }, event) => {
+    const window = BrowserWindow.fromWebContents(event.sender)
     const asset = dependencies.assets.get(assetId)
     if (!window || !asset) return
-    const selected = selectedAssetIds.includes(assetId) ? selectedAssetIds : [assetId]
+    const selected = selectedAssetIds.includes(assetId) ? [...new Set(selectedAssetIds)] : [assetId]
     const aiProviderId = dependencies.ai.getSettings().providerId
     const revealLabel = process.platform === 'darwin' ? '在 Finder 中显示' : '在文件资源管理器中显示'
+    const pinItem = { label: '置顶参考小窗', click: () => {
+      try { dependencies.pinWindows.open(assetId) }
+      catch (error) { logger.warn('Failed to open pinned reference', serializeError(error)) }
+    } }
     if (dependencies.assets.isTrashed(assetId)) {
       Menu.buildFromTemplate([
         { label: '打开预览', click: () => emitAction(window, { type: 'preview', assetId }) },
+        pinItem,
         { label: `复制图片${selected.length > 1 ? ` (${selected.length})` : ''}`, click: () => { void clipboardService.copyAssetPaths(selected.map((id) => requireAssetPath(dependencies.assets, id))) } },
         { label: revealLabel, click: () => shell.showItemInFolder(requireAssetPath(dependencies.assets, assetId)) },
         { type: 'separator' },
@@ -390,9 +462,16 @@ export function registerIpc(dependencies: IpcDependencies): void {
       ]).popup({ window })
       return
     }
+    const similarItems: Electron.MenuItemConstructorOptions[] = []
+    if (selected.length === 1) {
+      similarItems.push({ label: '查找相似图片', click: () => emitAction(window, { type: 'find-similar', assetId }) })
+    } else if (selected.length <= 4) {
+      similarItems.push({ label: `联合查找相似图片 (${selected.length} 张)`, click: () => emitAction(window, { type: 'find-similar-group', assetIds: selected }) })
+    }
     Menu.buildFromTemplate([
       { label: '打开预览', click: () => emitAction(window, { type: 'preview', assetId }) },
-      { label: '查找相似图片', click: () => emitAction(window, { type: 'find-similar', assetId }) },
+      pinItem,
+      ...similarItems,
       { label: asset.favorite ? '取消收藏' : '收藏', click: () => { dependencies.assets.toggleFavorite(assetId); emitChange('asset:updated', [assetId]) } },
       { label: `${aiProviderId === 'codex-chatgpt' ? '使用 Codex 智能识别' : 'AI 分析'}${selected.length > 1 ? ` (${selected.length})` : ''}`, click: () => emitAction(window, { type: 'analyze-assets', assetIds: selected }) },
       { type: 'separator' },
@@ -409,6 +488,12 @@ export function registerIpc(dependencies: IpcDependencies): void {
   ipcMain.on(IPC.window.toggleMaximize, (event) => { const window = BrowserWindow.fromWebContents(event.sender); if (window) window.isMaximized() ? window.unmaximize() : window.maximize() })
   ipcMain.on(IPC.window.toggleFullscreen, (event) => { const window = BrowserWindow.fromWebContents(event.sender); if (window) window.setFullScreen(!window.isFullScreen()) })
   ipcMain.on(IPC.window.close, (event) => BrowserWindow.fromWebContents(event.sender)?.close())
+  handle(IPC.window.setOpacity, z.number().min(0.2).max(1), (opacity, event) => {
+    BrowserWindow.fromWebContents(event.sender)?.setOpacity(opacity)
+  })
+  handle(IPC.window.setAlwaysOnTop, z.boolean(), (alwaysOnTop, event) => {
+    BrowserWindow.fromWebContents(event.sender)?.setAlwaysOnTop(alwaysOnTop)
+  })
 }
 
 function requireAssetPath(assets: AssetRepository, id: string): string {

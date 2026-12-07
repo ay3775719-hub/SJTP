@@ -10,7 +10,7 @@ import { PreviewOverlay } from './PreviewOverlay'
 
 const api = vi.hoisted(() => ({
   app: { getBootstrap: vi.fn() },
-  assets: { markOpened: vi.fn(), toggleFavorite: vi.fn(), remove: vi.fn(), restore: vi.fn(), list: vi.fn() },
+  assets: { markOpened: vi.fn(), toggleFavorite: vi.fn(), remove: vi.fn(), restore: vi.fn(), list: vi.fn(), saveCapturedFrame: vi.fn() },
   desktop: { copyAssets: vi.fn() }
 }))
 vi.mock('../../api/client', () => ({ museApi: api }))
@@ -46,7 +46,51 @@ beforeEach(() => {
 afterEach(() => {
   act(() => root.unmount())
   container.remove()
+  vi.restoreAllMocks()
   vi.unstubAllGlobals()
+})
+
+describe('Video preview', () => {
+  const videoAsset = { ...current, filename: 'current.webm', previewUrl: 'muse://local/preview/current', mediaType: 'video' } as const
+
+  it('plays the original and saves the current PNG frame with its playback timestamp', async () => {
+    useAssetStore.setState({ assets: [videoAsset] })
+    api.assets.saveCapturedFrame.mockResolvedValue({ id: 'frame' })
+    const drawImage = vi.fn()
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({ drawImage } as unknown as CanvasRenderingContext2D)
+    const pngBase64 = 'iVBORw0KGgoAAAANSUhEUgAAAAE='
+    vi.spyOn(HTMLCanvasElement.prototype, 'toDataURL').mockImplementation(function (this: HTMLCanvasElement) {
+      expect([this.width, this.height]).toEqual([160, 90])
+      return `data:image/png;base64,${pngBase64}`
+    })
+
+    render()
+    const video = container.querySelector<HTMLVideoElement>('video.preview-video')!
+    expect(video.getAttribute('src')).toBe(videoAsset.previewUrl)
+    expect(video.controls && video.autoplay && video.loop && video.playsInline).toBe(true)
+    expect(video.crossOrigin).toBe('anonymous')
+    expect(container.querySelector('.preview-image-stage')).toBeNull()
+    Object.defineProperties(video, {
+      readyState: { value: 2 },
+      videoWidth: { value: 160 },
+      videoHeight: { value: 90 },
+      currentTime: { value: 12.345 }
+    })
+    await act(async () => button('截取当前帧存为图片').click())
+    expect(drawImage).toHaveBeenCalledExactlyOnceWith(video, 0, 0)
+    expect(api.assets.saveCapturedFrame).toHaveBeenCalledExactlyOnceWith({ sourceAssetId: videoAsset.id, timestampMs: 12_345, pngBase64 })
+    expect(useNoticeStore.getState().notice?.message).toBe('已截取视频帧并保存到素材库')
+  })
+
+  it.each([' ', 'Escape'])('closes on %s when the video has focus', (key) => {
+    useAssetStore.setState({ assets: [videoAsset] })
+    render()
+    const video = container.querySelector<HTMLVideoElement>('video.preview-video')!
+    video.focus()
+    expect(document.activeElement).toBe(video)
+    act(() => { expect(press(key, {}, video).defaultPrevented).toBe(true) })
+    expect(container.querySelector('.preview-overlay')).toBeNull()
+  })
 })
 
 function render(): void {

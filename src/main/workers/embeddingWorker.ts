@@ -15,6 +15,7 @@ interface WorkerRequest {
   type: 'initialize' | 'embed' | 'search' | 'dispose'
   path?: string
   sourceAssetId?: string
+  sourceAssetIds?: string[]
   limit?: number
   minimumScore?: number
 }
@@ -58,20 +59,8 @@ async function execute(request: WorkerRequest): Promise<void> {
     return
   }
   if (request.type === 'search') {
-    if (!request.sourceAssetId) throw new Error('Missing source asset id')
-    const started = performance.now(), db = getDatabase()
-    const params = { assetId: request.sourceAssetId, providerId: configuration.model.providerId, modelId: configuration.model.modelId, modelVersion: configuration.model.modelVersion }
-    const source = db.prepare(`SELECT vector_blob AS vector,dimension FROM asset_embeddings WHERE asset_id=@assetId AND provider_id=@providerId AND model_id=@modelId AND model_version=@modelVersion AND status='completed'`).get(params) as unknown as { vector: Uint8Array; dimension: number } | undefined
-    if (!source?.vector) { const error = new Error('Source embedding is unavailable'); error.name = 'INDEX_UNAVAILABLE'; throw error }
-    const query = embeddingFromBlob(source.vector, source.dimension)
-    const rows = db.prepare(`
-      SELECT e.asset_id AS assetId,e.vector_blob AS vector,e.dimension
-      FROM asset_embeddings e JOIN assets a ON a.id=e.asset_id
-      WHERE a.deleted_at IS NULL AND e.asset_id<>@assetId AND e.provider_id=@providerId AND e.model_id=@modelId
-        AND e.model_version=@modelVersion AND e.status='completed' AND e.vector_blob IS NOT NULL
-    `).all(params) as unknown as Array<{ assetId: string; vector: Uint8Array; dimension: number }>
-    const scores = rankEmbeddings(query, rows, request.limit ?? 100, request.minimumScore)
-    reply(request.id, true, { results: scores, indexedCount: rows.length + 1, searchMs: performance.now() - started })
+    const ids = request.sourceAssetIds ?? (request.sourceAssetId ? [request.sourceAssetId] : [])
+    reply(request.id, true, searchIndexedEmbeddings(getDatabase(), configuration.model, ids, request.limit, request.minimumScore))
     return
   }
   if (request.type === 'dispose') {
@@ -81,6 +70,41 @@ async function execute(request: WorkerRequest): Promise<void> {
     database = null
     reply(request.id, true, null)
   }
+}
+
+export function searchIndexedEmbeddings(db: DatabaseSync, model: EmbeddingModelIdentity, ids: string[], limit = 100, minimumScore?: number) {
+  const sourceAssetIds = [...new Set(ids)]
+  if (!sourceAssetIds.length || sourceAssetIds.length > 4) throw new Error('Expected one to four source asset ids')
+  const started = performance.now()
+  const params = { providerId: model.providerId, modelId: model.modelId, modelVersion: model.modelVersion }
+  const placeholders = sourceAssetIds.map(() => '?').join(',')
+  const eligible = `
+    FROM asset_embeddings e JOIN assets a ON a.id = e.asset_id
+    WHERE a.deleted_at IS NULL AND e.provider_id=@providerId AND e.model_id=@modelId
+      AND e.model_version=@modelVersion AND e.status='completed' AND e.vector_blob IS NOT NULL
+  `
+  const sources = db.prepare(`
+    SELECT e.vector_blob AS vector, e.dimension ${eligible} AND e.asset_id IN (${placeholders})
+  `).all(params, ...sourceAssetIds) as unknown as Array<{ vector: Uint8Array; dimension: number }>
+  if (sources.length !== sourceAssetIds.length || sources.some(({ dimension }) => dimension !== model.dimension)) {
+    const error = new Error('Source embedding is unavailable')
+    error.name = 'INDEX_UNAVAILABLE'
+    throw error
+  }
+  const sourceVectors = sources.map(({ vector, dimension }) => embeddingFromBlob(vector, dimension))
+  const query = sourceVectors[0]!
+  if (sourceVectors.length > 1) {
+    for (const vector of sourceVectors.slice(1)) {
+      for (let index = 0; index < query.length; index += 1) query[index] = query[index]! + vector[index]!
+    }
+    // Normalizing the sum gives the same unit vector as normalizing the mean.
+    normalizeEmbedding(query)
+  }
+  const rows = db.prepare(`
+    SELECT e.asset_id AS assetId, e.vector_blob AS vector, e.dimension ${eligible} AND e.asset_id NOT IN (${placeholders})
+  `).all(params, ...sourceAssetIds) as unknown as Array<{ assetId: string; vector: Uint8Array; dimension: number }>
+  const results = rankEmbeddings(query, rows, limit, minimumScore)
+  return { results, indexedCount: rows.length + sourceVectors.length, searchMs: performance.now() - started }
 }
 
 async function getEmbedder(): Promise<ImageEmbeddingPipeline> {

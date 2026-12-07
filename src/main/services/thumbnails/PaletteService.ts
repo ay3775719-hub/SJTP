@@ -7,7 +7,7 @@ export interface PaletteResult { swatches: ColorSwatch[]; analysis: ColorAnalysi
 export class PaletteService {
   async extract(imagePath: string, maxColors = 6): Promise<ColorSwatch[]> { return (await this.analyze(imagePath, maxColors)).swatches }
 
-  async analyze(imagePath: string, maxColors = 6): Promise<PaletteResult> {
+  async analyze(imagePath: string | Buffer, maxColors = 6): Promise<PaletteResult> {
     const { data, info } = await sharp(imagePath, { animated: false, pages: 1 })
       .rotate().resize({ width: 128, height: 128, fit: 'inside', withoutEnlargement: true })
       .ensureAlpha().raw().toBuffer({ resolveWithObject: true })

@@ -3,7 +3,7 @@ import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { COLOR_BUCKETS } from '@shared/constants/colorBuckets'
-import type { AssetQuery } from '@shared/types/domain'
+import type { Asset, AssetQuery, BootstrapPayload } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { GalleryToolbar } from './GalleryToolbar'
 
@@ -36,6 +36,34 @@ afterEach(() => {
 })
 
 describe('Gallery toolbar popovers', () => {
+  it('toggles tag chips inside a folder and joins tag names outside that scope', () => {
+    const bootstrap = {
+      folders: [{ id: 'wardrobe', name: '服装' }],
+      tags: [{ id: 'a', name: '冷调', type: 'manual' }, { id: 'b', name: '棚拍', type: 'manual' }]
+    } as BootstrapPayload
+    act(() => useAssetStore.setState({ bootstrap, query: { folderId: 'wardrobe' } }))
+    act(() => container.querySelector<HTMLButtonElement>('button[title="筛选"]')!.click())
+    const [cold, studio] = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="标签筛选"] button')]
+    act(() => { cold!.click(); studio!.click() })
+    expect(setQuery).toHaveBeenLastCalledWith({ tagIds: ['a', 'b'] })
+    expect([cold, studio].map((button) => button?.getAttribute('aria-pressed'))).toEqual(['true', 'true'])
+    expect(container.querySelector('.gallery-title strong')?.textContent).toBe('服装')
+
+    act(() => useAssetStore.setState({ query: { tagIds: ['a', 'b'] } }))
+    expect(container.querySelector('.gallery-title strong')?.textContent).toBe('冷调 + 棚拍')
+    act(() => cold!.click())
+    expect(setQuery).toHaveBeenLastCalledWith({ tagIds: ['b'] })
+  })
+
+  it('shows a thumbnail stack and a reference count for a group search', () => {
+    const sources = ['a', 'b', 'c'].map((id) => ({ id, filename: `${id}.png`, thumbnailUrl: `muse://${id}` }) as Asset)
+    act(() => useAssetStore.getState().enterSimilarity({
+      source: sources[0]!, sources, results: [], indexedCount: 3, totalEligible: 3, pendingCount: 0, searchMs: 1
+    }))
+    expect(container.querySelectorAll('.similarity-source-stack img')).toHaveLength(3)
+    expect(container.querySelector('.gallery-title')?.textContent).toContain('基于 3 张参考图 · 0 项')
+  })
+
   it('toggles multiple palette colors and clears the query field after the last color is removed', () => {
     act(() => container.querySelector<HTMLButtonElement>('button[title="筛选"]')!.click())
     const swatches = [...container.querySelectorAll<HTMLButtonElement>('[aria-label="颜色"] button')]
@@ -65,7 +93,7 @@ describe('Gallery toolbar popovers', () => {
     expect(filter.title).toBe('筛选（4 项已启用）')
     act(() => filter.click())
     act(() => container.querySelector<HTMLButtonElement>('.filter-reset')!.click())
-    expect(setQuery).toHaveBeenCalledExactlyOnceWith({ favorite: undefined, formats: undefined, minRating: undefined, colorBuckets: undefined })
+    expect(setQuery).toHaveBeenCalledExactlyOnceWith({ favorite: undefined, formats: undefined, minRating: undefined, colorBuckets: undefined, orientation: undefined, minLongEdge: undefined, similarColorHex: undefined })
     expect(useAssetStore.getState().query).toEqual({ unclassified: true })
   })
 
@@ -83,6 +111,26 @@ describe('Gallery toolbar popovers', () => {
     act(() => third.click())
     expect(setQuery).toHaveBeenLastCalledWith({ minRating: undefined })
     expect(setQuery).toHaveBeenCalledTimes(2)
+  })
+
+  it('toggles orientation and long-edge filters independently', () => {
+    act(() => container.querySelector<HTMLButtonElement>('button[title="筛选"]')!.click())
+    const options = (label: string): HTMLButtonElement[] => [...container.querySelectorAll<HTMLButtonElement>(`[aria-label="${label}"] button`)]
+    const directions = options('构图方向')
+    const clarity = options('清晰度')
+    expect(directions.map(({ textContent }) => textContent)).toEqual(['不限', '竖图', '横图', '方图'])
+    expect(clarity.map(({ textContent }) => textContent)).toEqual(['不限', '1080p+', '2K+', '4K+'])
+    act(() => directions[1]!.click())
+    expect(setQuery).toHaveBeenLastCalledWith({ orientation: 'portrait' })
+    act(() => clarity[2]!.click())
+    expect(setQuery).toHaveBeenLastCalledWith({ minLongEdge: 2000 })
+    expect(container.querySelector('.has-active-filters')?.getAttribute('title')).toBe('筛选（2 项已启用）')
+    expect(directions[1]!.getAttribute('aria-pressed')).toBe('true')
+    expect(clarity[2]!.getAttribute('aria-pressed')).toBe('true')
+    act(() => directions[1]!.click())
+    expect(setQuery).toHaveBeenLastCalledWith({ orientation: undefined })
+    act(() => clarity[2]!.click())
+    expect(setQuery).toHaveBeenLastCalledWith({ minLongEdge: undefined })
   })
 
   it('keeps the filter open on an inside click and closes it on an outside click', () => {

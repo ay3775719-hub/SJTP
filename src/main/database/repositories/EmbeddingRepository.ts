@@ -32,20 +32,23 @@ export class EmbeddingRepository {
 
   listCandidates(includeDeleted = false): EmbeddingCandidate[] {
     return this.db.prepare(`
-      SELECT a.id,a.path,a.hash,a.size,a.deleted_at AS deletedAt,e.status,e.source_fingerprint AS sourceFingerprint
+      SELECT a.id,CASE WHEN a.mime_type LIKE 'video/%' THEN a.thumbnail_path ELSE a.path END AS path,
+        a.hash,a.size,a.deleted_at AS deletedAt,e.status,e.source_fingerprint AS sourceFingerprint
       FROM assets a
       LEFT JOIN asset_embeddings e ON e.asset_id=a.id AND e.provider_id=@providerId AND e.model_id=@modelId AND e.model_version=@modelVersion
-      ${includeDeleted ? '' : 'WHERE a.deleted_at IS NULL'}
+      WHERE (a.mime_type NOT LIKE 'video/%' OR a.thumbnail_path IS NOT NULL)
+        ${includeDeleted ? '' : 'AND a.deleted_at IS NULL'}
       ORDER BY a.imported_at ASC,a.id ASC
     `).all(this.modelParams()) as unknown as EmbeddingCandidate[]
   }
 
   getCandidate(assetId: string): EmbeddingCandidate | null {
     const row = this.db.prepare(`
-      SELECT a.id,a.path,a.hash,a.size,a.deleted_at AS deletedAt,e.status,e.source_fingerprint AS sourceFingerprint
+      SELECT a.id,CASE WHEN a.mime_type LIKE 'video/%' THEN a.thumbnail_path ELSE a.path END AS path,
+        a.hash,a.size,a.deleted_at AS deletedAt,e.status,e.source_fingerprint AS sourceFingerprint
       FROM assets a
       LEFT JOIN asset_embeddings e ON e.asset_id=a.id AND e.provider_id=@providerId AND e.model_id=@modelId AND e.model_version=@modelVersion
-      WHERE a.id=@assetId
+      WHERE a.id=@assetId AND (a.mime_type NOT LIKE 'video/%' OR a.thumbnail_path IS NOT NULL)
     `).get({ ...this.modelParams(), assetId }) as unknown as EmbeddingCandidate | undefined
     return row ?? null
   }
@@ -102,7 +105,7 @@ export class EmbeddingRepository {
         COALESCE(SUM(CASE WHEN e.status='stale' THEN 1 ELSE 0 END),0) AS stale
       FROM assets a
       LEFT JOIN asset_embeddings e ON e.asset_id=a.id AND e.provider_id=@providerId AND e.model_id=@modelId AND e.model_version=@modelVersion
-      WHERE a.deleted_at IS NULL
+      WHERE a.deleted_at IS NULL AND (a.mime_type NOT LIKE 'video/%' OR a.thumbnail_path IS NOT NULL)
     `).get(this.modelParams()) as unknown as EmbeddingIndexCounts
   }
 

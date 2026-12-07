@@ -27,7 +27,7 @@ export class HybridSearchService {
       ranked.sort((a, b) => (metadata.has(b) ? 1 : 0) - (metadata.has(a) ? 1 : 0) || (evaluated.scores.get(b) ?? -1) - (evaluated.scores.get(a) ?? -1))
     } else {
       metadata = new Set(this.assets.listIdsWithPredicate({ ...base, search: query.search }))
-      const local = query.search ? await this.semantic.search(query.search) : { matches: [], indexed: 0 }
+      const local = query.search ? await this.searchSemantic(query.search) : { matches: [], indexed: 0 }
       const eligible = new Set(this.assets.listIdsEligibleForSemantic(base, 'freeText', conceptParts(query.search ?? '')))
       semanticIds = new Set(local.matches.filter((item) => eligible.has(item.assetId)).map((item) => item.assetId)); indexed = local.indexed
       const score = new Map(local.matches.map((item) => [item.assetId, item.score]))
@@ -57,7 +57,7 @@ export class HybridSearchService {
       const exact = new Set(this.assets.listIdsWithPredicate(base, this.builder.build(expression))), semantic = new Set<string>(), scores = new Map<string, number>()
       let indexed = 0
       if (['object', 'scene', 'style', 'description', 'freeText'].includes(expression.field)) {
-        const local = await this.semantic.search(String(expression.value)); indexed = local.indexed
+        const local = await this.searchSemantic(String(expression.value)); indexed = local.indexed
         const field = expression.field as 'object' | 'scene' | 'style' | 'description' | 'freeText'
         const eligible = new Set(this.assets.listIdsEligibleForSemantic(base, field, conceptParts(String(expression.value))))
         local.matches.filter((item) => eligible.has(item.assetId)).forEach((item) => { semantic.add(item.assetId); scores.set(item.assetId, item.score) })
@@ -73,6 +73,10 @@ export class HybridSearchService {
     const semantic = new Set(children.flatMap((child) => [...child.semantic])), scores = new Map<string, number>()
     children.forEach((child) => child.scores.forEach((score, id) => scores.set(id, Math.max(score, scores.get(id) ?? -1))))
     return { ids, semantic, scores, indexed: Math.max(0, ...children.map((child) => child.indexed)) }
+  }
+  private async searchSemantic(text: string): Promise<{ matches: Array<{ assetId: string; score: number }>; indexed: number }> {
+    try { return await this.semantic.search(text) }
+    catch { return { matches: [], indexed: 0 } }
   }
   private expire(): void { const cutoff = Date.now() - 60 * 60 * 1000; for (const [id, result] of this.results) if (result.createdAt < cutoff) this.results.delete(id) }
 

@@ -9,10 +9,16 @@ export class FolderRepository {
 
   list(): Folder[] {
     const rows = this.db.prepare(`
+      WITH RECURSIVE subtree(root_id, id) AS (
+        SELECT id, id FROM folders
+        UNION
+        SELECT s.root_id, child.id FROM subtree s JOIN folders child ON child.parent_id = s.id
+      )
       SELECT f.id, f.name, f.parent_id, f.created_at,
-        COUNT(CASE WHEN a.deleted_at IS NULL THEN 1 END) AS asset_count
+        COUNT(DISTINCT CASE WHEN a.deleted_at IS NULL THEN af.asset_id END) AS asset_count
       FROM folders f
-      LEFT JOIN asset_folders af ON af.folder_id = f.id
+      JOIN subtree s ON s.root_id = f.id
+      LEFT JOIN asset_folders af ON af.folder_id = s.id
       LEFT JOIN assets a ON a.id = af.asset_id
       GROUP BY f.id
       ORDER BY f.position, f.created_at
@@ -21,6 +27,9 @@ export class FolderRepository {
   }
 
   create(name: string, parentId: string | null = null): Folder {
+    if (parentId !== null && !this.db.prepare('SELECT 1 FROM folders WHERE id = ?').get(parentId)) {
+      throw new Error('Parent folder not found')
+    }
     const id = nanoid(12)
     const now = new Date().toISOString()
     const position = (this.db.prepare('SELECT COALESCE(MAX(position), -1) + 1 AS next FROM folders WHERE parent_id IS ?').get(parentId) as unknown as { next: number }).next

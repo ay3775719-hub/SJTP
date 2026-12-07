@@ -12,5 +12,7 @@ import { museAgentMigration } from './011_muse_agent'
 import { webCollectorMigration } from './012_web_collector'
 import { galleryOrderingAlignmentMigration } from './013_gallery_ordering_alignment'
 import { performanceIndexesMigration } from './014_performance_indexes'
+import { assetNotesMigration } from './015_asset_notes'
+import { assetMediaDurationMigration } from './016_asset_media_duration'
 
-export const migrations = [initialMigration, smartCollectionRulesMigration, aiAssetUnderstandingMigration, multiProviderAIMigration, codexBatchRecognitionMigration, minimalAIMetadataMigration, collectionSuggestionsMigration, naturalLanguageSearchMigration, visualSimilarityMigration, duplicateDetectionMigration, museAgentMigration, webCollectorMigration, galleryOrderingAlignmentMigration, performanceIndexesMigration] as const
+export const migrations = [initialMigration, smartCollectionRulesMigration, aiAssetUnderstandingMigration, multiProviderAIMigration, codexBatchRecognitionMigration, minimalAIMetadataMigration, collectionSuggestionsMigration, naturalLanguageSearchMigration, visualSimilarityMigration, duplicateDetectionMigration, museAgentMigration, webCollectorMigration, galleryOrderingAlignmentMigration, performanceIndexesMigration, assetNotesMigration, assetMediaDurationMigration] as const

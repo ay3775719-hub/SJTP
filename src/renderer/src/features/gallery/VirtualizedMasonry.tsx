@@ -1,11 +1,12 @@
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
 import { FileImage, Star } from '@phosphor-icons/react'
 import type { Asset } from '@shared/types/domain'
+import { formatMediaTime } from '@shared/formatMediaTime'
 import { registerGalleryScrollReader, useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { useSmartCollectionEditorStore } from '../smartCollections/useSmartCollectionEditorStore'
 import { clearDraggingAssets, setDraggingAssets } from './assetDragState'
-import { clearToolbarFilters, hasFavoriteFilter } from './ActiveFilterBar'
+import { clearToolbarFilters, hasFavoriteFilter, hasTagFilters } from './ActiveFilterBar'
 
 interface Position { left: number; top: number; width: number; height: number }
 
@@ -21,15 +22,46 @@ function useElementSize<T extends HTMLElement>(ref: React.RefObject<T | null>): 
   return size
 }
 
-const AssetCard = memo(function AssetCard({ asset, position, selected }: { asset: Asset; position: Position; selected: boolean }): React.JSX.Element {
+const AssetCard = memo(function AssetCard({ asset, position, selected, inTrash }: { asset: Asset; position: Position; selected: boolean; inTrash: boolean }): React.JSX.Element {
   const select = useAssetStore((state) => state.select)
   const setPreviewOpen = useAssetStore((state) => state.setPreviewOpen)
+  const toggleFavorite = useAssetStore((state) => state.toggleFavorite)
   const similarity = useAssetStore((state) => state.similarity)
   const tier = similarity?.tiers[asset.id]
+  const isVideo = asset.mediaType === 'video'
+  const [hoverVideo, setHoverVideo] = useState(false)
+  const hoverVideoRef = useRef<HTMLVideoElement>(null)
+  const hoverTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined)
+  useEffect(() => () => clearTimeout(hoverTimer.current), [])
+
+  const startHover = (): void => {
+    hoverTimer.current = setTimeout(() => setHoverVideo(true), 220)
+  }
+  const endHover = (): void => {
+    clearTimeout(hoverTimer.current)
+    const video = hoverVideoRef.current
+    if (video) {
+      video.pause()
+      video.removeAttribute('src')
+      video.load()
+    }
+    setHoverVideo(false)
+  }
   return (
-    <button className={`asset-card ${selected ? 'selected' : ''}`} style={{ transform: `translate3d(${position.left}px, ${position.top}px, 0)`, width: position.width, height: position.height }}
+    <div className={`asset-card ${selected ? 'selected' : ''}`} role="button" tabIndex={0} aria-label={asset.filename}
+      style={{ transform: `translate3d(${position.left}px, ${position.top}px, 0)`, width: position.width, height: position.height }}
+      onMouseEnter={isVideo ? startHover : undefined} onMouseLeave={isVideo ? endHover : undefined}
       onClick={(event) => select(asset.id, event.shiftKey ? 'range' : (event.metaKey || event.ctrlKey) ? 'toggle' : 'replace')}
       onDoubleClick={() => setPreviewOpen(true)}
+      onKeyDown={(event) => {
+        if (event.target !== event.currentTarget || (event.key !== 'Enter' && event.key !== ' ')) return
+        const state = useAssetStore.getState()
+        if (state.previewOpen || state.compareAssetIds.length > 0) return
+        event.preventDefault()
+        if (event.repeat) return
+        if (state.focusedId !== asset.id) select(asset.id, 'replace')
+        setPreviewOpen(true)
+      }}
       onContextMenu={(event) => { event.preventDefault(); const { selectedIds } = useAssetStore.getState(); if (!selectedIds.has(asset.id)) select(asset.id, 'replace'); void museApi.assets.showContextMenu(asset.id, selectedIds.has(asset.id) ? [...selectedIds] : [asset.id]) }}
       draggable onDragStart={(event) => {
         const { selectedIds } = useAssetStore.getState()
@@ -39,12 +71,23 @@ const AssetCard = memo(function AssetCard({ asset, position, selected }: { asset
         event.dataTransfer.setData('application/x-muse-asset-id', asset.id)
         event.dataTransfer.setData('application/x-muse-asset-count', String(ids.length))
         event.dataTransfer.setData('text/plain', asset.id)
-      }} onDragEnd={clearDraggingAssets} aria-label={asset.filename}>
+      }} onDragEnd={clearDraggingAssets}>
       <img src={asset.thumbnailUrl} alt="" loading="lazy" draggable={false} />
-      <span className="asset-format">{asset.extension.toUpperCase()}</span>
+      {isVideo && hoverVideo && <video ref={hoverVideoRef} className="asset-hover-video" src={asset.previewUrl}
+        muted loop playsInline autoPlay preload="metadata" onError={endHover} aria-hidden="true" />}
+      <span className="asset-card-metadata">
+        <span className="asset-format">{asset.extension.toUpperCase()}</span>
+        {isVideo && <span className="asset-format">{asset.durationMs ? `▶ ${formatMediaTime(asset.durationMs)}` : '▶'}</span>}
+        {asset.rating > 0 && <span className="asset-rating-badge" aria-label={`评分 ${asset.rating} 星`}><Star size={10} weight="fill" />{asset.rating}</span>}
+      </span>
       {tier && <span className={`similarity-badge ${tier}`} title={`视觉相似度 ${((similarity?.scores[asset.id] ?? 0) * 100).toFixed(1)}`}>{tier === 'very_similar' ? '非常相似' : tier === 'similar' ? '相似' : '相关'}</span>}
-      {asset.favorite && <Star className="asset-favorite" size={19} weight="fill" />}
-    </button>
+      {(asset.favorite || !inTrash) && <button type="button" className={asset.favorite ? 'asset-favorite' : 'asset-quick-favorite'}
+        aria-label={asset.favorite ? '取消收藏' : '收藏'} aria-pressed={asset.favorite}
+        onClick={(event) => { event.stopPropagation(); if (event.detail < 2) void toggleFavorite(asset.id) }}
+        onDoubleClick={(event) => event.stopPropagation()}>
+        <Star size={16} weight={asset.favorite ? 'fill' : 'regular'} aria-hidden="true" />
+      </button>}
+    </div>
   )
 })
 
@@ -59,11 +102,13 @@ export function VirtualizedMasonry(): React.JSX.Element {
   const importPaths = useAssetStore((state) => state.importPaths)
   const query = useAssetStore((state) => state.query)
   const favoriteSource = useAssetStore((state) => state.favoriteSource)
+  const primaryTagId = useAssetStore((state) => state.primaryTagId)
   const setQuery = useAssetStore((state) => state.setQuery)
   const favoriteFilter = hasFavoriteFilter(query, favoriteSource)
-  const hasFilters = Boolean(query.formats?.length || query.minRating || query.colorBuckets?.length || favoriteFilter)
+  const tagFilter = hasTagFilters(query, primaryTagId)
+  const hasFilters = Boolean(query.formats?.length || query.minRating || query.colorBuckets?.length || query.similarColorHex || query.orientation || query.minLongEdge || favoriteFilter || tagFilter)
   const similarity = useAssetStore((state) => state.similarity)
-  const similaritySourceId = similarity?.source.id
+  const similaritySourceKey = similarity?.sources.map(({ id }) => id).join(',')
   const setGalleryScrollTop = useAssetStore((state) => state.setGalleryScrollTop)
   const setGalleryColumnCount = useAssetStore((state) => state.setGalleryColumnCount)
   const loadMore = useAssetStore((state) => state.loadMore)
@@ -76,9 +121,9 @@ export function VirtualizedMasonry(): React.JSX.Element {
 
   const readPendingScrollTop = useCallback((): number | undefined => {
     const state = useAssetStore.getState()
-    if (loading || state.loading || state.query !== query || state.similarity?.source.id !== similaritySourceId) return undefined
+    if (loading || state.loading || state.query !== query || state.similarity?.sources.map(({ id }) => id).join(',') !== similaritySourceKey) return undefined
     return latestScrollTop.current
-  }, [loading, query, similaritySourceId])
+  }, [loading, query, similaritySourceKey])
 
   useLayoutEffect(() => {
     // Navigation can save the current view before the next animation frame.
@@ -144,7 +189,7 @@ export function VirtualizedMasonry(): React.JSX.Element {
     if (position.top > bottom) break
     const asset = assets[index]
     if (asset && position.top + position.height >= scrollTop - 700) {
-      visible.push(<AssetCard key={asset.id} asset={asset} position={position} selected={selectedIds.has(asset.id)} />)
+      visible.push(<AssetCard key={asset.id} asset={asset} position={position} selected={selectedIds.has(asset.id)} inTrash={query.deleted === true} />)
     }
   }
   const getDroppedPaths = (files: FileList): string[] => Array.from(files).map((file) => museApi.files.getPath(file)).filter(Boolean)
@@ -165,7 +210,9 @@ export function VirtualizedMasonry(): React.JSX.Element {
           <h2>暂时没有可比较的图片</h2><p>视觉索引会在本机后台建立；完成更多素材后结果会自动变得更完整。</p>
         </> : hasFilters ? <>
           <h2>没有符合当前筛选条件的素材</h2>
-          <button type="button" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter))}>清除筛选</button>
+          <button type="button" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter, tagFilter, primaryTagId))}>清除筛选</button>
+        </> : query.tagIds?.length ? <>
+          <h2>这个标签下还没有素材</h2>
         </> : query.naturalSearch ? <>
           <h2>没有找到符合这些条件的素材</h2><p>可以移除上方某个条件后重新查看；Muse 不会擅自把 AND 改成 OR。</p>
         </> : query.smartCollectionId ? <>
@@ -176,12 +223,12 @@ export function VirtualizedMasonry(): React.JSX.Element {
         </> : query.unclassified ? <>
           <h2>所有素材都已归类</h2><p>尚未加入任何文件夹的素材会显示在这里。</p>
         </> : <>
-          <h2>你的素材库还是空的</h2><p>拖入图片开始建立你的视觉素材库</p><button onClick={() => void importFromDialog()}>导入图片</button>
+          <h2>你的素材库还是空的</h2><p>拖入图片或视频开始建立你的视觉素材库</p><button onClick={() => void importFromDialog()}>导入素材</button>
         </>}
       </div>}
       {similarity && similarity.pendingCount > 0 && <div className="similarity-index-notice">另有 {similarity.pendingCount} 张素材正在建立本地视觉索引</div>}
       <div className="masonry-stage" style={{ height: layout.totalHeight }}>{visible}</div>
-      {(dragging || importing) && <div className="drop-overlay"><div><FileImage size={32} /><strong>{importing ? '正在导入并生成缩略图…' : '释放以导入到 Muse'}</strong><span>{importing ? '请保持 Muse 打开' : '支持 JPG、PNG、WEBP、GIF'}</span></div></div>}
+      {(dragging || importing) && <div className="drop-overlay"><div><FileImage size={32} /><strong>{importing ? '正在导入并生成缩略图…' : '释放以导入到 Muse'}</strong><span>{importing ? '请保持 Muse 打开' : '支持 JPG、PNG、WEBP、GIF、MP4、MOV、WEBM'}</span></div></div>}
     </div>
   )
 }

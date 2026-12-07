@@ -1,5 +1,13 @@
 import type { AIModelInfo, AIProviderId, AIProviderInfo, AIQueueStatus, AISettings, AISmartCollectionSuggestion, AITermType, AppPreferences, Asset, AssetPage, AssetQuery, AssetWebSource, BootstrapPayload, CodexAccountState, CodexLoginStartResult, CodexUsageState, CollectionSuggestionResult, DesktopAction, DuplicateGroup, DuplicateGroupKind, DuplicateScanStatus, Folder, IgnoredCollectionSuggestion, ImportResult, LibraryBackupResult, LibraryChangeEvent, LibraryMergeResult, LibraryTransferStatus, MuseAgentContextSnapshot, MuseAgentConversation, MuseAgentEvent, MuseAgentMessage, MuseAgentState, NaturalSearchChip, NaturalSearchHistoryItem, NaturalSearchIntent, NaturalSearchParseResult, ProviderConnectionResult, SmartCollection, SmartCollectionInput, Tag, TrashPurgeResult, VisualIndexStatus, VisualSimilarityResult, WebCollectorPairingRequest, WebCollectorStatus } from './domain'
 
+import type { AssetExportOptions, AssetExportResult, DatabaseCompactResult, LibraryHealthReport, OrphanCleanupResult } from './domain'
+
+export interface SaveCapturedFrameInput {
+  sourceAssetId: string
+  pngBase64: string
+  timestampMs: number
+}
+
 export interface MuseAPI {
   app: {
     getBootstrap(): Promise<BootstrapPayload>
@@ -12,6 +20,8 @@ export interface MuseAPI {
     toggleMaximize(): void
     close(): void
     toggleFullscreen(): void
+    setOpacity(opacity: number): Promise<void>
+    setAlwaysOnTop(value: boolean): Promise<void>
   }
   ai: {
     getSettings(): Promise<AISettings>
@@ -43,10 +53,13 @@ export interface MuseAPI {
     get(id: string): Promise<Asset | null>
     pickAndImport(folderId?: string): Promise<ImportResult>
     importPaths(paths: string[], folderId?: string): Promise<ImportResult>
+    saveCapturedFrame(input: SaveCapturedFrameInput): Promise<Asset>
     importClipboard(folderId?: string): Promise<ImportResult>
     toggleFavorite(id: string): Promise<Asset>
     setFavorite(assetIds: string[], favorite: boolean): Promise<number>
     setRating(assetIds: string[], rating: number): Promise<number>
+    setNotes(id: string, notes: string): Promise<Asset>
+    export(options: AssetExportOptions): Promise<AssetExportResult>
     rename(id: string, filename: string): Promise<Asset>
     remove(ids: string[]): Promise<void>
     restore(ids: string[]): Promise<void>
@@ -65,8 +78,13 @@ export interface MuseAPI {
     getPath(file: File): string
   }
   desktop: {
+    inspectLibraryHealth(): Promise<LibraryHealthReport>
+    cleanupOrphanThumbnails(): Promise<OrphanCleanupResult>
+    compactDatabase(): Promise<DatabaseCompactResult>
     openFileDialog(folderId?: string): Promise<ImportResult>
     openFolderDialog(): Promise<string | null>
+    pinAsset(assetId: string): Promise<void>
+    openLastExportFolder(): Promise<void>
     showItemInFolder(assetId: string): Promise<void>
     openExternal(url: string): Promise<void>
     copyFile(assetId: string): Promise<void>
@@ -93,6 +111,9 @@ export interface MuseAPI {
   tags: {
     list(): Promise<Tag[]>
     create(name: string): Promise<Tag>
+    rename(id: string, name: string): Promise<Tag>
+    remove(id: string): Promise<void>
+    merge(sourceId: string, targetId: string): Promise<Tag>
     attach(assetIds: string[], tagId: string): Promise<void>
     detach(assetIds: string[], tagId: string): Promise<void>
   }
@@ -122,6 +143,7 @@ export interface MuseAPI {
     getStatus(): Promise<VisualIndexStatus>
     prepare(): Promise<VisualIndexStatus>
     findSimilar(sourceAssetId: string, limit?: number, minimumScore?: number): Promise<VisualSimilarityResult>
+    findSimilarGroup(sourceAssetIds: string[], limit?: number, minimumScore?: number): Promise<VisualSimilarityResult>
     pause(): Promise<VisualIndexStatus>
     resume(): Promise<VisualIndexStatus>
     rebuild(): Promise<VisualIndexStatus>
