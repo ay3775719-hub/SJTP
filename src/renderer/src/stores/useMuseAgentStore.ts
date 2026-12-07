@@ -9,12 +9,14 @@ interface MuseAgentStore {
   conversations: MuseAgentConversation[]
   conversationId: string | null
   messages: MuseAgentMessage[]
+  draft: string
   stream: string
   sending: boolean
   activity: string | null
   approval: MuseAgentApprovalRequest | null
   error: string | null
   initialize(): Promise<void>
+  setDraft(draft: string): void
   openPanel(): Promise<void>
   closePanel(): void
   newConversation(): Promise<void>
@@ -26,12 +28,13 @@ interface MuseAgentStore {
 }
 
 let subscribed = false
+let initialization: Promise<void> | undefined
 const messageFor = (error: unknown): string => error instanceof Error ? error.message.replace(/^[A-Z_]+:\s*/, '') : String(error)
 
 export const useMuseAgentStore = create<MuseAgentStore>((set, get) => ({
   open: false, initialized: false, state: null, conversations: [], conversationId: null,
-  messages: [], stream: '', sending: false, activity: null, approval: null, error: null,
-  initialize: async () => {
+  messages: [], draft: '', stream: '', sending: false, activity: null, approval: null, error: null,
+  initialize: () => initialization ??= (async () => {
     if (!subscribed) {
       subscribed = true
       museApi.agent.onEvent((event) => handleEvent(event, set, get))
@@ -40,7 +43,8 @@ export const useMuseAgentStore = create<MuseAgentStore>((set, get) => ({
       const [state, conversations] = await Promise.all([museApi.agent.state(), museApi.agent.conversations()])
       set({ state, conversations, initialized: true })
     } catch (error) { set({ initialized: true, error: messageFor(error) }) }
-  },
+  })().finally(() => { initialization = undefined }),
+  setDraft: (draft) => set({ draft }),
   openPanel: async () => {
     set({ open: true })
     if (!get().initialized) await get().initialize()

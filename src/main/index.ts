@@ -1,4 +1,4 @@
-import { app, BrowserWindow, Menu, net, protocol } from 'electron'
+import { app, BrowserWindow, Menu, net, protocol, session } from 'electron'
 import { existsSync } from 'node:fs'
 import { join, normalize, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
@@ -67,6 +67,9 @@ let visualEmbedding: VisualEmbeddingService | null = null
 let localSemanticSearch: LocalSemanticSearchService | null = null
 let webCollectorBridge: WebCollectorBridge | null = null
 let webCollectorNativeBridge: WebCollectorNativeBridge | null = null
+
+const customUserDataPath = process.env.MUSE_USER_DATA_PATH?.trim()
+if (customUserDataPath) app.setPath('userData', customUserDataPath)
 
 const singleInstance = app.requestSingleInstanceLock()
 if (!singleInstance) app.quit()
@@ -149,6 +152,13 @@ function createWindow(stateService: WindowStateService): BrowserWindow {
 
 app.whenReady().then(async () => {
   if (!singleInstance) return
+  const isE2eMode = process.env.MUSE_E2E_MODE === '1'
+  const defaultSession = session.defaultSession
+  defaultSession.setPermissionCheckHandler((_webContents, permission, _origin, details) =>
+    details.isMainFrame && permission === 'clipboard-sanitized-write')
+  defaultSession.setPermissionRequestHandler((_webContents, permission, callback, details) => {
+    callback(details.isMainFrame && permission === 'clipboard-sanitized-write')
+  })
   const libraryLocation = new LibraryLocationService()
   const libraryRoot = await libraryLocation.resolve()
   if (!libraryRoot) { app.quit(); return }
@@ -216,8 +226,10 @@ app.whenReady().then(async () => {
     void (async () => {
       try { await visualEmbedding?.onAssetsImported(assetIds) }
       catch (error) { logger.warn('Imported visual indexing failed', { assetIds, error: serializeError(error) }) }
-      try { await localSemanticSearch?.onAssetsImported(assetIds) }
-      catch (error) { logger.warn('Imported semantic indexing failed', { assetIds, error: serializeError(error) }) }
+      if (!isE2eMode) {
+        try { await localSemanticSearch?.onAssetsImported(assetIds) }
+        catch (error) { logger.warn('Imported semantic indexing failed', { assetIds, error: serializeError(error) }) }
+      }
       duplicates.invalidate()
     })()
   })
@@ -255,13 +267,17 @@ app.whenReady().then(async () => {
   registerIpc({ assets, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation })
   ai.queue.start()
   localColors.startBackfill()
-  void localSemanticSearch.initialize().catch((error) => logger.warn('Local semantic search initialization deferred', serializeError(error)))
+  if (!isE2eMode) {
+    void localSemanticSearch.initialize().catch((error) => logger.warn('Local semantic search initialization deferred', serializeError(error)))
+  }
   installApplicationMenu()
   const stateService = new WindowStateService(join(app.getPath('userData'), 'window-state.json'))
   createWindow(stateService)
-  await webCollectorBridge.start()
-  await webCollectorNativeBridge.start()
-  void registerNativeMessagingHost().catch((error) => logger.warn('Native Messaging host registration failed', serializeError(error)))
+  if (!isE2eMode) {
+    await webCollectorBridge.start()
+    await webCollectorNativeBridge.start()
+    void registerNativeMessagingHost().catch((error) => logger.warn('Native Messaging host registration failed', serializeError(error)))
+  }
   duplicates.invalidate()
   app.on('activate', () => { if (BrowserWindow.getAllWindows().length === 0) createWindow(stateService) })
 }).catch((error) => {

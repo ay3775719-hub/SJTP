@@ -1,46 +1,79 @@
-import { useEffect, useState } from 'react'
+import { lazy, Suspense, useEffect, useState } from 'react'
 import { Sidebar } from './features/sidebar/Sidebar'
 import { Gallery } from './features/gallery/Gallery'
 import { Inspector } from './features/inspector/Inspector'
-import { PreviewOverlay } from './features/preview/PreviewOverlay'
 import { ErrorBoundary } from './components/ErrorBoundary'
 import { MAX_INCREMENTAL_ASSET_UPDATES, useAssetStore } from './stores/useAssetStore'
 import { affectsCollectionSuggestions } from '@shared/libraryChanges'
 import { museApi } from './api/client'
-import { SmartCollectionEditor } from './features/smartCollections/SmartCollectionEditor'
 import { useSmartCollectionEditorStore } from './features/smartCollections/useSmartCollectionEditorStore'
-import { AIQueueStatusBar, AISettingsDialog, VisualIndexStatusBar } from './features/settings/AISettingsDialog'
+import { AIQueueStatusBar, VisualIndexStatusBar } from './features/settings/StatusBars'
 import { useAIStore } from './stores/useAIStore'
-import { CollectionSuggestionPanel } from './features/smartCollections/CollectionSuggestionPanel'
 import { useCollectionSuggestionStore } from './features/smartCollections/useCollectionSuggestionStore'
 import { useVisualSimilarityStore } from './stores/useVisualSimilarityStore'
-import { VisualIndexSetupDialog } from './features/similarity/VisualIndexSetupDialog'
 import { useDuplicateStore } from './stores/useDuplicateStore'
 import { useMuseAgentStore } from './stores/useMuseAgentStore'
-import { MuseAssistantPanel } from './features/agent/MuseAssistantPanel'
 import { createAgentContextSync } from './features/agent/agentContextSync'
 import type { WebCollectorPairingRequest } from '@shared/types/domain'
 import { NoticeToast } from './components/NoticeToast'
 import { showNotice } from './stores/useNoticeStore'
 import { registerClipboardPaste } from './features/gallery/registerClipboardPaste'
 
+const PreviewOverlay = lazy(() => import('./features/preview/PreviewOverlay').then(({ PreviewOverlay }) => ({ default: PreviewOverlay })))
+const CompareOverlay = lazy(() => import('./features/compare/CompareOverlay'))
+const SmartCollectionEditor = lazy(() => import('./features/smartCollections/SmartCollectionEditor').then(({ SmartCollectionEditor }) => ({ default: SmartCollectionEditor })))
+const CollectionSuggestionPanel = lazy(() => import('./features/smartCollections/CollectionSuggestionPanel').then(({ CollectionSuggestionPanel }) => ({ default: CollectionSuggestionPanel })))
+const AISettingsDialog = lazy(() => import('./features/settings/AISettingsDialog').then(({ AISettingsDialog }) => ({ default: AISettingsDialog })))
+const VisualIndexSetupDialog = lazy(() => import('./features/similarity/VisualIndexSetupDialog').then(({ VisualIndexSetupDialog }) => ({ default: VisualIndexSetupDialog })))
+const MuseAssistantPanel = lazy(() => import('./features/agent/MuseAssistantPanel').then(({ MuseAssistantPanel }) => ({ default: MuseAssistantPanel })))
+
 type Pane = 'sidebar' | 'inspector'
 
 export function App(): React.JSX.Element {
-  const initialize = useAssetStore((state) => state.initialize)
   const error = useAssetStore((state) => state.error)
   const bootstrap = useAssetStore((state) => state.bootstrap)
+  const previewOpen = useAssetStore((state) => state.previewOpen)
+  const compareOpen = useAssetStore((state) => state.compareAssetIds.length > 0)
+  const editorOpen = useSmartCollectionEditorStore((state) => state.open)
+  const suggestionsOpen = useCollectionSuggestionStore((state) => state.open)
+  const settingsOpen = useAIStore((state) => state.settingsOpen)
+  const setupOpen = useVisualSimilarityStore((state) => state.setupOpen)
+  const assistantOpen = useMuseAgentStore((state) => state.open)
   const [sidebarWidth, setSidebarWidth] = useState(243)
   const [inspectorWidth, setInspectorWidth] = useState(402)
   const [pairing, setPairing] = useState<WebCollectorPairingRequest | null>(null)
   const [subscribeAgentContext] = useState(() => createAgentContextSync(museApi.agent.updateContext))
 
-  useEffect(() => { void initialize() }, [initialize])
+  useEffect(() => {
+    let disposed = false
+    let idleId: number | undefined
+    let timeoutId: number | undefined
+
+    const clearScheduledInitialization = (): void => {
+      if (idleId !== undefined) window.cancelIdleCallback(idleId)
+      window.clearTimeout(timeoutId)
+    }
+    const initializeBackground = (): void => {
+      clearScheduledInitialization()
+      const suggestions = useCollectionSuggestionStore.getState()
+      if (!suggestions.loading && !suggestions.result) void suggestions.refresh()
+      void useDuplicateStore.getState().initialize()
+      const agent = useMuseAgentStore.getState()
+      if (!agent.initialized) void agent.initialize()
+    }
+
+    void useAssetStore.getState().initialize().then(() => {
+      if (disposed) return
+      if (typeof window.requestIdleCallback === 'function') idleId = window.requestIdleCallback(initializeBackground)
+      timeoutId = window.setTimeout(initializeBackground, 180)
+    })
+    return () => {
+      disposed = true
+      clearScheduledInitialization()
+    }
+  }, [])
   useEffect(() => { void useAIStore.getState().initialize() }, [])
-  useEffect(() => { void useCollectionSuggestionStore.getState().refresh() }, [])
   useEffect(() => { void useVisualSimilarityStore.getState().initialize() }, [])
-  useEffect(() => { void useDuplicateStore.getState().initialize() }, [])
-  useEffect(() => { void useMuseAgentStore.getState().initialize() }, [])
   useEffect(() => museApi.webCollector.onPairingRequested(setPairing), [])
   useEffect(() => {
     if (!bootstrap) return
@@ -79,12 +112,19 @@ export function App(): React.JSX.Element {
       }, 120)
     }
     const unsubscribe = museApi.app.onLibraryChanged((event) => {
+      const store = useAssetStore.getState()
       if (event.kind === 'asset:opened') {
-        useAssetStore.getState().recordOpened(event.assetIds[0], event.openedAt)
+        store.recordOpened(event.assetIds[0], event.openedAt)
         pendingOpened = true
         pending ??= 'opened'
         scheduleRefresh()
         return
+      }
+      if ((event.kind === 'asset:deleted' && !store.query.deleted) ||
+          (event.kind === 'asset:restored' && store.query.deleted)) {
+        for (const id of store.compareAssetIds) {
+          if (event.assetIds?.includes(id)) store.removeFromCompare(id)
+        }
       }
       if (pending !== 'all') {
         if (event.kind === 'asset:updated' && event.assetIds?.length) {
@@ -152,12 +192,19 @@ export function App(): React.JSX.Element {
           .catch((error) => showNotice('复制失败', 'error', error instanceof Error ? error.message : '请重试'))
         return
       }
-      if (store.previewOpen) return
+      if (store.previewOpen || store.compareAssetIds.length > 0) return
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'f') { event.preventDefault(); document.getElementById('asset-search')?.focus(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') { event.preventDefault(); void store.importFromDialog(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !editing) { event.preventDefault(); store.selectAll(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z' && !editing) { event.preventDefault(); void store.undo(); return }
       if (editing) return
+      if (event.key.toLowerCase() === 'c' && !event.ctrlKey && !event.metaKey && !event.altKey && !event.shiftKey &&
+          !event.isComposing && !event.repeat && store.selectedIds.size >= 2 && store.selectedIds.size <= 4 &&
+          !(target instanceof HTMLElement && target.closest('select, [contenteditable]:not([contenteditable="false"])'))) {
+        event.preventDefault()
+        store.openCompare()
+        return
+      }
       if (event.key === 'Delete' || event.key === 'Backspace') {
         event.preventDefault()
         if (!store.query.deleted) void store.removeSelected()
@@ -200,22 +247,25 @@ export function App(): React.JSX.Element {
 
   return (
     <ErrorBoundary>
-      <div className="app-shell" style={{ '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
+      <div className="app-shell" inert={compareOpen} style={{ '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
         <Sidebar />
         <div className="pane-resizer sidebar-resizer" onPointerDown={(event) => startResize('sidebar', event)} />
         <Gallery />
         <div className="pane-resizer inspector-resizer" onPointerDown={(event) => startResize('inspector', event)} />
         <Inspector />
       </div>
-      <PreviewOverlay />
-      <SmartCollectionEditor />
-      <CollectionSuggestionPanel />
+      {previewOpen && <Suspense fallback={null}><PreviewOverlay /></Suspense>}
+      {compareOpen && <Suspense fallback={null}><CompareOverlay /></Suspense>}
+      {editorOpen && <Suspense fallback={null}><SmartCollectionEditor /></Suspense>}
+      {suggestionsOpen && <Suspense fallback={null}><CollectionSuggestionPanel /></Suspense>}
       <SmartCollectionDeleteConfirmation />
-      <AISettingsDialog />
-      <VisualIndexSetupDialog />
-      <AIQueueStatusBar />
-      <VisualIndexStatusBar />
-      <MuseAssistantPanel />
+      {settingsOpen && <Suspense fallback={null}><AISettingsDialog /></Suspense>}
+      {setupOpen && <Suspense fallback={null}><VisualIndexSetupDialog /></Suspense>}
+      <div className="floating-status-stack">
+        <VisualIndexStatusBar />
+        <AIQueueStatusBar />
+      </div>
+      {assistantOpen && <Suspense fallback={null}><MuseAssistantPanel /></Suspense>}
       {pairing && <div className="input-dialog-backdrop"><div className="input-dialog web-pairing-dialog"><strong>浏览器扩展请求连接到 Muse</strong><p>{pairing.browserName}<br /><span>Extension ID: {pairing.extensionId}</span></p><small>允许后，扩展只能提交网页图片采集请求，不能访问文件、命令或 SQLite。</small><div><button onClick={() => { void museApi.webCollector.resolvePairing(pairing.id, false); setPairing(null) }}>拒绝</button><button className="primary" onClick={() => { void museApi.webCollector.resolvePairing(pairing.id, true); setPairing(null) }}>允许</button></div></div></div>}
       <NoticeToast />
       {error && <div className="error-toast" role="alert">{error}</div>}

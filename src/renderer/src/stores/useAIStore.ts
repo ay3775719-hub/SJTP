@@ -29,6 +29,7 @@ interface AIState {
   logoutCodex(): Promise<void>
   pauseQueue(): Promise<void>
   resumeQueue(): Promise<void>
+  clearQueue(): Promise<void>
 }
 
 const emptyQueue: AIQueueStatus = { queued: 0, analyzing: 0, completed: 0, failed: 0, paused: false }
@@ -79,5 +80,9 @@ export const useAIStore = create<AIState>((set, get) => ({
   },
   logoutCodex: async () => { try { await museApi.ai.codexLogout(); set({ codexAccount: null, codexUsage: null, codexLogin: null }) } catch (error) { set({ error: messageFor(error) }) } },
   pauseQueue: async () => { set({ queue: await museApi.ai.pause() }) },
-  resumeQueue: async () => { set({ queue: await museApi.ai.resume() }) }
+  resumeQueue: async () => { set({ queue: await museApi.ai.resume() }) },
+  clearQueue: async () => {
+    try { set({ queue: await museApi.ai.clearQueue(), error: null }) }
+    catch (error) { set({ error: messageFor(error) }) }
+  }
 }))

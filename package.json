@@ -18,6 +18,7 @@
     "pack": "npm run build:native-host && npm run build && electron-builder --dir",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run --config vitest.config.ts && npm run test:services",
+    "test:e2e": "node --test scripts/e2e-electron.mjs",
     "test:services": "node scripts/smoke-main.mjs",
     "test:extension": "node --test scripts/web-collector-hover.test.mjs scripts/web-collector-group.test.mjs scripts/web-collector-background.test.mjs",
     "test:visual-quality": "node scripts/visual-quality-report.mjs",
@@ -45,6 +46,7 @@
     "electron-builder": "^26.0.12",
     "electron-vite": "^5.0.0",
     "jsdom": "^27.0.0",
+    "playwright-core": "^1.65.2",
     "typescript": "^5.9.3",
     "vite": "^7.1.9",
     "vitest": "^3.2.4"
@@ -62,7 +64,10 @@
     ],
     "asar": true,
     "extraResources": [
-      { "from": "build/icons/icon.png", "to": "icon.png" }
+      {
+        "from": "build/icons/icon.png",
+        "to": "icon.png"
+      }
     ],
     "asarUnpack": [
       "node_modules/sharp/**/*",

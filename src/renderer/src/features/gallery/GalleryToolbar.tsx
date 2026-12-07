@@ -7,6 +7,7 @@ import { museApi } from '../../api/client'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { GalleryZoomControl } from './GalleryZoomControl'
 import { GallerySelectionBar } from './GallerySelectionBar'
+import { clearToolbarFilters, hasFavoriteFilter } from './ActiveFilterBar'
 
 const SORT_OPTIONS: ReadonlyArray<readonly [NonNullable<AssetQuery['sort']>, string]> = [
   ['imported-desc', '最新采集在前'],
@@ -21,6 +22,7 @@ const SORT_OPTIONS: ReadonlyArray<readonly [NonNullable<AssetQuery['sort']>, str
 export function GalleryToolbar(): React.JSX.Element {
   const total = useAssetStore((state) => state.total)
   const query = useAssetStore((state) => state.query)
+  const favoriteSource = useAssetStore((state) => state.favoriteSource)
   const bootstrap = useAssetStore((state) => state.bootstrap)
   const setQuery = useAssetStore((state) => state.setQuery)
   const setZoom = useAssetStore((state) => state.setZoom)
@@ -36,12 +38,15 @@ export function GalleryToolbar(): React.JSX.Element {
   const exitAgentResult = useAssetStore((state) => state.exitAgentResult)
   const selectedCount = useAssetStore((state) => state.selectedIds.size)
   const previewOpen = useAssetStore((state) => state.previewOpen)
+  const compareOpen = useAssetStore((state) => state.compareAssetIds.length > 0)
   const emptyTrash = useAssetStore((state) => state.emptyTrash)
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false)
   const [emptyingTrash, setEmptyingTrash] = useState(false)
-  const canShowPopovers = !similarity && selectedCount === 0 && !previewOpen
+  const canShowPopovers = !similarity && selectedCount === 0 && !previewOpen && !compareOpen
+  const favoriteFilter = hasFavoriteFilter(query, favoriteSource)
+  const favoriteView = query.favorite === true && !favoriteFilter
   const activeFilterCount = (query.formats?.length ? 1 : 0) + (query.minRating ? 1 : 0)
-    + (query.colorBuckets?.length ? 1 : 0) + (query.favorite === true ? 1 : 0)
+    + (query.colorBuckets?.length ? 1 : 0) + (favoriteFilter ? 1 : 0)
 
   useEffect(() => {
     if (!filterOpen && !sortOpen) return
@@ -76,7 +81,7 @@ export function GalleryToolbar(): React.JSX.Element {
   else if (query.folderId) title = bootstrap?.folders.find((folder) => folder.id === query.folderId)?.name ?? '文件夹'
   else if (query.tagIds?.length) title = bootstrap?.tags.find((tag) => tag.id === query.tagIds?.[0])?.name ?? '标签'
   else if (query.unclassified) title = '未分类'
-  else if (query.favorite) title = '收藏'
+  else if (favoriteView) title = '收藏'
   else if (query.deleted) title = '回收站'
   else if (query.recent === 'added') title = '最近添加'
   else if (query.recent === 'opened') title = '最近使用'
@@ -124,11 +129,9 @@ export function GalleryToolbar(): React.JSX.Element {
         {!similarity && filterOpen && <div className="filter-popover">
           <div className="filter-header">
             <div className="filter-title">筛选</div>
-            {activeFilterCount > 0 && <button type="button" className="filter-reset" onClick={() => void setQuery({
-              favorite: undefined, formats: undefined, minRating: undefined, colorBuckets: undefined
-            })}>重置筛选</button>}
+            {activeFilterCount > 0 && <button type="button" className="filter-reset" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter))}>重置筛选</button>}
           </div>
-          <label><input type="checkbox" checked={query.favorite === true} onChange={(event) => void setQuery({ favorite: event.target.checked || undefined })} /> 仅收藏</label>
+          {!favoriteView && <label><input type="checkbox" checked={favoriteFilter} onChange={(event) => void setQuery({ favorite: event.target.checked || undefined }, 'toolbar')} /> 仅收藏</label>}
           <div className="filter-title">格式</div>
           <div className="filter-chips">{['jpg', 'png', 'webp', 'gif'].map((format) => {
             const active = query.formats?.includes(format) ?? false

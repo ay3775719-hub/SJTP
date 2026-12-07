@@ -1,10 +1,9 @@
-import { useEffect, useState } from 'react'
+import { useEffect } from 'react'
 import { Plus, Trash, WarningCircle, X } from '@phosphor-icons/react'
 import { nanoid } from 'nanoid'
-import type { AISmartCollectionSuggestion, Folder, SmartCollectionField, SmartCollectionInput, SmartCollectionRule, Tag } from '@shared/types/domain'
+import type { Folder, SmartCollectionField, SmartCollectionInput, SmartCollectionRule, Tag } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { useSmartCollectionEditorStore } from './useSmartCollectionEditorStore'
-import { museApi } from '../../api/client'
 
 const fields: Array<{ value: SmartCollectionField; label: string; group: string }> = [
   { value: 'filename', label: '文件名', group: '文件信息' }, { value: 'extension', label: '格式', group: '文件信息' }, { value: 'width', label: '宽度', group: '文件信息' }, { value: 'height', label: '高度', group: '文件信息' }, { value: 'orientation', label: '宽高比', group: '文件信息' }, { value: 'size', label: '文件大小', group: '文件信息' },
@@ -31,13 +30,13 @@ const templates: Array<{ label: string; input: SmartCollectionInput }> = [
 export function SmartCollectionEditor(): React.JSX.Element | null {
   const store = useSmartCollectionEditorStore()
   const bootstrap = useAssetStore((state) => state.bootstrap)
-  const [suggestions, setSuggestions] = useState<AISmartCollectionSuggestion[]>([])
+  const { suggestions, refreshSuggestions } = store
   useEffect(() => {
     if (!store.open) return
     const timer = window.setTimeout(() => { void useSmartCollectionEditorStore.getState().preview() }, 220)
     return () => window.clearTimeout(timer)
   }, [store.open, store.input])
-  useEffect(() => { if (store.open && !store.editingId) void museApi.ai.suggestions().then(setSuggestions) }, [store.open, store.editingId])
+  useEffect(() => { if (store.open && !store.editingId) void refreshSuggestions() }, [store.open, store.editingId, refreshSuggestions])
   if (!store.open || !bootstrap) return null
   const duplicateName = bootstrap.smartCollections.some((collection) => collection.id !== store.editingId && collection.name.toLocaleLowerCase() === store.input.name.trim().toLocaleLowerCase())
   return (

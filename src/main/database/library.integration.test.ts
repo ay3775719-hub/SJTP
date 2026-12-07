@@ -1,10 +1,12 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdtemp, rm, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
+import { DatabaseSync } from 'node:sqlite'
 import sharp from 'sharp'
 import { assetQuerySchema, renameAssetSchema, setRatingSchema } from '@shared/schemas/ipc'
 import { DatabaseService } from './DatabaseService'
+import { migrations } from './migrations'
 import { AssetRepository } from './repositories/AssetRepository'
 import { FolderRepository } from './repositories/FolderRepository'
 import { TagRepository } from './repositories/TagRepository'
@@ -13,6 +15,50 @@ import { AssetImporter } from '../services/assets/AssetImporter'
 
 const cleanup: string[] = []
 afterEach(async () => { await Promise.all(cleanup.splice(0).map((path) => rm(path, { recursive: true, force: true }))) })
+
+describe('SQLite performance settings and migration', () => {
+  it.each(['new', 'v13'] as const)('applies migration 014 and optimizes a %s Library on close', async (version) => {
+    const root = await mkdtemp(join(tmpdir(), 'muse-library-performance-'))
+    cleanup.push(root)
+    const path = join(root, 'muse.sqlite3')
+
+    if (version === 'v13') {
+      const legacy = new DatabaseSync(path)
+      try {
+        for (const migration of migrations) {
+          if (migration.version > 13) break
+          const needsForeignKeysOff = 'foreignKeysOff' in migration && migration.foreignKeysOff
+          if (needsForeignKeysOff) legacy.exec('PRAGMA foreign_keys = OFF')
+          legacy.exec(migration.sql)
+          if (needsForeignKeysOff) legacy.exec('PRAGMA foreign_keys = ON')
+          legacy.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(migration.version, migration.name)
+        }
+        legacy.exec(`
+          INSERT INTO assets (id, filename, original_filename, path, mime_type, extension, width, height, size, hash, rating, created_at, updated_at, imported_at)
+          VALUES ('legacy', 'green.png', 'green.png', 'green.png', 'image/png', 'png', 32, 32, 100, 'hash', 4, '2026-01-01', '2026-01-01', '2026-01-01');
+          INSERT INTO asset_colors (asset_id, position, hex, hue, saturation, lightness, ratio)
+          VALUES ('legacy', 0, '#58A66C', 135, 0.31, 0.50, 1);
+        `)
+      } finally { legacy.close() }
+    }
+
+    const database = new DatabaseService(path)
+    const exec = vi.spyOn(database.db, 'exec')
+    try {
+      expect(database.db.prepare('SELECT name FROM schema_migrations WHERE version = 14').get()).toEqual({ name: '014_performance_indexes' })
+      expect(database.db.prepare('PRAGMA temp_store').get()).toEqual({ temp_store: 2 })
+      expect(database.db.prepare('PRAGMA cache_size').get()).toEqual({ cache_size: -64000 })
+      expect(database.db.prepare('PRAGMA index_list(assets)').all()).toContainEqual(expect.objectContaining({ name: 'idx_assets_active_rating', partial: 1 }))
+      expect(database.db.prepare('PRAGMA index_info(idx_asset_colors_hsl)').all().map((row) => row.name)).toEqual(['asset_id', 'hue', 'saturation', 'lightness', 'ratio'])
+      if (version === 'v13') {
+        expect(database.db.prepare("SELECT rating FROM assets WHERE id = 'legacy'").get()).toEqual({ rating: 4 })
+        expect(database.db.prepare("SELECT hex, ratio FROM asset_colors WHERE asset_id = 'legacy'").get()).toEqual({ hex: '#58A66C', ratio: 1 })
+      }
+    } finally { database.close() }
+    expect(exec).toHaveBeenCalledWith('PRAGMA optimize;')
+    expect(() => database.db.prepare('SELECT 1')).toThrow('database is not open')
+  })
+})
 
 describe('real Library statistics and persistence', () => {
   it('passes acceptance A-G against SQLite', async () => {

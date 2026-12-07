@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useRef } from 'react'
 import { ChatCircleDots, PaperPlaneTilt, Plus, ShieldCheck, SignIn, Stop, X } from '@phosphor-icons/react'
 import { useMuseAgentStore } from '../../stores/useMuseAgentStore'
 
@@ -28,7 +28,8 @@ export function MuseAssistantPanel(): React.JSX.Element | null {
   const stop = useMuseAgentStore((state) => state.stop)
   const resolveApproval = useMuseAgentStore((state) => state.resolveApproval)
   const login = useMuseAgentStore((state) => state.login)
-  const [draft, setDraft] = useState('')
+  const draft = useMuseAgentStore((state) => state.draft)
+  const setDraft = useMuseAgentStore((state) => state.setDraft)
   const scrollRef = useRef<HTMLDivElement>(null)
   useEffect(() => { scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight }) }, [messages, stream, activity, approval])
   if (!open) return null

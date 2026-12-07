@@ -36,6 +36,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
   const bootstrap = useAssetStore((state) => state.bootstrap)
   const setQuery = useAssetStore((state) => state.setQuery)
   const previewOpen = useAssetStore((state) => state.previewOpen)
+  const compareOpen = useAssetStore((state) => state.compareAssetIds.length > 0)
   const [picker, setPicker] = useState<Membership | null>(null)
   const [tagName, setTagName] = useState('')
   const [busy, setBusy] = useState(false)
@@ -49,7 +50,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
 
   useEffect(() => {
     if (!picker) return
-    if (previewOpen) { setPicker(null); return }
+    if (previewOpen || compareOpen) { setPicker(null); return }
     const onPointerDown = (event: PointerEvent): void => {
       if (event.target instanceof Node && !pickerRef.current?.contains(event.target)) setPicker(null)
     }
@@ -66,7 +67,7 @@ export function InspectorOrganization({ asset }: { asset: Asset }): React.JSX.El
       window.removeEventListener('pointerdown', onPointerDown)
       window.removeEventListener('keydown', onKeyDown, true)
     }
-  }, [picker, previewOpen])
+  }, [picker, previewOpen, compareOpen])
 
   const navigate = (kind: Membership, id: string): void => {
     useDuplicateStore.getState().closePage()

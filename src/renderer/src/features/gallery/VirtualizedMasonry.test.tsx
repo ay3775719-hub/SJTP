@@ -44,6 +44,15 @@ function scrollTo(top: number): void {
 }
 
 describe('Gallery empty states', () => {
+  it('shows an accessible skeleton until an initially empty gallery finishes loading', () => {
+    act(() => useAssetStore.setState({ loading: true }))
+    expect(container.querySelector('[role="status"][aria-label="正在读取 Library"]')?.children).toHaveLength(12)
+    expect(container.querySelector('.empty-library')).toBeNull()
+    act(() => useAssetStore.setState({ loading: false }))
+    expect(container.querySelector('.gallery-skeleton')).toBeNull()
+    expect(container.querySelector('.empty-library')).not.toBeNull()
+  })
+
   it('clears toolbar filters while retaining the current search and its ranked result set', async () => {
     act(() => useAssetStore.setState({ query: {
       search: 'sample', searchResultSetId: 'ranked', formats: ['png'], minRating: 3, colorBuckets: ['green']

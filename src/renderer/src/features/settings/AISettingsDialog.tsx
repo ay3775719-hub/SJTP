@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from 'react'
-import { Archive, ArrowClockwise, CheckCircle, Cloud, Cpu, FolderOpen, HardDrives, Key, LockKey, Pause, Play, PlugsConnected, SignOut, Sparkle, WarningCircle, X } from '@phosphor-icons/react'
+import { Archive, ArrowClockwise, CheckCircle, Cloud, Cpu, FolderOpen, HardDrives, Key, LockKey, Pause, Play, PlugsConnected, SignOut, Sparkle, X } from '@phosphor-icons/react'
 import type { AIProviderId, AIRunMode, LibraryBackupResult, LibraryMergeResult, WebCollectorStatus } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { museApi } from '../../api/client'
+
+export { AIQueueStatusBar, VisualIndexStatusBar } from './StatusBars'
 
 const MODE_COPY: Record<AIRunMode, { label: string; provider: AIProviderId }> = {
   'local-only': { label: '本地', provider: 'ollama' },
@@ -75,7 +77,19 @@ export function AISettingsDialog(): React.JSX.Element | null {
         <label className="settings-toggle"><span><strong>启用 AI 分析</strong><small>允许手动把素材加入现有分析队列</small></span><input type="checkbox" checked={settings.enabled} onChange={(event) => void store.updateSettings({ enabled: event.target.checked })} /></label>
         <label className="settings-toggle"><span><strong>导入新素材后自动识别</strong><small>默认关闭，避免一次导入大量素材后自动消耗 Codex 使用额度</small></span><input type="checkbox" checked={settings.autoAnalyzeOnImport} onChange={(event) => void store.updateSettings({ autoAnalyzeOnImport: event.target.checked })} /></label>
 
-        {activeQueue > 0 && <div className="codex-queue-panel"><div><strong>{store.queue.providerId === 'codex-chatgpt' ? 'Codex 图片识别' : 'AI 分析队列'}</strong><span>完成 {store.queue.completed} · 分析中 {store.queue.analyzing} · 等待 {store.queue.queued} · 失败 {store.queue.failed}</span></div><button onClick={() => void (store.queue.paused ? store.resumeQueue() : store.pauseQueue())}>{store.queue.paused ? <Play size={14} /> : <Pause size={14} />}{store.queue.paused ? '继续' : '暂停'}</button>{store.queue.paused && <p>{queuePauseCopy(store.queue.pauseReason)}</p>}</div>}
+        {(activeQueue > 0 || store.queue.failed > 0) && <div className="codex-queue-panel">
+          <div className="codex-queue-summary">
+            <strong>{store.queue.providerId === 'codex-chatgpt' ? 'Codex 图片识别' : 'AI 分析队列'}</strong>
+            <span>完成 {store.queue.completed} · 分析中 {store.queue.analyzing} · 等待 {store.queue.queued} · 失败 {store.queue.failed}</span>
+          </div>
+          <div className="codex-queue-actions">
+            {activeQueue > 0 && <button type="button" onClick={() => void (store.queue.paused ? store.resumeQueue() : store.pauseQueue())}>
+              {store.queue.paused ? <Play size={14} /> : <Pause size={14} />}{store.queue.paused ? '继续' : '暂停'}
+            </button>}
+            <button type="button" onClick={() => void store.clearQueue()}>清空队列</button>
+          </div>
+          {store.queue.paused && <p>{queuePauseCopy(store.queue.pauseReason)}</p>}
+        </div>}
 
         {provider.kind === 'cloud' ? <label className="privacy-consent"><input type="checkbox" checked={settings.cloudPrivacyAccepted} onChange={(event) => void store.updateSettings({ cloudPrivacyAccepted: event.target.checked })} /><span><strong>云端 AI</strong><br />分析时，Muse 会将用于分析的缩放版本发送给所选 AI 服务。Codex / ChatGPT 会使用当前账号的 Codex 使用额度；不会自动切换到付费 API。</span></label> : <div className="local-privacy"><Cpu size={16} /><span><strong>{provider.kind === 'local' ? '本地 AI' : '自定义 Endpoint'}</strong><br />{provider.kind === 'local' ? 'Muse 将分析图片发送到你配置的本机服务，不会自动回退到收费云端 Provider。' : '图片将发送到你填写的 Endpoint；请确认该服务由你信任。'}</span></div>}
         <VisualIndexSettings />
@@ -170,24 +184,6 @@ function VisualIndexSettings(): React.JSX.Element {
     </>}
     <div className="local-privacy"><Cpu size={16} /><span>视觉相似搜索在本机运行。图片不会为了此功能上传到 Codex 或其他云端 Provider。</span></div>
   </section>
-}
-
-export function AIQueueStatusBar(): React.JSX.Element | null {
-  const queue = useAIStore((state) => state.queue), openSettings = useAIStore((state) => state.openSettings)
-  const active = queue.queued + queue.analyzing
-  if (!active && !queue.failed) return null
-  const label = queue.providerId === 'codex-chatgpt' ? 'Codex AI' : 'AI 分析'
-  return <button className={`ai-queue-status ${queue.paused ? 'paused' : ''}`} onClick={openSettings}>{queue.paused ? <><Pause size={13} />{label} 已暂停 · 剩余 {queue.queued}</> : active ? <><span className="ai-mini-spinner" />{label} {queue.completed} / {queue.completed + active}</> : `${label} 失败 ${queue.failed}`}</button>
-}
-
-export function VisualIndexStatusBar(): React.JSX.Element | null {
-  const status = useVisualSimilarityStore((state) => state.status)
-  const loading = useVisualSimilarityStore((state) => state.loading)
-  if (!status || status.modelState === 'not_installed') return null
-  if (status.modelState === 'failed' || status.failed > 0) return <button className="visual-index-status failed" title={status.lastError ?? '部分素材的本地视觉索引生成失败'} onClick={() => useAIStore.getState().openSettings()}><WarningCircle size={13} />视觉索引需要处理 · 失败 {status.failed}</button>
-  if (status.modelState === 'preparing') return <button className="visual-index-status"><span className="ai-mini-spinner" />准备视觉模型 {Math.round((status.preparingProgress ?? 0) * 100)}%</button>
-  if (!status.queued && !status.generating && !loading) return null
-  return <button className={`visual-index-status ${status.paused ? 'paused' : ''}`} onClick={() => void (status.paused ? useVisualSimilarityStore.getState().resume() : useVisualSimilarityStore.getState().pause())}>{status.paused ? <Pause size={13} /> : <span className="ai-mini-spinner" />}视觉索引 {status.completed} / {status.totalEligible}</button>
 }
 
 function formatBytes(bytes: number): string { return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB` }

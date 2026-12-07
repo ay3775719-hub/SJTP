@@ -26,6 +26,7 @@ export interface MuseAPI {
     cancel(assetIds: string[]): Promise<void>
     pause(): Promise<AIQueueStatus>
     resume(): Promise<AIQueueStatus>
+    clearQueue(): Promise<AIQueueStatus>
     getQueueStatus(): Promise<AIQueueStatus>
     addTerm(assetId: string, type: AITermType, value: string): Promise<void>
     removeTerm(assetId: string, type: AITermType, value: string): Promise<void>

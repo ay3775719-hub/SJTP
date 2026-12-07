@@ -5,6 +5,7 @@ export const IPC = {
     detectLocalProviders: 'ai:detect-local-providers', testConnection: 'ai:test-connection', listModels: 'ai:list-models',
     setProviderSecret: 'ai:set-provider-secret', clearProviderSecret: 'ai:clear-provider-secret',
     analyzeAssets: 'ai:analyze-assets', cancel: 'ai:cancel', pause: 'ai:pause', resume: 'ai:resume', getQueueStatus: 'ai:get-queue-status',
+    clearQueue: 'ai:clear-queue',
     queueChanged: 'ai:queue-changed', addTerm: 'ai:add-term', removeTerm: 'ai:remove-term', suggestions: 'ai:suggestions',
     codexAccount: 'ai:codex-account', codexLogin: 'ai:codex-login', codexLogout: 'ai:codex-logout', codexUsage: 'ai:codex-usage', codexChanged: 'ai:codex-changed'
   },

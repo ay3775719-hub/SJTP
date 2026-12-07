@@ -11,7 +11,14 @@ export class DatabaseService {
   constructor(databasePath: string) {
     mkdirSync(dirname(databasePath), { recursive: true })
     this.db = new DatabaseSync(databasePath)
-    this.db.exec('PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;')
+    this.db.exec(`
+      PRAGMA journal_mode = WAL;
+      PRAGMA synchronous = NORMAL;
+      PRAGMA foreign_keys = ON;
+      PRAGMA busy_timeout = 5000;
+      PRAGMA temp_store = MEMORY;
+      PRAGMA cache_size = -64000;
+    `)
     this.migrate()
   }
 
@@ -46,6 +53,7 @@ export class DatabaseService {
   }
 
   close(): void {
+    try { this.db.exec('PRAGMA optimize;') } catch { /* ignore on close */ }
     this.db.close()
   }
 }

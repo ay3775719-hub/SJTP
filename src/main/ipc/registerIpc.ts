@@ -78,6 +78,12 @@ export function registerIpc(dependencies: IpcDependencies): void {
     BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, payload))
   }
   const emitAction = (window: BrowserWindow, action: DesktopAction): void => window.webContents.send(IPC.app.desktopAction, action)
+  const moveAssetsToTrash = (ids: string[]): void => {
+    if (!ids.length) return
+    dependencies.assets.softDelete(ids)
+    dependencies.ai.queue.cancel(ids)
+    emitChange('asset:deleted', ids)
+  }
   const handle = <T>(channel: string, schema: z.ZodType<T>, handler: (value: T) => unknown | Promise<unknown>): void => {
     ipcMain.handle(channel, async (_event, payload) => {
       try { return await handler(schema.parse(payload)) }
@@ -117,6 +123,7 @@ export function registerIpc(dependencies: IpcDependencies): void {
   handle(IPC.ai.cancel, idListSchema, (ids) => dependencies.ai.queue.cancel(ids))
   ipcMain.handle(IPC.ai.pause, () => { dependencies.ai.queue.pause(); return dependencies.ai.queue.status() })
   ipcMain.handle(IPC.ai.resume, () => { dependencies.ai.queue.resume(); return dependencies.ai.queue.status() })
+  handle(IPC.ai.clearQueue, z.undefined(), () => dependencies.ai.queue.clear())
   ipcMain.handle(IPC.ai.getQueueStatus, () => dependencies.ai.queue.status())
   ipcMain.handle(IPC.ai.suggestions, () => dependencies.ai.suggestions())
   ipcMain.handle(IPC.ai.codexAccount, () => dependencies.ai.codexAccount())
@@ -151,7 +158,7 @@ export function registerIpc(dependencies: IpcDependencies): void {
     emitChange('asset:updated', [id])
     return asset
   })
-  handle(IPC.assets.remove, idListSchema, (ids) => { dependencies.assets.softDelete(ids); emitChange('asset:deleted', ids) })
+  handle(IPC.assets.remove, idListSchema, moveAssetsToTrash)
   handle(IPC.assets.restore, idListSchema, (ids) => { dependencies.assets.restore(ids); emitChange('asset:restored', ids) })
   ipcMain.handle(IPC.assets.emptyTrash, async () => {
     try {
@@ -260,7 +267,14 @@ export function registerIpc(dependencies: IpcDependencies): void {
   handle(IPC.duplicates.moveOthersToTrash, duplicateCleanupSchema, async ({ groupId, keepAssetId }) => {
     const group = dependencies.duplicates.get(groupId)
     const removedIds = group?.members.map((member) => member.asset.id).filter((id) => id !== keepAssetId) ?? []
-    await dependencies.duplicates.moveOthersToTrash(groupId, keepAssetId)
+    // The service moves assets synchronously before it awaits the duplicate rescan.
+    const removal = dependencies.duplicates.moveOthersToTrash(groupId, keepAssetId)
+    try {
+      const trashedIds = removedIds.filter((id) => dependencies.assets.isTrashed(id))
+      if (trashedIds.length) dependencies.ai.queue.cancel(trashedIds)
+    } finally {
+      await removal
+    }
     emitChange('asset:deleted', removedIds)
   })
   dependencies.duplicates.onStatus((status) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.duplicates.statusChanged, status)))
@@ -387,7 +401,7 @@ export function registerIpc(dependencies: IpcDependencies): void {
       { label: `复制图片${selected.length > 1 ? ` (${selected.length})` : ''}`, click: () => { void clipboardService.copyAssetPaths(selected.map((id) => requireAssetPath(dependencies.assets, id))) } },
       { label: revealLabel, click: () => shell.showItemInFolder(requireAssetPath(dependencies.assets, assetId)) },
       { type: 'separator' },
-      { label: '移到回收站', click: () => { dependencies.assets.softDelete(selected); emitChange('asset:deleted', selected) } }
+      { label: '移到回收站', click: () => moveAssetsToTrash(selected) }
     ]).popup({ window })
   })
 

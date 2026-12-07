@@ -1,6 +1,6 @@
 import { create } from 'zustand'
 import { nanoid } from 'nanoid'
-import type { Asset, SmartCollectionInput, SmartCollectionRule } from '@shared/types/domain'
+import type { AISmartCollectionSuggestion, Asset, SmartCollectionInput, SmartCollectionRule } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
@@ -14,6 +14,7 @@ interface EditorState {
   previewCount: number
   previewAssets: Asset[]
   previewError: string | null
+  suggestions: AISmartCollectionSuggestion[]
   saving: boolean
   openCreate(template?: SmartCollectionInput): void
   openEdit(id: string): void
@@ -24,6 +25,7 @@ interface EditorState {
   addRule(): void
   removeRule(id: string): void
   preview(): Promise<void>
+  refreshSuggestions(): Promise<void>
   save(): Promise<void>
   requestDelete(id: string): void
   cancelDelete(): void
@@ -34,7 +36,7 @@ const blankRule = (): SmartCollectionRule => ({ id: nanoid(10), field: 'extensio
 const blankInput = (): SmartCollectionInput => ({ name: '', matchMode: 'all', rules: [blankRule()] })
 
 export const useSmartCollectionEditorStore = create<EditorState>((set, get) => ({
-  open: false, editingId: null, pendingDeleteId: null, input: blankInput(), previewCount: 0, previewAssets: [], previewError: null, saving: false,
+  open: false, editingId: null, pendingDeleteId: null, input: blankInput(), previewCount: 0, previewAssets: [], previewError: null, suggestions: [], saving: false,
   openCreate: (template) => set({ open: true, editingId: null, input: template ?? blankInput(), previewCount: 0, previewAssets: [], previewError: null }),
   openEdit: (id) => {
     const collection = useCollection(id)
@@ -50,6 +52,7 @@ export const useSmartCollectionEditorStore = create<EditorState>((set, get) => (
     try { const page = await museApi.smartCollections.preview(get().input); set({ previewCount: page.total, previewAssets: page.items, previewError: null }) }
     catch (error) { set({ previewCount: 0, previewAssets: [], previewError: error instanceof Error ? error.message : String(error) }) }
   },
+  refreshSuggestions: async () => set({ suggestions: await museApi.ai.suggestions() }),
   save: async () => {
     const { input, editingId } = get()
     if (!input.name.trim() || !input.rules.length) return

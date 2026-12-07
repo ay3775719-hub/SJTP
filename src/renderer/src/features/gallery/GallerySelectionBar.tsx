@@ -1,4 +1,4 @@
-import { ArrowCounterClockwise, Copy, FolderSimplePlus, Star, Tag, Trash, UploadSimple, X } from '@phosphor-icons/react'
+import { ArrowCounterClockwise, Columns, Copy, FolderSimplePlus, Star, Tag, Trash, UploadSimple, X } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
 import { museApi } from '../../api/client'
 import { useAssetStore } from '../../stores/useAssetStore'
@@ -15,6 +15,7 @@ export function GallerySelectionBar(): React.JSX.Element {
   const removeSelected = useAssetStore((state) => state.removeSelected)
   const restoreSelected = useAssetStore((state) => state.restoreSelected)
   const setSelectedFavorite = useAssetStore((state) => state.setSelectedFavorite)
+  const openCompare = useAssetStore((state) => state.openCompare)
   const [menu, setMenu] = useState<SelectionMenu>(null)
   const [tagName, setTagName] = useState('')
   const rootRef = useRef<HTMLDivElement>(null)
@@ -103,6 +104,7 @@ export function GallerySelectionBar(): React.JSX.Element {
       <strong>已选择 {ids.length} 项</strong>
       <span className="selection-action-divider" />
       <button type="button" onClick={() => void copy()} title="复制所选 (Ctrl+C)"><Copy size={16} />复制</button>
+      {ids.length >= 2 && ids.length <= 4 && <button type="button" onClick={() => openCompare(ids)} title="并排对比 (C)"><Columns size={16} />并排对比</button>}
       {ids.length > 0 && <button
         type="button"
         className="selection-chat-drag"
@@ -117,7 +119,7 @@ export function GallerySelectionBar(): React.JSX.Element {
       ) : <>
         <button type="button" className={allFavorite ? 'active' : ''} onClick={() => void setSelectedFavorite(!allFavorite)} title={allFavorite ? '取消收藏' : '收藏'}><Star size={16} weight={allFavorite ? 'fill' : 'regular'} />{allFavorite ? '取消收藏' : '收藏'}</button>
         <div className="selection-menu-anchor">
-          <button type="button" className={menu === 'folder' ? 'active' : ''} onClick={() => setMenu((value) => value === 'folder' ? null : 'folder')}><FolderSimplePlus size={16} />文件夹</button>
+          <button type="button" title="文件夹" className={menu === 'folder' ? 'active' : ''} onClick={() => setMenu((value) => value === 'folder' ? null : 'folder')}><FolderSimplePlus size={16} />文件夹</button>
           {menu === 'folder' && <div className="selection-popover folder-picker" role="menu">
             <div className="selection-popover-title">移动或添加到文件夹</div>
             {bootstrap?.folders.map((folder) => <button type="button" role="menuitem" key={folder.id} disabled={query.folderId === folder.id} onClick={() => void placeInFolder(folder.id, folder.name)}><span>{folder.name}</span><small>{folder.assetCount}</small></button>)}
@@ -125,7 +127,7 @@ export function GallerySelectionBar(): React.JSX.Element {
           </div>}
         </div>
         <div className="selection-menu-anchor">
-          <button type="button" className={menu === 'tag' ? 'active' : ''} onClick={() => setMenu((value) => value === 'tag' ? null : 'tag')}><Tag size={16} />标签</button>
+          <button type="button" title="标签" className={menu === 'tag' ? 'active' : ''} onClick={() => setMenu((value) => value === 'tag' ? null : 'tag')}><Tag size={16} />标签</button>
           {menu === 'tag' && <div className="selection-popover tag-picker">
             <form onSubmit={(event) => { event.preventDefault(); void createOrAttachTag() }}>
               <input autoFocus value={tagName} onChange={(event) => setTagName(event.currentTarget.value)} placeholder="输入或新建标签" maxLength={80} />

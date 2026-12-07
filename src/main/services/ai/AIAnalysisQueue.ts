@@ -15,7 +15,8 @@ import { MuseError } from '../../errors'
 export class AIAnalysisQueue {
   private readonly events = new EventEmitter()
   private readonly preview = new AIAnalysisPreviewService()
-  private readonly active = new Map<string, AbortController>()
+  private readonly active = new Map<string, { controller: AbortController; cancelled: boolean }>()
+  private readonly retries = new Map<string, ReturnType<typeof setTimeout>>()
   private paused = false
   private pauseReason: AIQueueStatus['pauseReason'] = null
   private concurrency = 1
@@ -36,12 +37,54 @@ export class AIAnalysisQueue {
   status(): AIQueueStatus { return this.repository.queueStatus(this.paused, this.pauseReason) }
   enqueue(assetIds: string[], snapshot: AIJobProviderSnapshot, force = false): void {
     this.repository.enqueue(assetIds, snapshot, force)
+    assetIds.forEach((id) => this.clearRetry(id))
     assetIds.forEach(this.onAssetChanged); this.emitStatus(); this.kick()
   }
   pause(): void { this.paused = true; this.pauseReason = 'manual'; this.repository.saveQueuePause(true, this.pauseReason, this.status().providerId); this.emitStatus() }
   resume(): void { this.paused = false; this.pauseReason = null; this.repository.saveQueuePause(false, null); this.emitStatus(); this.kick() }
-  cancel(assetIds: string[]): void { assetIds.forEach((id) => this.active.get(id)?.abort()); this.repository.cancel(assetIds); assetIds.forEach(this.onAssetChanged); this.emitStatus() }
+  cancel(assetIds: string[]): void {
+    this.repository.cancel(assetIds)
+    const controllers = new Set<AbortController>()
+    for (const id of assetIds) {
+      this.clearRetry(id)
+      const active = this.active.get(id)
+      if (!active) continue
+      active.cancelled = true
+      controllers.add(active.controller)
+    }
+    // A Codex request can still contain assets that were not cancelled.
+    for (const active of this.active.values()) {
+      if (!active.cancelled) controllers.delete(active.controller)
+    }
+    controllers.forEach((controller) => controller.abort())
+    this.resetPauseIfIdle()
+    assetIds.forEach(this.onAssetChanged)
+    this.emitStatus()
+  }
+  clear(): AIQueueStatus {
+    for (const { controller } of this.active.values()) controller.abort()
+    const affected = this.repository.clearQueue()
+    for (const retry of this.retries.values()) clearTimeout(retry)
+    this.retries.clear()
+    this.paused = false
+    this.pauseReason = null
+    new Set(affected).forEach(this.onAssetChanged)
+    this.emitStatus()
+    return this.status()
+  }
   start(): void { this.kick() }
+
+  private resetPauseIfIdle(): void {
+    if (!this.paused || this.active.size || this.repository.queuedJobs().length) return
+    this.paused = false
+    this.pauseReason = null
+    this.repository.saveQueuePause(false, null)
+  }
+
+  private clearRetry(assetId: string): void {
+    clearTimeout(this.retries.get(assetId))
+    this.retries.delete(assetId)
+  }
 
   private kick(): void {
     if (this.paused) return
@@ -63,7 +106,7 @@ export class AIAnalysisQueue {
     const controller = new AbortController()
     const assetIds = jobs.map((job) => job.assetId)
     const snapshot = jobs[0]!.snapshot
-    assetIds.forEach((id) => this.active.set(id, controller))
+    assetIds.forEach((id) => this.active.set(id, { controller, cancelled: false }))
     const attempts = new Map(assetIds.map((id) => [id, this.repository.markAnalyzing(id)]))
     assetIds.forEach(this.onAssetChanged); this.emitStatus()
     const previewDirectory = join(tmpdir(), 'muse-ai-analysis', `batch-${Date.now()}-${Math.random().toString(36).slice(2)}`)
@@ -73,31 +116,36 @@ export class AIAnalysisQueue {
         if (!path) throw new MuseError('ASSET_NOT_FOUND', `找不到待分析素材 ${assetId}`)
         return { assetId, localImagePath: await this.preview.createFile(path, previewDirectory, assetId) }
       }))
-      const batch = await provider.analyzeImageBatch(inputs, { modelId: snapshot.modelId, signal: controller.signal })
+      if (controller.signal.aborted) return
+      const batch = await provider.analyzeImageBatch(inputs.filter(({ assetId }) => !this.active.get(assetId)?.cancelled), { modelId: snapshot.modelId, signal: controller.signal })
+      if (controller.signal.aborted) return
+      const pending = assetIds.filter((id) => !this.active.get(id)?.cancelled)
       const completed = new Set<string>()
       batch.results.forEach(({ assetId, result }) => {
-        if (!assetIds.includes(assetId) || completed.has(assetId) || controller.signal.aborted) return
+        if (!pending.includes(assetId) || completed.has(assetId)) return
         this.repository.complete(assetId, snapshot.providerId, batch.actualModelId, normalizeAIAnalysis(result), batch.promptVersion)
         completed.add(assetId)
       })
-      const missing = assetIds.filter((id) => !completed.has(id))
+      const missing = pending.filter((id) => !completed.has(id))
       missing.forEach((id) => this.repository.fail(id, 'Codex batch missing or invalid result for this asset', (attempts.get(id) ?? 1) < 3))
       if (missing.length) logger.warn('Codex batch partial result', { completed: [...completed], missing, threadId: batch.threadId })
     } catch (error) {
-      if (controller.signal.aborted) this.repository.cancel(assetIds)
-      else if (error instanceof MuseError && (error.code === 'CODEX_USAGE_LIMIT' || error.code === 'CODEX_AUTH_REQUIRED' || error.code === 'CODEX_APP_SERVER_CRASH')) {
-        this.repository.defer(assetIds, error.message)
+      if (controller.signal.aborted) return
+      const pending = assetIds.filter((id) => !this.active.get(id)?.cancelled)
+      if (error instanceof MuseError && (error.code === 'CODEX_USAGE_LIMIT' || error.code === 'CODEX_AUTH_REQUIRED' || error.code === 'CODEX_APP_SERVER_CRASH')) {
+        this.repository.defer(pending, error.message)
         this.paused = true
         this.pauseReason = error.code === 'CODEX_USAGE_LIMIT' ? 'usage_limit' : error.code === 'CODEX_AUTH_REQUIRED' ? 'auth_required' : 'service_unavailable'
         this.repository.saveQueuePause(true, this.pauseReason, snapshot.providerId)
       } else {
         const message = error instanceof Error ? error.message : String(error)
-        assetIds.forEach((id) => this.repository.fail(id, message, (attempts.get(id) ?? 1) < 3))
-        logger.warn('AI batch analysis failed', { assetIds, providerId: snapshot.providerId, modelId: snapshot.modelId, error: serializeError(error) })
+        pending.forEach((id) => this.repository.fail(id, message, (attempts.get(id) ?? 1) < 3))
+        logger.warn('AI batch analysis failed', { assetIds: pending, providerId: snapshot.providerId, modelId: snapshot.modelId, error: serializeError(error) })
       }
     } finally {
       await rm(previewDirectory, { recursive: true, force: true }).catch(() => undefined)
       assetIds.forEach((id) => { this.active.delete(id); this.onAssetChanged(id) })
+      this.resetPauseIfIdle()
       this.emitStatus(); this.kick()
     }
   }
@@ -105,7 +153,7 @@ export class AIAnalysisQueue {
   private async run(job: QueuedAIJob): Promise<void> {
     const { assetId, snapshot } = job
     const controller = new AbortController()
-    this.active.set(assetId, controller)
+    this.active.set(assetId, { controller, cancelled: false })
     const attempts = this.repository.markAnalyzing(assetId)
     this.onAssetChanged(assetId); this.emitStatus()
     try {
@@ -113,22 +161,27 @@ export class AIAnalysisQueue {
       if (!path) throw new MuseError('ASSET_NOT_FOUND', '找不到待分析的素材文件')
       const provider = this.providerFactory(snapshot)
       const preview = await this.preview.createDataUrl(path)
+      if (controller.signal.aborted) return
       const raw = await provider.analyzeImage({ assetId, dataUrl: preview.dataUrl, mimeType: preview.mimeType, signal: controller.signal }, { modelId: snapshot.modelId })
+      if (controller.signal.aborted) return
       this.repository.complete(assetId, snapshot.providerId, snapshot.modelId, normalizeAIAnalysis(raw))
     } catch (error) {
-      if (controller.signal.aborted) this.repository.cancel([assetId])
-      else {
-        const message = error instanceof Error ? error.message : String(error)
-        const retryable = !(error instanceof MuseError) || error.code === 'AI_RETRYABLE'
-        this.repository.fail(assetId, message, false)
-        logger.warn('AI analysis failed', { assetId, providerId: snapshot.providerId, modelId: snapshot.modelId, attempts, error: serializeError(error) })
-        if (retryable && attempts < 3) {
-          const delay = 800 * (2 ** (attempts - 1))
-          setTimeout(() => { this.repository.enqueue([assetId], snapshot); this.onAssetChanged(assetId); this.emitStatus(); this.kick() }, delay)
-        }
+      if (controller.signal.aborted) return
+      const message = error instanceof Error ? error.message : String(error)
+      const retryable = !(error instanceof MuseError) || error.code === 'AI_RETRYABLE'
+      this.repository.fail(assetId, message, false)
+      logger.warn('AI analysis failed', { assetId, providerId: snapshot.providerId, modelId: snapshot.modelId, attempts, error: serializeError(error) })
+      if (retryable && attempts < 3) {
+        const delay = 800 * (2 ** (attempts - 1))
+        this.retries.set(assetId, setTimeout(() => {
+          this.retries.delete(assetId)
+          this.enqueue([assetId], snapshot)
+        }, delay))
       }
     } finally {
-      this.active.delete(assetId); this.onAssetChanged(assetId); this.emitStatus(); this.kick()
+      this.active.delete(assetId)
+      if (!this.retries.size) this.resetPauseIfIdle()
+      this.onAssetChanged(assetId); this.emitStatus(); this.kick()
     }
   }
   private emitStatus(): void { this.events.emit('status', this.status()) }

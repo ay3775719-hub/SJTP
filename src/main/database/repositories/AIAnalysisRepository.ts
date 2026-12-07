@@ -74,26 +74,42 @@ export class AIAnalysisRepository {
           provider_id=excluded.provider_id, model_id=excluded.model_id, provider_config_json=excluded.provider_config_json,
           batch_id=excluded.batch_id
       `)
+      const eligibleAsset = this.db.prepare(`SELECT aia.status FROM assets a
+        LEFT JOIN asset_ai_analysis aia ON aia.asset_id = a.id WHERE a.id = ? AND a.deleted_at IS NULL`)
       assetIds.forEach((id) => {
-        const current = this.db.prepare('SELECT status FROM asset_ai_analysis WHERE asset_id=?').get(id) as unknown as { status: AIAnalysisStatus } | undefined
-        if (!force && current?.status === 'completed') return
+        const current = eligibleAsset.get(id) as unknown as { status: AIAnalysisStatus | null } | undefined
+        if (!current || (!force && current.status === 'completed')) return
         analysis.run(id, now, force ? 1 : 0); job.run(nanoid(18), id, now, snapshot.providerId, snapshot.modelId, JSON.stringify(snapshot), batchId, force ? 1 : 0)
       })
     })
   }
 
   queuedJobs(): QueuedAIJob[] {
-    const rows = this.db.prepare("SELECT asset_id,provider_id,model_id,provider_config_json FROM ai_analysis_jobs WHERE state='queued' ORDER BY priority DESC,requested_at").all() as unknown as Array<{ asset_id: string; provider_id: string | null; model_id: string | null; provider_config_json: string | null }>
+    const rows = this.db.prepare(`SELECT j.asset_id, j.provider_id, j.model_id, j.provider_config_json
+      FROM ai_analysis_jobs j INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL
+      WHERE j.state = 'queued' ORDER BY j.priority DESC, j.requested_at`).all() as unknown as Array<{ asset_id: string; provider_id: string | null; model_id: string | null; provider_config_json: string | null }>
     return rows.map((row) => ({ assetId: row.asset_id, snapshot: parseSnapshot(row) }))
   }
 
   recoverInterruptedJobs(): void {
     const now = new Date().toISOString()
     runTransaction(this.db, () => {
+      const invalidJobs = `SELECT j.asset_id FROM ai_analysis_jobs j
+        WHERE j.state IN ('queued','analyzing')
+        AND NOT EXISTS (SELECT 1 FROM assets a WHERE a.id = j.asset_id AND a.deleted_at IS NULL)`
+      this.db.prepare(`UPDATE asset_ai_analysis SET status='not_analyzed',updated_at=?,error_message=NULL
+        WHERE status IN ('queued','analyzing') AND asset_id IN (${invalidJobs})`).run(now)
+      this.db.prepare(`UPDATE ai_analysis_jobs SET state='cancelled',finished_at=?
+        WHERE asset_id IN (${invalidJobs})`).run(now)
       this.db.prepare("UPDATE ai_analysis_jobs SET state='queued',started_at=NULL,error_message='Muse closed before analysis completed' WHERE state='analyzing'").run()
       this.db.prepare("UPDATE asset_ai_analysis SET status='queued',updated_at=?,error_message=NULL WHERE status='analyzing'").run(now)
-      const codexPending = this.db.prepare("SELECT 1 found FROM ai_analysis_jobs WHERE provider_id='codex-chatgpt' AND state='queued' LIMIT 1").get() as unknown as { found: number } | undefined
+      const codexPending = this.db.prepare(`SELECT 1 FROM ai_analysis_jobs j
+        INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL
+        WHERE j.provider_id='codex-chatgpt' AND j.state='queued' LIMIT 1`).get()
       if (codexPending) this.db.prepare("UPDATE ai_queue_runtime_state SET paused=1,pause_reason='restart_checkpoint',provider_id='codex-chatgpt',updated_at=? WHERE id=1").run(now)
+      else if (!this.db.prepare(`SELECT 1 FROM ai_analysis_jobs j
+        INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL
+        WHERE j.state='queued' LIMIT 1`).get()) this.saveQueuePause(false, null)
     })
   }
 
@@ -171,6 +187,20 @@ export class AIAnalysisRepository {
     runTransaction(this.db, () => assetIds.forEach((id) => { job.run(now, id); analysis.run(now, id) }))
   }
 
+  clearQueue(): string[] {
+    const now = new Date().toISOString()
+    return runTransaction(this.db, () => {
+      const pendingJobs = "SELECT asset_id FROM ai_analysis_jobs WHERE state IN ('queued','analyzing','failed')"
+      const affected = this.db.prepare(pendingJobs).all() as unknown as Array<{ asset_id: string }>
+      this.db.prepare(`UPDATE asset_ai_analysis SET status='not_analyzed',updated_at=?,error_message=NULL
+        WHERE status IN ('queued','analyzing','failed') AND asset_id IN (${pendingJobs})`).run(now)
+      this.db.prepare(`UPDATE ai_analysis_jobs SET state='cancelled',finished_at=?,error_message=NULL
+        WHERE state IN ('queued','analyzing','failed')`).run(now)
+      this.saveQueuePause(false, null)
+      return affected.map((row) => row.asset_id)
+    })
+  }
+
   addManualTerm(assetId: string, type: AITermType, value: string): void {
     const normalized = type === 'object' ? normalizePrimaryObject(value).normalizedValue : normalizeOpenTerm(value), now = new Date().toISOString()
     runTransaction(this.db, () => {
@@ -191,16 +221,19 @@ export class AIAnalysisRepository {
   }
 
   queueStatus(paused: boolean, pauseReason: AIQueueStatus['pauseReason'] = null): AIQueueStatus {
-    const batch = this.db.prepare(`SELECT batch_id FROM ai_analysis_jobs WHERE batch_id IS NOT NULL
-      ORDER BY CASE WHEN state IN ('queued','analyzing') THEN 0 ELSE 1 END, requested_at DESC LIMIT 1`).get() as unknown as { batch_id: string } | undefined
-    const rows = batch
-      ? this.db.prepare('SELECT state,COUNT(*) count FROM ai_analysis_jobs WHERE batch_id=? GROUP BY state').all(batch.batch_id) as unknown as Array<{ state: string; count: number }>
-      : this.db.prepare('SELECT state,COUNT(*) count FROM ai_analysis_jobs GROUP BY state').all() as unknown as Array<{ state: string; count: number }>
+    const liveJobs = 'FROM ai_analysis_jobs j INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL'
+    const batch = this.db.prepare(`SELECT j.batch_id ${liveJobs} WHERE j.batch_id IS NOT NULL
+      ORDER BY CASE WHEN j.state IN ('queued','analyzing') THEN 0 ELSE 1 END, j.requested_at DESC LIMIT 1`).get() as unknown as { batch_id: string } | undefined
+    const rows = (batch
+      ? this.db.prepare(`SELECT j.state,COUNT(*) count ${liveJobs} WHERE j.batch_id=? GROUP BY j.state`).all(batch.batch_id)
+      : this.db.prepare(`SELECT j.state,COUNT(*) count ${liveJobs} GROUP BY j.state`).all()) as unknown as Array<{ state: string; count: number }>
     const count = (state: string): number => rows.find((row) => row.state === state)?.count ?? 0
     const provider = batch
-      ? this.db.prepare('SELECT provider_id FROM ai_analysis_jobs WHERE batch_id=? ORDER BY requested_at LIMIT 1').get(batch.batch_id) as unknown as { provider_id: AIQueueStatus['providerId'] } | undefined
-      : this.db.prepare("SELECT provider_id FROM ai_analysis_jobs WHERE state IN ('queued','analyzing') ORDER BY requested_at LIMIT 1").get() as unknown as { provider_id: AIQueueStatus['providerId'] } | undefined
-    return { queued: count('queued'), analyzing: count('analyzing'), completed: count('completed'), failed: count('failed'), paused, pauseReason, providerId: provider?.provider_id ?? null }
+      ? this.db.prepare(`SELECT j.provider_id ${liveJobs} WHERE j.batch_id=? ORDER BY j.requested_at LIMIT 1`).get(batch.batch_id) as unknown as { provider_id: AIQueueStatus['providerId'] } | undefined
+      : this.db.prepare(`SELECT j.provider_id ${liveJobs} WHERE j.state IN ('queued','analyzing') ORDER BY j.requested_at LIMIT 1`).get() as unknown as { provider_id: AIQueueStatus['providerId'] } | undefined
+    const queued = count('queued'), analyzing = count('analyzing')
+    const isPaused = paused && queued + analyzing > 0
+    return { queued, analyzing, completed: count('completed'), failed: count('failed'), paused: isPaused, pauseReason: isPaused ? pauseReason : null, providerId: provider?.provider_id ?? null }
   }
 
   getQueuePause(): { paused: boolean; reason: AIQueueStatus['pauseReason'] } {

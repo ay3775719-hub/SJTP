@@ -129,3 +129,19 @@ describe('Gallery toolbar popovers', () => {
     expect(container.querySelector('.sort-popover')).toBeNull()
   })
 })
+
+describe('Gallery selection comparison entry', () => {
+  it.each([1, 2, 3, 4, 5])('shows the button only for a 2–4 item selection (%i)', (count) => {
+    const ids = Array.from({ length: count }, (_, index) => `asset-${index}`)
+    const openCompare = vi.fn()
+    act(() => useAssetStore.setState({ selectedIds: new Set(ids), openCompare }))
+    const button = container.querySelector<HTMLButtonElement>('button[title="并排对比 (C)"]')
+    if (count === 1 || count === 5) {
+      expect(button).toBeNull()
+    } else {
+      expect(button?.textContent).toBe('并排对比')
+      act(() => button!.click())
+      expect(openCompare).toHaveBeenCalledExactlyOnceWith(ids)
+    }
+  })
+})

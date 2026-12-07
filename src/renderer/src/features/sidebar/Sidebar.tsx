@@ -124,6 +124,7 @@ function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRena
 export function Sidebar(): React.JSX.Element {
   const bootstrap = useAssetStore((state) => state.bootstrap)
   const query = useAssetStore((state) => state.query)
+  const favoriteFilter = useAssetStore((state) => state.favoriteSource === 'toolbar')
   const setQuery = useAssetStore((state) => state.setQuery)
   const [dialog, setDialog] = useState<'folder' | 'tag' | null>(null)
   const [name, setName] = useState('')
@@ -147,7 +148,11 @@ export function Sidebar(): React.JSX.Element {
 
   if (!bootstrap) return <aside className="sidebar sidebar-loading" />
   const { stats } = bootstrap
-  const navigate = (patch: Partial<typeof query>): void => { useDuplicateStore.getState().closePage(); useNaturalSearchStore.getState().resetPresentation(); void setQuery(patch) }
+  const navigate = (patch: Partial<typeof query>): void => {
+    useDuplicateStore.getState().closePage()
+    useNaturalSearchStore.getState().resetPresentation()
+    void setQuery(patch, patch.favorite ? 'sidebar' : undefined)
+  }
   const submitRename = async (): Promise<void> => {
     const value = name.trim()
     if (!renameFolder || !value) return
@@ -177,11 +182,11 @@ export function Sidebar(): React.JSX.Element {
       </div>
       <div className="sidebar-scroll">
         <nav className="primary-nav" aria-label="素材导航">
-          <SidebarRow icon={ImageSquare} label="全部素材" count={stats.total} active={!query.search && !query.naturalSearch && !query.searchResultSetId && !query.favorite && !query.deleted && !query.folderId && !query.unclassified && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !duplicatesOpen} onClick={() => navigate(cleanView)} />
+          <SidebarRow icon={ImageSquare} label="全部素材" count={stats.total} active={!query.search && !query.naturalSearch && !query.searchResultSetId && (!query.favorite || favoriteFilter) && !query.deleted && !query.folderId && !query.unclassified && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !duplicatesOpen} onClick={() => navigate(cleanView)} />
           <SidebarRow icon={FolderSimpleDashed} label="未分类" count={stats.unclassified} active={query.unclassified === true && !duplicatesOpen} onClick={() => navigate({ ...cleanView, unclassified: true })} />
           <SidebarRow icon={Tray} label="最近添加" count={stats.recentlyAdded} active={query.recent === 'added' && !duplicatesOpen} onClick={() => navigate({ ...cleanView, recent: 'added', sort: 'imported-desc' })} />
           <SidebarRow icon={ClockCounterClockwise} label="最近使用" count={stats.recentlyOpened} active={query.recent === 'opened' && !duplicatesOpen} onClick={() => navigate({ ...cleanView, recent: 'opened' })} />
-          <SidebarRow icon={Heart} label="收藏" count={stats.favorites} active={query.favorite === true && !query.unclassified && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !query.search && !query.naturalSearch && !query.searchResultSetId && !query.deleted && !duplicatesOpen} onClick={() => navigate({ ...cleanView, favorite: true })} />
+          <SidebarRow icon={Heart} label="收藏" count={stats.favorites} active={query.favorite === true && !favoriteFilter && !query.unclassified && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !query.search && !query.naturalSearch && !query.searchResultSetId && !query.deleted && !duplicatesOpen} onClick={() => navigate({ ...cleanView, favorite: true })} />
           <SidebarRow icon={Copy} label="重复素材" count={duplicateCount} active={duplicatesOpen} onClick={() => void useDuplicateStore.getState().openPage()} />
           <SidebarRow icon={Trash} label="回收站" count={stats.trash} active={query.deleted === true && !duplicatesOpen} onClick={() => navigate({ ...cleanView, deleted: true })} />
         </nav>

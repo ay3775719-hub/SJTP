@@ -5,6 +5,7 @@ import { registerGalleryScrollReader, useAssetStore } from '../../stores/useAsse
 import { museApi } from '../../api/client'
 import { useSmartCollectionEditorStore } from '../smartCollections/useSmartCollectionEditorStore'
 import { clearDraggingAssets, setDraggingAssets } from './assetDragState'
+import { clearToolbarFilters, hasFavoriteFilter } from './ActiveFilterBar'
 
 interface Position { left: number; top: number; width: number; height: number }
 
@@ -57,8 +58,10 @@ export function VirtualizedMasonry(): React.JSX.Element {
   const importFromDialog = useAssetStore((state) => state.importFromDialog)
   const importPaths = useAssetStore((state) => state.importPaths)
   const query = useAssetStore((state) => state.query)
+  const favoriteSource = useAssetStore((state) => state.favoriteSource)
   const setQuery = useAssetStore((state) => state.setQuery)
-  const hasFilters = Boolean(query.formats?.length || query.minRating || query.colorBuckets?.length)
+  const favoriteFilter = hasFavoriteFilter(query, favoriteSource)
+  const hasFilters = Boolean(query.formats?.length || query.minRating || query.colorBuckets?.length || favoriteFilter)
   const similarity = useAssetStore((state) => state.similarity)
   const similaritySourceId = similarity?.source.id
   const setGalleryScrollTop = useAssetStore((state) => state.setGalleryScrollTop)
@@ -152,14 +155,17 @@ export function VirtualizedMasonry(): React.JSX.Element {
       onDragOver={(event) => { if (event.dataTransfer.types.includes('Files')) event.preventDefault() }}
       onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false) }}
       onDrop={(event) => { event.preventDefault(); setDragging(false); void importPaths(getDroppedPaths(event.dataTransfer.files)) }}>
-      {loading && assets.length === 0 && <div className="gallery-state">正在读取 Library…</div>}
+      {loading && assets.length === 0 && <div className="gallery-skeleton" role="status" aria-label="正在读取 Library"
+        style={{ gridTemplateColumns: `repeat(${Math.min(12, layout.columnCount)}, minmax(0, 1fr))` }}>
+        {Array.from({ length: 12 }, (_, index) => <span key={index} aria-hidden="true" />)}
+      </div>}
       {!loading && assets.length === 0 && <div className="empty-library">
         <div className="empty-icon"><FileImage size={28} /></div>
         {similarity ? <>
           <h2>暂时没有可比较的图片</h2><p>视觉索引会在本机后台建立；完成更多素材后结果会自动变得更完整。</p>
         </> : hasFilters ? <>
           <h2>没有符合当前筛选条件的素材</h2>
-          <button type="button" onClick={() => void setQuery({ formats: undefined, minRating: undefined, colorBuckets: undefined })}>清除筛选</button>
+          <button type="button" onClick={() => void setQuery(clearToolbarFilters(favoriteFilter))}>清除筛选</button>
         </> : query.naturalSearch ? <>
           <h2>没有找到符合这些条件的素材</h2><p>可以移除上方某个条件后重新查看；Muse 不会擅自把 AND 改成 OR。</p>
         </> : query.smartCollectionId ? <>

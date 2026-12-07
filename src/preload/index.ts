@@ -36,6 +36,7 @@ const api: MuseAPI = {
     analyzeAssets: (assetIds, force = false) => ipcRenderer.invoke(IPC.ai.analyzeAssets, { assetIds, force }),
     cancel: (assetIds) => ipcRenderer.invoke(IPC.ai.cancel, assetIds),
     pause: () => ipcRenderer.invoke(IPC.ai.pause), resume: () => ipcRenderer.invoke(IPC.ai.resume),
+    clearQueue: () => ipcRenderer.invoke(IPC.ai.clearQueue),
     getQueueStatus: () => ipcRenderer.invoke(IPC.ai.getQueueStatus),
     addTerm: (assetId, type, value) => ipcRenderer.invoke(IPC.ai.addTerm, { assetId, type, value }),
     removeTerm: (assetId, type, value) => ipcRenderer.invoke(IPC.ai.removeTerm, { assetId, type, value }),

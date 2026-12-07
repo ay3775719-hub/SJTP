@@ -105,6 +105,58 @@ describe('Gallery refresh while previewing paginated results', () => {
   })
 })
 
+describe('Gallery comparison state', () => {
+  it('requires two loaded assets, uses gallery order, and caps the selection at four', () => {
+    const { openCompare } = useAssetStore.getState()
+    openCompare(['asset-4', 'missing', 'asset-4'])
+    expect(useAssetStore.getState().compareAssetIds).toEqual([])
+    expect(useAssetStore.getState().previewOpen).toBe(true)
+
+    useAssetStore.setState({ selectedIds: new Set(['asset-5', 'asset-4', 'asset-3', 'asset-2', 'asset-1']) })
+    openCompare()
+    expect(useAssetStore.getState().compareAssetIds).toEqual(['asset-1', 'asset-2', 'asset-3', 'asset-4'])
+    expect(useAssetStore.getState().previewOpen).toBe(false)
+  })
+
+  it('keeps a single remaining asset, closes on removing the last, and resets on navigation', async () => {
+    const { openCompare, removeFromCompare, loadAssets } = useAssetStore.getState()
+    openCompare(['asset-2', 'asset-1'])
+    removeFromCompare('asset-2')
+    expect(useAssetStore.getState().compareAssetIds).toEqual(['asset-1'])
+    removeFromCompare('asset-1')
+    expect(useAssetStore.getState().compareAssetIds).toEqual([])
+    openCompare(['asset-2', 'asset-1'])
+    const navigation = loadAssets({ folderId: 'wardrobe' })
+    expect(useAssetStore.getState().compareAssetIds).toEqual([])
+    await navigation
+  })
+
+  it('drops assets removed from the active gallery by a database refresh', async () => {
+    const { openCompare, refreshFromDatabase } = useAssetStore.getState()
+    openCompare(['asset-2', 'asset-1'])
+    const remaining = assets.filter((asset) => asset.id !== 'asset-2')
+    api.list.mockImplementation(async (query: AssetQuery) => pageFor(query, remaining))
+    await refreshFromDatabase()
+    expect(useAssetStore.getState().compareAssetIds).toEqual(['asset-1'])
+  })
+
+  it('keeps a compared asset available after editing it out of the gallery filter', async () => {
+    const first = { ...assets[1]!, rating: 5 }
+    const second = { ...assets[2]!, rating: 5 }
+    useAssetStore.setState({ query: { minRating: 5 }, assets: [first, second], total: 2, nextCursor: null })
+    const { openCompare, refreshFromDatabase } = useAssetStore.getState()
+    openCompare([first.id, second.id])
+    api.get.mockResolvedValueOnce({ ...second, rating: 0 })
+    await refreshFromDatabase('updated', [second.id])
+    expect(useAssetStore.getState().assets).toEqual([first])
+    expect(useAssetStore.getState().comparedAssets).toEqual([first, { ...second, rating: 0 }])
+
+    api.list.mockResolvedValueOnce({ items: [first], total: 1, nextCursor: null })
+    await refreshFromDatabase()
+    expect(useAssetStore.getState().compareAssetIds).toEqual([first.id, second.id])
+  })
+})
+
 describe('Incremental metadata refresh', () => {
   const original = assets[530]!
   const updated = { ...original, folderIds: ['target'] }
