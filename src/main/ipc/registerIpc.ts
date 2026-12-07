@@ -1,6 +1,7 @@
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import { z } from 'zod'
 import { IPC } from '@shared/constants/ipc'
+import { affectsCollectionSuggestions, affectsDuplicateScan } from '@shared/libraryChanges'
 import { assetQuerySchema, createFolderSchema, createTagSchema, folderAssetSchema, idSchema, importPathsSchema, moveFolderAssetsSchema, renameAssetSchema, renameFolderSchema, setFavoriteSchema, setRatingSchema, tagAssetSchema } from '@shared/schemas/ipc'
 import type { AppPreferences, DesktopAction, LibraryChangeEvent, LibraryChangeKind } from '@shared/types/domain'
 import type { AssetImporter } from '../services/assets/AssetImporter'
@@ -71,8 +72,8 @@ export function registerIpc(dependencies: IpcDependencies): void {
   const clipboardService = new ClipboardService()
   const clipboardImporter = new ClipboardImportService(clipboardService, dependencies.importer, dependencies.library)
   const emitChange = (kind: LibraryChangeKind, assetIds?: string[]): void => {
-    dependencies.collectionSuggestions.invalidate()
-    dependencies.duplicates.invalidate()
+    if (affectsCollectionSuggestions(kind)) dependencies.collectionSuggestions.invalidate()
+    if (affectsDuplicateScan(kind)) dependencies.duplicates.invalidate()
     const payload: LibraryChangeEvent = { kind, assetIds }
     BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, payload))
   }

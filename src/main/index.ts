@@ -3,7 +3,8 @@ import { existsSync } from 'node:fs'
 import { join, normalize, relative, sep } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { IPC } from '@shared/constants/ipc'
-import type { DesktopAction } from '@shared/types/domain'
+import { affectsCollectionSuggestions, affectsDuplicateScan } from '@shared/libraryChanges'
+import type { DesktopAction, LibraryChangeKind } from '@shared/types/domain'
 import { DatabaseService } from './database/DatabaseService'
 import { AssetRepository } from './database/repositories/AssetRepository'
 import { FolderRepository } from './database/repositories/FolderRepository'
@@ -174,10 +175,12 @@ app.whenReady().then(async () => {
     database.db, new NaturalSearchRepository(database.db), assets, smartCollections,
     searchResolver, codexManager, join(app.getPath('userData'), 'codex-search-workspace'), hybridSearch
   )
-  const ai = new AIAnalysisService(new AIAnalysisRepository(database.db), assets, settings, new AICredentialStore(app.getPath('userData')), codexManager, join(app.getPath('userData'), 'codex-batch-workspaces'), (assetId) => {
-    collectionSuggestions.invalidate()
-    BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, { kind: 'ai:updated', assetIds: [assetId] }))
-  })
+  const emitLibraryChange = (kind: LibraryChangeKind, assetIds?: string[]): void => {
+    if (affectsCollectionSuggestions(kind)) collectionSuggestions.invalidate()
+    if (affectsDuplicateScan(kind)) duplicates.invalidate()
+    BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, { kind, assetIds }))
+  }
+  const ai = new AIAnalysisService(new AIAnalysisRepository(database.db), assets, settings, new AICredentialStore(app.getPath('userData')), codexManager, join(app.getPath('userData'), 'codex-batch-workspaces'), (assetId) => emitLibraryChange('ai:updated', [assetId]))
   const embeddingRepository = new EmbeddingRepository(database.db, {
     providerId: BUILTIN_EMBEDDING_MODEL.providerId, modelId: BUILTIN_EMBEDDING_MODEL.modelId,
     modelVersion: BUILTIN_EMBEDDING_MODEL.modelVersion, dimension: BUILTIN_EMBEDDING_MODEL.dimension
@@ -198,10 +201,7 @@ app.whenReady().then(async () => {
     assets, folders, tags, smartCollections, search, visualSimilarity: visualEmbedding, duplicates,
     context: agentContext, approval: agentApproval, repository: agentRepository,
     emitAction: (action) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.desktopAction, action)),
-    emitLibraryChange: (kind, assetIds) => {
-      collectionSuggestions.invalidate(); duplicates.invalidate()
-      BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, { kind, assetIds }))
-    },
+    emitLibraryChange,
     emitActivity: (context, toolName, label, active) => agent.emitActivity(context, toolName, label, active)
   })
   const agentBridge = new CodexToolBridge(codexManager, agentRegistry)
@@ -229,19 +229,15 @@ app.whenReady().then(async () => {
     new WebImageDownloader(join(library.cache, 'web-collector')),
     importer, assets, assetSources,
     (assetId, status, domain) => {
-      collectionSuggestions.invalidate(); duplicates.invalidate()
+      emitLibraryChange(status === 'saved' ? 'asset:created' : 'asset:updated', [assetId])
       BrowserWindow.getAllWindows().forEach((window) => {
-        window.webContents.send(IPC.app.libraryChanged, { kind: status === 'saved' ? 'asset:created' : 'asset:updated', assetIds: [assetId] })
         window.webContents.send(IPC.app.desktopAction, { type: 'web-asset-collected', assetId, status, domain })
       })
     }
   )
   webCollectorBridge = new WebCollectorBridge(webCollectorRepository, webCollectorPairing, webCollector)
   webCollectorNativeBridge = new WebCollectorNativeBridge(webCollectorRepository, webCollector)
-  const localColors = new LocalColorAnalysisService(assets, (assetId) => {
-    collectionSuggestions.invalidate()
-    BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, { kind: 'ai:updated', assetIds: [assetId] }))
-  })
+  const localColors = new LocalColorAnalysisService(assets, (assetId) => emitLibraryChange('ai:updated', [assetId]))
 
   protocol.handle('muse', (request) => {
     try {

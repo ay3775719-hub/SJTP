@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { cp, mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
@@ -17,6 +17,39 @@ const roots: string[] = []
 afterEach(async () => { await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true }))) })
 
 describe('duplicate and near-duplicate detection', () => {
+  it('yields during a warm scan and only persists the final progress when within the time budget', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'muse-duplicates-cached-')); roots.push(root)
+    const database = new DatabaseService(join(root, 'library.sqlite'))
+    const clock = vi.spyOn(performance, 'now').mockReturnValue(0)
+    try {
+      const assets = new AssetRepository(database.db, (path) => path)
+      const model = { providerId: 'test', modelId: 'test-vision', modelVersion: '1', dimension: 4 }
+      const repository = new DuplicateRepository(database.db, assets, model)
+      const service = new DuplicateDetectionService(repository, assets, new EmbeddingRepository(database.db, model))
+      const now = new Date().toISOString()
+      const insert = database.db.prepare(`INSERT INTO assets(id,filename,original_filename,path,mime_type,extension,width,height,size,hash,created_at,updated_at,imported_at) VALUES (?,'cached.png','cached.png',?,'image/png','png',10,10,100,'same-hash',?,?,?)`)
+      const count = 192
+      for (let index = 0; index < count; index += 1) {
+        const id = `cached-${index}`
+        insert.run(id, `${id}.png`, now, now, now)
+        repository.savePerceptualHash(id, 'same-hash:100', '0000000000000000')
+      }
+      const progress = vi.spyOn(repository, 'progress')
+      const onStatus = vi.fn()
+      service.onStatus(onStatus)
+      const writesAtFirstYield = new Promise<number>(resolve => setImmediate(() => resolve(progress.mock.calls.length)))
+      const scan = service.scan()
+
+      expect(await writesAtFirstYield).toBe(0)
+      expect(await scan).toMatchObject({ state: 'completed', processed: count, total: count, exactGroupCount: 1 })
+      expect(progress).toHaveBeenCalledExactlyOnceWith(expect.any(String), count)
+      expect(onStatus).toHaveBeenCalledTimes(3)
+    } finally {
+      clock.mockRestore()
+      database.close()
+    }
+  })
+
   it('upgrades an existing v9 Library without losing foreign-key data and permits duplicate hashes', async () => {
     const root = await mkdtemp(join(tmpdir(), 'muse-duplicates-upgrade-')); roots.push(root)
     const databasePath = join(root, 'muse.db'), legacy = new DatabaseSync(databasePath)

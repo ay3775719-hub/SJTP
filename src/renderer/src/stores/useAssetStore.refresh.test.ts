@@ -2,11 +2,17 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import type { Asset, AssetPage, AssetQuery } from '@shared/types/domain'
 
-const api = vi.hoisted(() => ({ list: vi.fn(), getBootstrap: vi.fn() }))
-vi.mock('../api/client', () => ({ museApi: { assets: { list: api.list }, app: { getBootstrap: api.getBootstrap } } }))
+const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), rename: vi.fn(), getBootstrap: vi.fn() }))
+vi.mock('../api/client', () => ({ museApi: { assets: { list: api.list, get: api.get, rename: api.rename }, app: { getBootstrap: api.getBootstrap } } }))
 import { useAssetStore } from './useAssetStore'
 
-const assets = Array.from({ length: 1120 }, (_, index) => ({ id: `asset-${index}`, filename: `${index}.jpg` } as Asset))
+const assets = Array.from({ length: 1120 }, (_, index): Asset => ({
+  id: `asset-${index}`, filename: `${index}.jpg`, originalFilename: `${index}.jpg`, extension: 'jpg', mimeType: 'image/jpeg',
+  width: 120, height: 90, size: 1000, favorite: false, rating: 0,
+  createdAt: '2026-11-24T00:00:00.000Z', importedAt: '2026-11-24T00:00:00.000Z', lastOpenedAt: null,
+  sourceUrl: null, sourceDomain: null, sourceTitle: null, sourceAuthor: null, sourceSavedAt: null, importSource: 'local',
+  thumbnailUrl: '', previewUrl: '', colors: [], colorAnalysis: null, folderIds: [], tags: [], ai: null
+}))
 const pageFor = (query: AssetQuery, rows = assets): AssetPage => {
   const offset = Number(query.cursor ?? 0)
   const items = rows.slice(offset, offset + Math.min(query.limit ?? 160, 500))
@@ -96,6 +102,81 @@ describe('Gallery refresh while previewing paginated results', () => {
     await more
     expect(useAssetStore.getState().assets).toHaveLength(800)
     expect(useAssetStore.getState().nextCursor).toBe('800')
+  })
+})
+
+describe('Incremental metadata refresh', () => {
+  const original = assets[530]!
+  const updated = { ...original, folderIds: ['target'] }
+
+  it('updates a loaded asset and preview metadata without reloading any pages', async () => {
+    const bootstrap = { smartCollections: [], folders: [{ id: 'target', assetCount: 1 }] }
+    api.getBootstrap.mockResolvedValueOnce(bootstrap)
+    api.get.mockResolvedValueOnce(updated)
+    useAssetStore.getState().openPreviewContext([original], original.id)
+
+    await useAssetStore.getState().refreshFromDatabase('updated', [original.id])
+
+    const state = useAssetStore.getState()
+    expect(api.get).toHaveBeenCalledExactlyOnceWith(original.id)
+    expect(api.list).not.toHaveBeenCalled()
+    expect(state.bootstrap).toBe(bootstrap)
+    expect(state.assets[530]).toBe(updated)
+    expect(state.assets[529]).toBe(assets[529])
+    expect(state.previewContext?.assets[0]).toBe(updated)
+    expect(state.total).toBe(1120)
+    expect(state.nextCursor).toBe('640')
+  })
+
+  it.each([{ folderId: 'source' }, { unclassified: true }])('removes an asset that leaves %j and keeps the next page contiguous', async (filter) => {
+    const query = { ...filter, limit: 160 }
+    useAssetStore.setState({ query })
+    api.get.mockResolvedValueOnce(updated)
+    const remaining = assets.filter(asset => asset.id !== original.id)
+    api.list.mockImplementation(async (request: AssetQuery) => pageFor(request, remaining))
+
+    await useAssetStore.getState().refreshFromDatabase('updated', [original.id])
+
+    const state = useAssetStore.getState()
+    expect(api.list).not.toHaveBeenCalled()
+    expect(state.assets).toEqual(remaining.slice(0, 639))
+    expect(state.total).toBe(1119)
+    expect(state.nextCursor).toBe('639')
+    expect(state.selectedIds.size).toBe(0)
+    expect(state.focusedId).toBeNull()
+    expect(state.anchorId).toBeNull()
+    expect(state.previewOpen).toBe(false)
+    await state.loadMore()
+    expect(api.list).toHaveBeenCalledExactlyOnceWith({ ...query, cursor: '639' })
+    expect(useAssetStore.getState().assets).toEqual(remaining.slice(0, 799))
+  })
+
+  it('reloads a restricted view when an unloaded asset now matches it', async () => {
+    const newMember = { ...assets[700]!, folderIds: ['target'] }
+    useAssetStore.setState({ query: { folderId: 'target', limit: 160 } })
+    api.get.mockResolvedValueOnce(newMember)
+    api.list.mockImplementation(async (request: AssetQuery) => pageFor(request, [newMember, ...assets.slice(0, 640)]))
+
+    await useAssetStore.getState().refreshFromDatabase('updated', [newMember.id])
+
+    expect(api.get).toHaveBeenCalledExactlyOnceWith(newMember.id)
+    expect(api.list).toHaveBeenCalled()
+    expect(useAssetStore.getState().assets[0]).toBe(newMember)
+    expect(useAssetStore.getState().total).toBe(641)
+  })
+
+  it('reloads name-sorted pages after renaming from the inspector', async () => {
+    useAssetStore.setState({ query: { sort: 'name-asc', limit: 160 } })
+    const renamed = { ...original, filename: '000.jpg' }
+    api.rename.mockResolvedValueOnce(renamed)
+    api.get.mockResolvedValueOnce(renamed)
+    api.list.mockImplementation(async (request: AssetQuery) => pageFor(request, [renamed, ...assets.filter(asset => asset.id !== original.id)]))
+
+    await useAssetStore.getState().renameAsset(original.id, renamed.filename)
+    await useAssetStore.getState().refreshFromDatabase('updated', [original.id])
+
+    expect(api.list.mock.calls.map(([request]) => request.cursor)).toEqual([undefined, '160', '320', '480'])
+    expect(useAssetStore.getState().assets[0]).toBe(renamed)
   })
 })
 

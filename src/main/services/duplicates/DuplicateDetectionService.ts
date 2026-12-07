@@ -55,15 +55,24 @@ export class DuplicateDetectionService {
     this.emit()
     try {
       let processed = 0
+      let hashesSinceProgress = 0
+      let lastProgressAt = performance.now()
       for (const candidate of candidates) {
         if (this.cancelled) { this.repository.finishRun(runId, 'cancelled', 0, 0); this.emit(); return this.status() }
         const fingerprint = `${candidate.hash}:${candidate.size}`
         if (candidate.pHashStatus !== 'completed' || candidate.sourceFingerprint !== fingerprint || !candidate.pHash) {
           try { this.repository.savePerceptualHash(candidate.id, fingerprint, await computePerceptualHash(candidate.path)) }
           catch (error) { this.repository.failPerceptualHash(candidate.id, fingerprint, 'hash_failed', error instanceof Error ? error.message : String(error)) }
+          hashesSinceProgress += 1
         }
         processed += 1
-        if (processed % 4 === 0 || processed === candidates.length) { this.repository.progress(runId, processed); this.emit() }
+        if (performance.now() - lastProgressAt > 120 || hashesSinceProgress === 8 || processed === candidates.length) {
+          this.repository.progress(runId, processed)
+          this.emit()
+          lastProgressAt = performance.now()
+          hashesSinceProgress = 0
+        }
+        if (processed % 64 === 0) await yieldToMain()
       }
       candidates = this.repository.candidates()
       const exact = buildExactGroups(candidates)

@@ -4,7 +4,8 @@ import { Gallery } from './features/gallery/Gallery'
 import { Inspector } from './features/inspector/Inspector'
 import { PreviewOverlay } from './features/preview/PreviewOverlay'
 import { ErrorBoundary } from './components/ErrorBoundary'
-import { useAssetStore } from './stores/useAssetStore'
+import { MAX_INCREMENTAL_ASSET_UPDATES, useAssetStore } from './stores/useAssetStore'
+import { affectsCollectionSuggestions } from '@shared/libraryChanges'
 import { museApi } from './api/client'
 import { SmartCollectionEditor } from './features/smartCollections/SmartCollectionEditor'
 import { useSmartCollectionEditorStore } from './features/smartCollections/useSmartCollectionEditorStore'
@@ -49,7 +50,9 @@ export function App(): React.JSX.Element {
   useEffect(() => {
     let refreshTimer: number | undefined
     let suggestionTimer: number | undefined
-    let pending: 'all' | 'opened' | undefined
+    let pending: 'all' | 'updated' | 'opened' | undefined
+    let pendingOpened = false
+    const pendingUpdatedIds = new Set<string>()
     let refreshing = false
     let disposed = false
     function scheduleRefresh(): void {
@@ -58,11 +61,17 @@ export function App(): React.JSX.Element {
         refreshTimer = undefined
         const store = useAssetStore.getState()
         if (store.loading) { scheduleRefresh(); return }
-        const scope = pending
+        const scope = pending === 'updated' && pendingOpened && store.query.recent === 'opened' ? 'all' : pending
+        const updatedIds = scope === 'updated' ? [...pendingUpdatedIds] : undefined
         pending = undefined
+        pendingOpened = false
+        pendingUpdatedIds.clear()
         if (!scope) return
         refreshing = true
-        try { await store.refreshFromDatabase(scope) }
+        try {
+          if (scope === 'updated') await store.refreshFromDatabase(scope, updatedIds)
+          else await store.refreshFromDatabase(scope)
+        }
         finally {
           refreshing = false
           if (pending) scheduleRefresh()
@@ -72,15 +81,27 @@ export function App(): React.JSX.Element {
     const unsubscribe = museApi.app.onLibraryChanged((event) => {
       if (event.kind === 'asset:opened') {
         useAssetStore.getState().recordOpened(event.assetIds[0], event.openedAt)
+        pendingOpened = true
         pending ??= 'opened'
         scheduleRefresh()
         return
       }
-      pending = 'all'
+      if (pending !== 'all') {
+        if (event.kind === 'asset:updated' && event.assetIds?.length) {
+          for (const id of event.assetIds) {
+            pendingUpdatedIds.add(id)
+            if (pendingUpdatedIds.size > MAX_INCREMENTAL_ASSET_UPDATES) break
+          }
+          pending = pendingUpdatedIds.size <= MAX_INCREMENTAL_ASSET_UPDATES ? 'updated' : 'all'
+        } else pending = 'all'
+        if (pending === 'all') pendingUpdatedIds.clear()
+      }
       scheduleRefresh()
       if (useDuplicateStore.getState().open) void useDuplicateStore.getState().refresh()
-      window.clearTimeout(suggestionTimer)
-      suggestionTimer = window.setTimeout(() => { void useCollectionSuggestionStore.getState().refresh() }, 280)
+      if (affectsCollectionSuggestions(event.kind)) {
+        window.clearTimeout(suggestionTimer)
+        suggestionTimer = window.setTimeout(() => { void useCollectionSuggestionStore.getState().refresh() }, 280)
+      }
     })
     return () => {
       disposed = true

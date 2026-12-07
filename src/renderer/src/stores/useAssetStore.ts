@@ -42,7 +42,7 @@ interface AssetState {
   galleryPositions: Record<string, GalleryPosition>
   navigationRequestId: number
   initialize(): Promise<void>
-  refreshFromDatabase(scope?: 'all' | 'opened'): Promise<void>
+  refreshFromDatabase(scope?: 'all' | 'opened' | 'updated', updatedAssetIds?: string[]): Promise<void>
   recordOpened(id: string, openedAt: string): void
   loadAssets(nextQuery?: AssetQuery): Promise<void>
   loadMore(): Promise<void>
@@ -77,6 +77,21 @@ interface AssetState {
 }
 
 const messageFor = (error: unknown): string => error instanceof Error ? error.message.replace(/^[A-Z_]+:\s*/, '') : String(error)
+
+export const MAX_INCREMENTAL_ASSET_UPDATES = 50
+
+const usesNameSort = (query: AssetQuery): boolean => query.sort === 'name-asc' || query.sort === 'name-desc'
+
+// Other filters depend on fields that asset:updated does not change, or use a full refresh.
+function matchesMetadataFilters(asset: Asset, query: AssetQuery): boolean {
+  const { tagIds } = query
+  return (!query.folderId || asset.folderIds.includes(query.folderId)) &&
+    (!query.unclassified || asset.folderIds.length === 0) &&
+    (!tagIds?.length || asset.tags.some(tag => tagIds.includes(tag.id))) &&
+    (query.favorite === undefined || asset.favorite === query.favorite) &&
+    (!query.minRating || asset.rating >= query.minRating) &&
+    (!query.formats?.length || query.formats.some(format => format.toLowerCase() === asset.extension.toLowerCase()))
+}
 
 type AssetMetadataPatch = Partial<Pick<Asset, 'favorite' | 'rating' | 'filename'>>
 
@@ -150,7 +165,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
     }
   }),
 
-  refreshFromDatabase: async (scope = 'all') => {
+  refreshFromDatabase: async (scope = 'all', updatedAssetIds) => {
     try {
       const state = get()
       const bootstrap = await museApi.app.getBootstrap()
@@ -161,6 +176,59 @@ export const useAssetStore = create<AssetState>((set, get) => ({
         if (current.similarity || (current.query.recent !== 'opened' && !usesOpenedDate)) return
       }
       if (get().query !== state.query || get().loading) return
+      if (scope === 'updated' && updatedAssetIds?.length && updatedAssetIds.length <= MAX_INCREMENTAL_ASSET_UPDATES) {
+        const { query } = state
+        const needsFullRefresh = Boolean(state.similarity || query.smartCollectionId || query.search || query.naturalSearch || query.searchResultSetId || query.sourceDomains?.length || query.sourceTypes?.length)
+        const beforeFetch = get()
+        if (!needsFullRefresh || beforeFetch.previewContext || beforeFetch.previousGalleryView) {
+          const latest = new Map(await Promise.all([...new Set(updatedAssetIds)].map(async id => [id, await museApi.assets.get(id)] as const)))
+          const current = get()
+          if (current.query !== query || current.similarity !== state.similarity || current.loading) return
+          const replaceAsset = (asset: Asset): Asset => {
+            const updated = latest.get(asset.id)
+            if (!updated) return asset
+            // An opened event can arrive while the metadata requests are in flight.
+            return asset.lastOpenedAt && asset.lastOpenedAt > (updated.lastOpenedAt ?? '')
+              ? { ...updated, lastOpenedAt: asset.lastOpenedAt }
+              : updated
+          }
+          const contexts = {
+            previewContext: current.previewContext && { ...current.previewContext, assets: current.previewContext.assets.map(replaceAsset) },
+            previousGalleryView: current.previousGalleryView && { ...current.previousGalleryView, assets: current.previousGalleryView.assets.map(replaceAsset) }
+          }
+          if (!needsFullRefresh) {
+            const loaded = new Map(current.assets.map(asset => [asset.id, asset]))
+            const restricted = Boolean(query.folderId || query.unclassified || query.tagIds?.length || query.favorite !== undefined || query.minRating || query.formats?.length)
+            const nameSorted = usesNameSort(query)
+            const removedIds = new Set<string>()
+            let reloadPages = false
+            for (const [id, asset] of latest) {
+              const previous = loaded.get(id)
+              const matches = asset !== null && matchesMetadataFilters(asset, query)
+              if (!previous && matches && (restricted || (nameSorted && current.nextCursor))) reloadPages = true
+              if (previous && !matches) removedIds.add(id)
+              if (previous && asset && nameSorted && previous.filename !== asset.filename) reloadPages = true
+            }
+            // A concurrently appended page may already reflect the removals in its offset and total.
+            if (!reloadPages && (!removedIds.size || current.nextCursor === state.nextCursor)) {
+              const assets = current.assets.filter(asset => !removedIds.has(asset.id)).map(replaceAsset)
+              const total = Math.max(0, current.total - removedIds.size)
+              const focusedRemoved = current.focusedId !== null && removedIds.has(current.focusedId)
+              // Plain gallery cursors are row offsets. Shift the next one by the number of loaded rows removed.
+              const nextCursor = current.nextCursor && assets.length < total
+                ? String(Math.max(0, Number(current.nextCursor) - removedIds.size)) : null
+              set({
+                ...contexts, bootstrap, assets, total, nextCursor,
+                selectedIds: removedIds.size ? new Set([...current.selectedIds].filter(id => !removedIds.has(id))) : current.selectedIds,
+                ...(focusedRemoved ? { focusedId: null, previewOpen: current.previewOpen && current.previewContext !== null } : {}),
+                ...(current.anchorId && removedIds.has(current.anchorId) ? { anchorId: null } : {})
+              })
+              return
+            }
+          }
+          set(contexts)
+        }
+      }
       if (state.similarity) {
         const result = await museApi.visualSimilarity.findSimilar(state.similarity.source.id)
         if (get().query !== state.query || get().similarity !== state.similarity || get().loading) return
@@ -332,7 +400,11 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   renameAsset: async (id, filename) => {
     try {
       const asset = await museApi.assets.rename(id, filename)
-      set((state) => updateAssetMetadata(state, new Map([[id, { filename: asset.filename }]])))
+      set((state) => {
+        const metadata = updateAssetMetadata(state, new Map([[id, { filename: asset.filename }]]))
+        // Keep the old active filename so the refresh can detect a change in sort order.
+        return usesNameSort(state.query) ? { ...metadata, assets: state.assets } : metadata
+      })
       return asset
     } catch (error) {
       showNotice('重命名失败', 'error', messageFor(error))

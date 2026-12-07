@@ -11,6 +11,7 @@ import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
 import { useMuseAgentStore } from '../../stores/useMuseAgentStore'
 import { showNotice, useNoticeStore } from '../../stores/useNoticeStore'
+import { clearDraggingAssets, getDraggingAssets } from '../gallery/assetDragState'
 import museIcon from '../../assets/muse-icon.png'
 
 interface NavItemProps {
@@ -51,7 +52,6 @@ function SidebarSectionHeader({ title, badge, actionLabel, disabled, onAction }:
 function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRename(folder: MuseFolder): void; onRemove(folder: MuseFolder): void }): React.JSX.Element {
   const query = useAssetStore((state) => state.query)
   const setQuery = useAssetStore((state) => state.setQuery)
-  const selectedIds = useAssetStore((state) => state.selectedIds)
   const [over, setOver] = useState(false)
   const [overCount, setOverCount] = useState(0)
   const [menuOpen, setMenuOpen] = useState(false)
@@ -74,16 +74,23 @@ function FolderItem({ folder, onRename, onRemove }: { folder: MuseFolder; onRena
         if (!hasAssetDrag(event.dataTransfer.types)) return
         event.preventDefault()
         event.dataTransfer.dropEffect = query.folderId && query.folderId !== folder.id ? 'move' : 'copy'
-        setOver(true)
-        const transferredCount = Number(event.dataTransfer.getData('application/x-muse-asset-count'))
-        setOverCount(Number.isFinite(transferredCount) && transferredCount > 0 ? transferredCount : Math.max(1, selectedIds.size))
+        const nextCount = getDraggingAssets().length || Math.max(1, useAssetStore.getState().selectedIds.size)
+        if (!over) setOver(true)
+        if (overCount !== nextCount) setOverCount(nextCount)
       }}
-      onDragLeave={() => { setOver(false); setOverCount(0) }}
+      onDragLeave={(event) => {
+        if (event.currentTarget.contains(event.relatedTarget as Node | null)) return
+        setOver(false); setOverCount(0)
+      }}
       onDrop={(event) => {
-        event.preventDefault(); setOver(false); setOverCount(0)
+        const dragging = getDraggingAssets()
+        if (!hasAssetDrag(event.dataTransfer.types) && !dragging.length) { setOver(false); setOverCount(0); return }
+        event.preventDefault()
         const assetId = event.dataTransfer.getData('application/x-muse-asset-id') || event.dataTransfer.getData('text/plain')
-        if (!assetId) return
-        const ids = selectedIds.has(assetId) ? [...selectedIds] : [assetId]
+        const { selectedIds } = useAssetStore.getState()
+        const ids = dragging.length ? [...dragging] : assetId ? (selectedIds.has(assetId) ? [...selectedIds] : [assetId]) : []
+        setOver(false); setOverCount(0); clearDraggingAssets()
+        if (!ids.length) return
         if (query.folderId === folder.id) { showNotice(`素材已经在“${folder.name}”中`); return }
         const sourceFolderId = query.folderId
         void (async () => {

@@ -4,6 +4,7 @@ import type { Asset } from '@shared/types/domain'
 import { registerGalleryScrollReader, useAssetStore } from '../../stores/useAssetStore'
 import { museApi } from '../../api/client'
 import { useSmartCollectionEditorStore } from '../smartCollections/useSmartCollectionEditorStore'
+import { clearDraggingAssets, setDraggingAssets } from './assetDragState'
 
 interface Position { left: number; top: number; width: number; height: number }
 
@@ -31,11 +32,13 @@ const AssetCard = memo(function AssetCard({ asset, position, selected }: { asset
       onContextMenu={(event) => { event.preventDefault(); const { selectedIds } = useAssetStore.getState(); if (!selectedIds.has(asset.id)) select(asset.id, 'replace'); void museApi.assets.showContextMenu(asset.id, selectedIds.has(asset.id) ? [...selectedIds] : [asset.id]) }}
       draggable onDragStart={(event) => {
         const { selectedIds } = useAssetStore.getState()
+        const ids = selectedIds.has(asset.id) ? [...selectedIds] : [asset.id]
+        setDraggingAssets(ids)
         event.dataTransfer.effectAllowed = 'copyMove'
         event.dataTransfer.setData('application/x-muse-asset-id', asset.id)
-        event.dataTransfer.setData('application/x-muse-asset-count', String(selectedIds.has(asset.id) ? selectedIds.size : 1))
+        event.dataTransfer.setData('application/x-muse-asset-count', String(ids.length))
         event.dataTransfer.setData('text/plain', asset.id)
-      }} aria-label={asset.filename}>
+      }} onDragEnd={clearDraggingAssets} aria-label={asset.filename}>
       <img src={asset.thumbnailUrl} alt="" loading="lazy" draggable={false} />
       <span className="asset-format">{asset.extension.toUpperCase()}</span>
       {tier && <span className={`similarity-badge ${tier}`} title={`视觉相似度 ${((similarity?.scores[asset.id] ?? 0) * 100).toFixed(1)}`}>{tier === 'very_similar' ? '非常相似' : tier === 'similar' ? '相似' : '相关'}</span>}
