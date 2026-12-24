@@ -91,3 +91,27 @@ describe('Web Collector ingestion and provenance', () => {
 function payload(pageUrl: string, imageUrl: string): WebCollectPayload {
   return { pageUrl, imageUrl, pageTitle: 'Web project', siteName: 'Example', altText: 'green sample', collectedAt: new Date().toISOString(), extensionVersion: '0.1.0' }
 }
+
+import { WebCollectorNativeBridge } from '../services/webCollector/WebCollectorNativeBridge'
+import { WebCollectorRepository } from './repositories/WebCollectorRepository'
+import { groupPayload, huntFixture } from '../services/hunt/huntFixture'
+import { randomUUID } from 'node:crypto'
+
+it('validates native v2, returns durable receipts before download, preserves order and deduplicates retries', async t => {
+  const f = await huntFixture(t)
+  const bridge = new WebCollectorNativeBridge(new WebCollectorRepository(f.db), {} as WebCollectorService, f.service)
+  const envelope = { extensionId:'pammmlffogkfhnapajdjgelkkcpiijll', protocolVersion:2, type:'submit_group', requestId:randomUUID(), payload:groupPayload('a',2) }
+  const send = (body:unknown) => bridge.handleMessage(Buffer.from(JSON.stringify(body)))
+  await expect(send({...envelope,payload:{...envelope.payload,items:[{position:0,mediaType:'video',mediaUrl:'file:///secret'}]}})).rejects.toThrow()
+  const receipt = await send(envelope) as {taskId:string}
+  expect(receipt).toMatchObject({accepted:true,itemCount:2})
+  expect(f.batch).not.toHaveBeenCalled()
+  expect(await send(envelope)).toEqual(receipt)
+  const second = { ...envelope, requestId:randomUUID(), payload:{...groupPayload('b',2),taskId:receipt.taskId} }
+  expect(await send(second)).toMatchObject({taskId:receipt.taskId,itemCount:2})
+  const detail = f.service.getTaskDetail(receipt.taskId)
+  expect(detail.groups.map(g=>g.postKey)).toEqual(['a','b'])
+  expect(detail.items.map(i=>i.position)).toEqual([0,1,0,1])
+  await f.service.idle(receipt.taskId)
+  expect(f.service.getTaskDetail(receipt.taskId).stats.imported).toBe(4)
+})

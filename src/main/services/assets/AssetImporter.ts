@@ -34,13 +34,17 @@ export class AssetImporter {
   constructor(
     private readonly library: LibraryDirectories,
     private readonly assets: AssetRepository,
-    private readonly onImported?: (assetIds: string[]) => void,
+    private readonly onImported?: (assetIds: string[], options?: { skipAutoAiAnalyze?: boolean }) => void,
     private readonly extractVideo?: VideoMetadataExtractor
   ) {
     this.thumbnails = new ThumbnailService(library.thumbnails)
   }
 
   async import(inputs: string[], source: AssetSource = 'local', folderId?: string, options: {
+    skipAutoAiAnalyze?: boolean
+    expectedHash?: string
+    reuseExisting?: boolean
+    signal?: AbortSignal
     filenames?: ReadonlyMap<string, string>
     additionalFolderIds?: string[]
     notes?: string
@@ -56,6 +60,8 @@ export class AssetImporter {
         const file = await stat(input)
         if (!file.isFile()) throw new Error('导入目标不是文件')
         const hash = await hashFile(input)
+        options.signal?.throwIfAborted()
+        if (options.expectedHash && options.expectedHash !== hash) throw new Error('暂存文件内容已更改，请重新采集')
         const duplicateId = this.assets.findIdByHash(hash)
         if (duplicateId) result.duplicateIds.push(duplicateId)
 
@@ -74,18 +80,25 @@ export class AssetImporter {
         const image = video?.posterPng ?? path
         const palette = await this.palette.analyze(image)
         const originalFilename = options.filenames?.get(input) ?? basename(input)
-        await withLibraryFileLock(this.library, async () => {
+        const committedId = await withLibraryFileLock(this.library, async () => {
+          options.signal?.throwIfAborted()
           const thumbnails = await this.thumbnails.generate(id, image)
           generatedPaths = thumbnails.map((thumbnail) => thumbnail.path)
-          this.assets.insert({
+          options.signal?.throwIfAborted()
+          return this.assets.insert({
             id, filename: originalFilename, originalFilename, path,
             thumbnailPath: thumbnails.find((thumbnail) => thumbnail.size === 'medium')!.path,
             mimeType, extension: normalizedExtension.slice(1), width, height, durationMs: video?.durationMs,
             size: file.size, hash, importSource: source, createdAt: file.birthtime.toISOString(),
             importedAt: new Date().toISOString(), colors: palette.swatches, colorAnalysis: palette.analysis,
             thumbnails, folderId, additionalFolderIds: options.additionalFolderIds, notes: options.notes
-          }, (assetId) => options.beforeCommit?.(input, assetId))
+          }, (assetId) => options.beforeCommit?.(input, assetId), options.reuseExisting)
         })
+        if (options.reuseExisting && committedId !== id) {
+          await Promise.allSettled([...generatedPaths, path].map(file => unlink(file)))
+          if (!result.duplicateIds.includes(committedId)) result.duplicateIds.push(committedId)
+          continue
+        }
         const asset = this.assets.get(id)
         if (asset) result.imported.push(asset)
       } catch (error) {
@@ -94,7 +107,7 @@ export class AssetImporter {
         result.failures.push({ path: input, message: error instanceof Error ? error.message : String(error) })
       }
     }
-    if (result.imported.length) this.onImported?.(result.imported.map((asset) => asset.id))
+    if (result.imported.length) this.onImported?.(result.imported.map((asset) => asset.id), { skipAutoAiAnalyze: options.skipAutoAiAnalyze })
     return result
   }
 

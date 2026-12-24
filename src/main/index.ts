@@ -1,3 +1,5 @@
+import { StructuredEngineRegistry } from './services/ai/engines/StructuredEngineRegistry'
+import { HuntService } from './services/hunt/HuntService'
 import { app, BrowserWindow, Menu, net, protocol, session } from 'electron'
 import { existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
@@ -77,6 +79,8 @@ let codexManager: CodexAppServerManager | null = null
 let visualEmbedding: VisualEmbeddingService | null = null
 let localSemanticSearch: LocalSemanticSearchService | null = null
 let webCollectorBridge: WebCollectorBridge | null = null
+let huntCleanupTimer: ReturnType<typeof setTimeout> | undefined
+let huntService: HuntService | null = null
 let webCollectorNativeBridge: WebCollectorNativeBridge | null = null
 
 const customUserDataPath = process.env.MUSE_USER_DATA_PATH?.trim()
@@ -173,6 +177,8 @@ app.whenReady().then(async () => {
   library = ensureLibrary(libraryRoot)
   const canonicalLibraryRoot = await realpath(library.root)
   const originalsRoot = library.originals
+  const huntStagingRoot = join(library.cache, 'hunt-staging')
+  const canonicalHuntRoot = join(canonicalLibraryRoot, 'cache', 'hunt-staging')
   database = new DatabaseService(library.database)
   const relocatedAssets = relocateManagedPaths(database.db, library.root)
   if (relocatedAssets) logger.info('Relocated managed Library paths', { root: library.root, assets: relocatedAssets })
@@ -202,7 +208,8 @@ app.whenReady().then(async () => {
     if (affectsDuplicateScan(kind)) duplicates.invalidate()
     BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.libraryChanged, { kind, assetIds }))
   }
-  const ai = new AIAnalysisService(new AIAnalysisRepository(database.db), assets, settings, new AICredentialStore(app.getPath('userData')), codexManager, join(app.getPath('userData'), 'codex-batch-workspaces'), (assetId) => emitLibraryChange('ai:updated', [assetId]))
+  const engines = new StructuredEngineRegistry(database.db, codexManager, isE2eMode)
+  const ai = new AIAnalysisService(new AIAnalysisRepository(database.db), assets, settings, new AICredentialStore(app.getPath('userData')), codexManager, join(app.getPath('userData'), 'codex-batch-workspaces'), (assetId) => emitLibraryChange('ai:updated', [assetId]), engines)
   const embeddingRepository = new EmbeddingRepository(database.db, {
     providerId: BUILTIN_EMBEDDING_MODEL.providerId, modelId: BUILTIN_EMBEDDING_MODEL.modelId,
     modelVersion: BUILTIN_EMBEDDING_MODEL.modelVersion, dimension: BUILTIN_EMBEDDING_MODEL.dimension
@@ -218,16 +225,6 @@ app.whenReady().then(async () => {
   const agentRepository = new MuseAgentRepository(database.db)
   const agentContext = new MuseAgentContextService()
   const agentApproval = new MuseAgentApprovalService()
-  let agent!: MuseAgentService
-  const agentRegistry = new MuseToolRegistry({
-    assets, folders, tags, smartCollections, search, visualSimilarity: visualEmbedding, duplicates,
-    context: agentContext, approval: agentApproval, repository: agentRepository,
-    emitAction: (action) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.desktopAction, action)),
-    emitLibraryChange,
-    emitActivity: (context, toolName, label, active) => agent.emitActivity(context, toolName, label, active)
-  })
-  const agentBridge = new CodexToolBridge(codexManager, agentRegistry)
-  agent = new MuseAgentService(agentRepository, codexManager, agentBridge, agentApproval, agentContext, join(app.getPath('userData'), 'muse-agent-workspace'))
   visualEmbedding.onStatus((status) => { if (status.modelState === 'ready' && status.queued === 0 && status.generating === 0) duplicates.invalidate() })
   ai.queue.onStatus((status) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.ai.queueChanged, status)))
   // Only the extractor's isolated session can request an original before its ID is committed.
@@ -242,15 +239,23 @@ app.whenReady().then(async () => {
       })
     }
     const path = pendingVideos.get(request.url)
-    const canonicalPath = path && isWithin(originalsRoot, path) ? await realpath(path).catch(() => null) : null
+    const staged = path && isWithin(huntStagingRoot, path)
+    const canonicalPath = path && (isWithin(originalsRoot, path) || staged) ? await realpath(path).catch(() => null) : null
+    if (staged && (!canonicalPath || !isWithin(canonicalHuntRoot, canonicalPath))) return new Response('Media unavailable', { status: 404 })
     if (!canonicalPath || !isWithin(canonicalLibraryRoot, canonicalPath)) return new Response('Media unavailable', { status: 404 })
     return streamMediaResponse(canonicalPath, request)
   })
   const posterUrl = (path: string): string => `muse://local/import-video/${encodeURIComponent(basename(path))}`
   const extractor = createElectronVideoExtractor(posterUrl)
   videoExtractor = extractor
-  const importer = new AssetImporter(library, assets, (assetIds) => {
-    ai.autoAnalyze(assetIds)
+  const extractVideo = async (path: string) => {
+    const url = posterUrl(path)
+    pendingVideos.set(url, path)
+    try { return await extractor(path) }
+    finally { pendingVideos.delete(url) }
+  }
+  const importer = new AssetImporter(library, assets, (assetIds, options) => {
+    if (!options?.skipAutoAiAnalyze) ai.autoAnalyze(assetIds)
     // Keep local inference outside the import transaction and never allow a
     // background model failure to become an unhandled rejection in Electron
     // Main. Sequential work also keeps CPU and memory pressure predictable.
@@ -263,12 +268,41 @@ app.whenReady().then(async () => {
       }
       duplicates.invalidate()
     })()
-  }, async (path) => {
-    const url = posterUrl(path)
-    pendingVideos.set(url, path)
-    try { return await extractor(path) }
-    finally { pendingVideos.delete(url) }
+  }, extractVideo)
+  const fixtureOrigin = isE2eMode ? process.env.MUSE_E2E_HUNT_ORIGIN : undefined
+  const hunt = new HuntService({
+    engines,
+    offline: isE2eMode,
+    db: database.db, library, assets, importer, extractVideo,
+    // Offline E2E must never call the user's account, request a model or spend a turn.
+    codex: isE2eMode ? {
+      scheduler: codexManager.scheduler,
+      listModels: async () => [],
+      runBatchTurn: async () => { throw new Error('E2E 不启用在线识别') },
+      runStructuredTextTurn: async () => { throw new Error('E2E 不启用在线规划') }
+    } : codexManager,
+    // Restrict the offline E2E process to the two fixtures on its random loopback port.
+    validateUrl: fixtureOrigin ? async url => {
+      if (url.origin !== fixtureOrigin || url.protocol !== 'http:' || url.hostname !== '127.0.0.1' ||
+          !url.port || url.username || url.password || !['/frame.png','/clip.webm'].includes(url.pathname)) {
+        throw new Error('仅允许本次测试的本地夹具')
+      }
+    } : undefined,
+    emit: event => BrowserWindow.getAllWindows().forEach(window => window.webContents.send(IPC.hunt.event, event)),
+    onImported: id => emitLibraryChange('asset:created', [id])
   })
+  let agent!: MuseAgentService
+  const agentRegistry = new MuseToolRegistry({
+    hunt, assets, folders, tags, smartCollections, search, visualSimilarity: visualEmbedding, duplicates,
+    context: agentContext, approval: agentApproval, repository: agentRepository,
+    emitAction: (action) => BrowserWindow.getAllWindows().forEach((window) => window.webContents.send(IPC.app.desktopAction, action)),
+    emitLibraryChange,
+    emitActivity: (context, toolName, label, active) => agent.emitActivity(context, toolName, label, active)
+  })
+  const agentBridge = new CodexToolBridge(codexManager, agentRegistry)
+  agent = new MuseAgentService(agentRepository, codexManager, agentBridge, agentApproval, agentContext, join(app.getPath('userData'), 'muse-agent-workspace'))
+  huntService = hunt
+  await hunt.detectMissingCache()
   const assetSources = new AssetSourceRepository(database.db)
   const webCollectorRepository = new WebCollectorRepository(database.db)
   const webCollectorPairing = new WebCollectorPairingService(webCollectorRepository)
@@ -284,13 +318,28 @@ app.whenReady().then(async () => {
     }
   )
   webCollectorBridge = new WebCollectorBridge(webCollectorRepository, webCollectorPairing, webCollector)
-  webCollectorNativeBridge = new WebCollectorNativeBridge(webCollectorRepository, webCollector)
+  webCollectorNativeBridge = new WebCollectorNativeBridge(webCollectorRepository, webCollector, hunt)
   const localColors = new LocalColorAnalysisService(assets, (assetId) => emitLibraryChange('ai:updated', [assetId]))
 
   protocol.handle('muse', async (request) => {
     try {
       const url = new URL(request.url)
       const [, kind, encodedId, ...extra] = url.pathname.split('/')
+      if (url.host === 'local' && (kind === 'hunt-preview' || kind === 'hunt-media') && encodedId && !extra.length) {
+        if (request.method !== 'GET') return new Response('Read only', { status: 405 })
+        const itemId = idSchema.parse(decodeURIComponent(encodedId))
+        const path = kind === 'hunt-media' ? await hunt.mediaPath(itemId) : await hunt.previewPath(itemId)
+        const canonical = path && isWithin(huntStagingRoot, path) ? await realpath(path).catch(() => null) : null
+        if (!canonical || !isWithin(canonicalHuntRoot, canonical)) return new Response('Media unavailable', { status: 404 })
+        if (kind === 'hunt-media') {
+          if (!/\.(mp4|mov|webm)$/i.test(canonical)) return new Response('Media unavailable', { status: 404 })
+          return await streamMediaResponse(canonical, request)
+        }
+        if (!canonical.endsWith('.preview.jpg')) {
+          return new Response('Media unavailable', { status: 404 })
+        }
+        return net.fetch(pathToFileURL(canonical).toString())
+      }
       if (url.host !== 'local' || (kind !== 'preview' && kind !== 'thumbnail') || !encodedId || extra.length) {
         return new Response('Bad request', { status: 400 })
       }
@@ -308,7 +357,7 @@ app.whenReady().then(async () => {
     }
   })
 
-  registerIpc({ assets, assetExport, pinWindows, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation, libraryHealth })
+  registerIpc({ hunt, assets, assetExport, pinWindows, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation, libraryHealth })
   ai.queue.start()
   localColors.startBackfill()
   if (!isE2eMode) {
@@ -318,6 +367,9 @@ app.whenReady().then(async () => {
   const stateService = new WindowStateService(join(app.getPath('userData'), 'window-state.json'))
   createWindow(stateService)
   if (!isE2eMode) {
+    huntCleanupTimer = setTimeout(() => {
+      void hunt.cleanupExpiredCache().catch((error) => logger.warn('Hunt cache cleanup failed', serializeError(error)))
+    }, 15_000)
     await webCollectorBridge.start()
     await webCollectorNativeBridge.start()
     void registerNativeMessagingHost().catch((error) => logger.warn('Native Messaging host registration failed', serializeError(error)))
@@ -331,6 +383,8 @@ app.whenReady().then(async () => {
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit() })
 app.on('before-quit', () => {
+  clearTimeout(huntCleanupTimer)
+  huntService?.dispose()
   videoExtractor?.dispose()
   pinWindows?.closeAll()
   database?.close()

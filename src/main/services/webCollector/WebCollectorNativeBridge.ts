@@ -1,8 +1,9 @@
+import type { HuntService } from '../hunt/HuntService'
 import { createServer, type Server, type Socket } from 'node:net'
 import { z } from 'zod'
 import type { WebCollectorRepository } from '../../database/repositories/WebCollectorRepository'
 import { logger, serializeError } from '../../logger'
-import { webCollectEnvelopeSchema } from './WebCollectorProtocol'
+import { webCollectEnvelopeSchema, submitGroupEnvelopeSchema } from './WebCollectorProtocol'
 import type { WebCollectorService } from './WebCollectorService'
 
 function nativePipeName(): string {
@@ -14,12 +15,14 @@ const requestSchema = z.object({
   extensionId: z.literal('pammmlffogkfhnapajdjgelkkcpiijll')
 }).and(z.union([
   z.object({ type: z.literal('status') }),
-  webCollectEnvelopeSchema
+  webCollectEnvelopeSchema,
+  submitGroupEnvelopeSchema
 ]))
 
 export class WebCollectorNativeBridge {
   private server: Server | null = null
-  constructor(private readonly repository: WebCollectorRepository, private readonly collector: WebCollectorService) {}
+  constructor(private readonly repository: WebCollectorRepository, private readonly collector: WebCollectorService,
+    private readonly hunt?: Pick<HuntService,'submitExtensionGroup'>) {}
 
   async start(): Promise<void> {
     if (this.server) return
@@ -45,6 +48,7 @@ export class WebCollectorNativeBridge {
       chunks.push(chunk)
       const data = Buffer.concat(chunks)
       if (expected === null && data.length >= 4) expected = data.readUInt32LE(0)
+      if (expected !== null && expected > 1024 * 1024) { socket.destroy(); return }
       if (expected === null || data.length < expected + 4) return
       void this.handleMessage(data.subarray(4, expected + 4)).then((result) => { socket.end(frame(result)) }, (error) => {
         logger.warn('Web Collector native request failed', { error: serializeError(error) })
@@ -54,9 +58,13 @@ export class WebCollectorNativeBridge {
     socket.once('timeout', () => socket.destroy())
   }
 
-  private async handleMessage(data: Buffer): Promise<unknown> {
+  async handleMessage(data: Buffer): Promise<unknown> {
     const request = requestSchema.parse(JSON.parse(data.toString('utf8')))
-    if (request.type === 'status') return { protocolVersion: 1, available: true, paired: true }
+    if (request.type === 'status') return { protocolVersion: this.hunt ? 2 : 1, available: true, paired: true }
+    if (request.type === 'submit_group') {
+      if (!this.hunt) return { status: 'unsupported_version' }
+      return this.hunt.submitExtensionGroup(request.requestId, request.payload)
+    }
     const existing = this.repository.getRequest(request.requestId, request.extensionId)
     if (existing) return existing
     if (!this.repository.beginRequest(request.requestId, request.extensionId)) return { requestId: request.requestId, status: 'invalid_request' }

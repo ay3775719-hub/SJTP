@@ -103,10 +103,10 @@ export class AIAnalysisRepository {
         WHERE asset_id IN (${invalidJobs})`).run(now)
       this.db.prepare("UPDATE ai_analysis_jobs SET state='queued',started_at=NULL,error_message='Muse closed before analysis completed' WHERE state='analyzing'").run()
       this.db.prepare("UPDATE asset_ai_analysis SET status='queued',updated_at=?,error_message=NULL WHERE status='analyzing'").run(now)
-      const codexPending = this.db.prepare(`SELECT 1 FROM ai_analysis_jobs j
+      const cloudPending = this.db.prepare(`SELECT j.provider_id FROM ai_analysis_jobs j
         INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL
-        WHERE j.provider_id='codex-chatgpt' AND j.state='queued' LIMIT 1`).get()
-      if (codexPending) this.db.prepare("UPDATE ai_queue_runtime_state SET paused=1,pause_reason='restart_checkpoint',provider_id='codex-chatgpt',updated_at=? WHERE id=1").run(now)
+        WHERE j.provider_id IN ('codex-chatgpt','doubao-cli','workbuddy-cli') AND j.state='queued' ORDER BY j.requested_at LIMIT 1`).get()
+      if (cloudPending) this.db.prepare("UPDATE ai_queue_runtime_state SET paused=1,pause_reason='restart_checkpoint',provider_id=?,updated_at=? WHERE id=1 AND paused=0").run(cloudPending.provider_id!, now)
       else if (!this.db.prepare(`SELECT 1 FROM ai_analysis_jobs j
         INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL
         WHERE j.state='queued' LIMIT 1`).get()) this.saveQueuePause(false, null)
@@ -124,43 +124,45 @@ export class AIAnalysisRepository {
   }
 
   complete(assetId: string, provider: string, model: string, result: NormalizedAIAnalysis, promptVersion: string | null = null): void {
+    runTransaction(this.db, () => this.completeInTransaction(assetId, provider, model, result, promptVersion))
+  }
+
+  completeInTransaction(assetId: string, provider: string, model: string, result: NormalizedAIAnalysis, promptVersion: string | null = null): void {
     const now = new Date().toISOString()
-    runTransaction(this.db, () => {
-      const removed = new Set((this.db.prepare("SELECT type, normalized_value FROM asset_ai_overrides WHERE asset_id=? AND action='manual_removed'").all(assetId) as unknown as Array<{ type: string; normalized_value: string }>).map((row) => `${row.type}:${row.normalized_value}`))
-      this.db.prepare("DELETE FROM asset_ai_terms WHERE asset_id=? AND source IN ('ai','system')").run(assetId)
-      const insertTerm = this.db.prepare(`INSERT INTO asset_ai_terms (id,asset_id,type,value,normalized_value,confidence,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
-      result.terms.filter((term) => !removed.has(`${term.type}:${term.normalizedValue}`)).forEach((term) => insertTerm.run(term.id, assetId, term.type, term.value, term.normalizedValue, term.confidence, term.source, now, now))
-      this.db.prepare(`
-        INSERT INTO asset_ai_analysis (
-          asset_id,status,provider,model,schema_version,primary_category,primary_category_label,primary_category_confidence,
-          secondary_category,secondary_category_label,secondary_category_confidence,tertiary_category,tertiary_category_label,
-          tertiary_category_confidence,description,overall_confidence,analyzed_at,updated_at,error_message,retry_count,prompt_version,
-          result_version,primary_object,primary_object_label,primary_object_confidence,primary_scene,primary_scene_label,primary_scene_confidence,
-          primary_style,primary_style_label,primary_style_confidence
-        ) VALUES (@assetId,'completed',@provider,@model,1,@primary,@primaryLabel,@primaryConfidence,@secondary,@secondaryLabel,
-          @secondaryConfidence,@tertiary,@tertiaryLabel,@tertiaryConfidence,@description,@overallConfidence,@now,@now,NULL,0,@promptVersion,
-          2,@primaryObject,@primaryObjectLabel,@primaryObjectConfidence,@primaryScene,@primarySceneLabel,@primarySceneConfidence,
-          @primaryStyle,@primaryStyleLabel,@primaryStyleConfidence)
-        ON CONFLICT(asset_id) DO UPDATE SET status='completed',provider=excluded.provider,model=excluded.model,schema_version=excluded.schema_version,
-          primary_category=excluded.primary_category,primary_category_label=excluded.primary_category_label,primary_category_confidence=excluded.primary_category_confidence,
-          secondary_category=excluded.secondary_category,secondary_category_label=excluded.secondary_category_label,secondary_category_confidence=excluded.secondary_category_confidence,
-          tertiary_category=excluded.tertiary_category,tertiary_category_label=excluded.tertiary_category_label,tertiary_category_confidence=excluded.tertiary_category_confidence,
-          description=excluded.description,overall_confidence=excluded.overall_confidence,analyzed_at=excluded.analyzed_at,updated_at=excluded.updated_at,error_message=NULL,retry_count=0,prompt_version=excluded.prompt_version,
-          result_version=2,primary_object=excluded.primary_object,primary_object_label=excluded.primary_object_label,primary_object_confidence=excluded.primary_object_confidence,
-          primary_scene=excluded.primary_scene,primary_scene_label=excluded.primary_scene_label,primary_scene_confidence=excluded.primary_scene_confidence,
-          primary_style=excluded.primary_style,primary_style_label=excluded.primary_style_label,primary_style_confidence=excluded.primary_style_confidence
-      `).run({ assetId, provider, model, primary: result.category.primary?.normalizedValue ?? null, primaryLabel: result.category.primary?.value ?? null,
-        primaryConfidence: result.category.primary?.confidence ?? null, secondary: result.category.secondary?.normalizedValue ?? null,
-        secondaryLabel: result.category.secondary?.value ?? null, secondaryConfidence: result.category.secondary?.confidence ?? null,
-        tertiary: result.category.tertiary?.normalizedValue ?? null, tertiaryLabel: result.category.tertiary?.value ?? null,
-        tertiaryConfidence: result.category.tertiary?.confidence ?? null, description: result.description,
-        overallConfidence: result.overallConfidence, promptVersion,
-        primaryObject: result.primaryObject.normalizedValue, primaryObjectLabel: result.primaryObject.value, primaryObjectConfidence: result.primaryObject.confidence,
-        primaryScene: result.primaryScene.normalizedValue, primarySceneLabel: result.primaryScene.value, primarySceneConfidence: result.primaryScene.confidence,
-        primaryStyle: result.primaryStyle.normalizedValue, primaryStyleLabel: result.primaryStyle.value, primaryStyleConfidence: result.primaryStyle.confidence, now })
-      this.db.prepare("UPDATE ai_analysis_jobs SET state='completed',finished_at=?,error_message=NULL WHERE asset_id=?").run(now, assetId)
-      this.db.prepare('UPDATE assets_fts SET description=? WHERE asset_id=?').run(result.description, assetId)
-    })
+    const removed = new Set((this.db.prepare("SELECT type, normalized_value FROM asset_ai_overrides WHERE asset_id=? AND action='manual_removed'").all(assetId) as unknown as Array<{ type: string; normalized_value: string }>).map((row) => `${row.type}:${row.normalized_value}`))
+    this.db.prepare("DELETE FROM asset_ai_terms WHERE asset_id=? AND source IN ('ai','system')").run(assetId)
+    const insertTerm = this.db.prepare(`INSERT INTO asset_ai_terms (id,asset_id,type,value,normalized_value,confidence,source,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?)`)
+    result.terms.filter((term) => !removed.has(`${term.type}:${term.normalizedValue}`)).forEach((term) => insertTerm.run(term.id, assetId, term.type, term.value, term.normalizedValue, term.confidence, term.source, now, now))
+    this.db.prepare(`
+      INSERT INTO asset_ai_analysis (
+        asset_id,status,provider,model,schema_version,primary_category,primary_category_label,primary_category_confidence,
+        secondary_category,secondary_category_label,secondary_category_confidence,tertiary_category,tertiary_category_label,
+        tertiary_category_confidence,description,overall_confidence,analyzed_at,updated_at,error_message,retry_count,prompt_version,
+        result_version,primary_object,primary_object_label,primary_object_confidence,primary_scene,primary_scene_label,primary_scene_confidence,
+        primary_style,primary_style_label,primary_style_confidence
+      ) VALUES (@assetId,'completed',@provider,@model,1,@primary,@primaryLabel,@primaryConfidence,@secondary,@secondaryLabel,
+        @secondaryConfidence,@tertiary,@tertiaryLabel,@tertiaryConfidence,@description,@overallConfidence,@now,@now,NULL,0,@promptVersion,
+        2,@primaryObject,@primaryObjectLabel,@primaryObjectConfidence,@primaryScene,@primarySceneLabel,@primarySceneConfidence,
+        @primaryStyle,@primaryStyleLabel,@primaryStyleConfidence)
+      ON CONFLICT(asset_id) DO UPDATE SET status='completed',provider=excluded.provider,model=excluded.model,schema_version=excluded.schema_version,
+        primary_category=excluded.primary_category,primary_category_label=excluded.primary_category_label,primary_category_confidence=excluded.primary_category_confidence,
+        secondary_category=excluded.secondary_category,secondary_category_label=excluded.secondary_category_label,secondary_category_confidence=excluded.secondary_category_confidence,
+        tertiary_category=excluded.tertiary_category,tertiary_category_label=excluded.tertiary_category_label,tertiary_category_confidence=excluded.tertiary_category_confidence,
+        description=excluded.description,overall_confidence=excluded.overall_confidence,analyzed_at=excluded.analyzed_at,updated_at=excluded.updated_at,error_message=NULL,retry_count=0,prompt_version=excluded.prompt_version,
+        result_version=2,primary_object=excluded.primary_object,primary_object_label=excluded.primary_object_label,primary_object_confidence=excluded.primary_object_confidence,
+        primary_scene=excluded.primary_scene,primary_scene_label=excluded.primary_scene_label,primary_scene_confidence=excluded.primary_scene_confidence,
+        primary_style=excluded.primary_style,primary_style_label=excluded.primary_style_label,primary_style_confidence=excluded.primary_style_confidence
+    `).run({ assetId, provider, model, primary: result.category.primary?.normalizedValue ?? null, primaryLabel: result.category.primary?.value ?? null,
+      primaryConfidence: result.category.primary?.confidence ?? null, secondary: result.category.secondary?.normalizedValue ?? null,
+      secondaryLabel: result.category.secondary?.value ?? null, secondaryConfidence: result.category.secondary?.confidence ?? null,
+      tertiary: result.category.tertiary?.normalizedValue ?? null, tertiaryLabel: result.category.tertiary?.value ?? null,
+      tertiaryConfidence: result.category.tertiary?.confidence ?? null, description: result.description,
+      overallConfidence: result.overallConfidence, promptVersion,
+      primaryObject: result.primaryObject.normalizedValue, primaryObjectLabel: result.primaryObject.value, primaryObjectConfidence: result.primaryObject.confidence,
+      primaryScene: result.primaryScene.normalizedValue, primarySceneLabel: result.primaryScene.value, primarySceneConfidence: result.primaryScene.confidence,
+      primaryStyle: result.primaryStyle.normalizedValue, primaryStyleLabel: result.primaryStyle.value, primaryStyleConfidence: result.primaryStyle.confidence, now })
+    this.db.prepare("UPDATE ai_analysis_jobs SET state='completed',finished_at=?,error_message=NULL WHERE asset_id=?").run(now, assetId)
+    this.db.prepare('UPDATE assets_fts SET description=? WHERE asset_id=?').run(result.description, assetId)
   }
 
   fail(assetId: string, message: string, retryable: boolean): number {
@@ -223,7 +225,8 @@ export class AIAnalysisRepository {
   queueStatus(paused: boolean, pauseReason: AIQueueStatus['pauseReason'] = null): AIQueueStatus {
     const liveJobs = 'FROM ai_analysis_jobs j INNER JOIN assets a ON a.id = j.asset_id AND a.deleted_at IS NULL'
     const batch = this.db.prepare(`SELECT j.batch_id ${liveJobs} WHERE j.batch_id IS NOT NULL
-      ORDER BY CASE WHEN j.state IN ('queued','analyzing') THEN 0 ELSE 1 END, j.requested_at DESC LIMIT 1`).get() as unknown as { batch_id: string } | undefined
+      ORDER BY CASE j.state WHEN 'analyzing' THEN 0 WHEN 'queued' THEN 1 ELSE 2 END,
+        CASE WHEN j.state='queued' THEN j.requested_at END, j.requested_at DESC LIMIT 1`).get() as unknown as { batch_id: string } | undefined
     const rows = (batch
       ? this.db.prepare(`SELECT j.state,COUNT(*) count ${liveJobs} WHERE j.batch_id=? GROUP BY j.state`).all(batch.batch_id)
       : this.db.prepare(`SELECT j.state,COUNT(*) count ${liveJobs} GROUP BY j.state`).all()) as unknown as Array<{ state: string; count: number }>

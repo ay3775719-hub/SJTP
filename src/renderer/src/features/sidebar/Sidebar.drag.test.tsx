@@ -13,7 +13,7 @@ vi.mock('../../api/client', () => ({ museApi: { folders } }))
 
 const bootstrap: BootstrapPayload = {
   appVersion: 'test', libraryName: 'Library', libraryPath: 'library', platform: 'win32',
-  stats: { total: 2, unclassified: 2, recentlyAdded: 0, recentlyOpened: 0, favorites: 0, trash: 0 },
+  stats: { total: 2, unclassified: 2, recentlyAdded: 0, videos: 0, recentlyOpened: 0, favorites: 0, trash: 0 },
   folders: [{ id: 'target', name: 'Target folder', parentId: null, assetCount: 0, createdAt: '' }],
   tags: [], smartCollections: [],
   preferences: { sidebarWidth: 243, inspectorWidth: 402, galleryZoom: 0.48, galleryView: 'masonry' }

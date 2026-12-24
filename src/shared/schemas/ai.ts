@@ -14,7 +14,7 @@ export const aiAnalysisResultSchema = z.object({
 
 export type RawAIAnalysisResult = z.infer<typeof aiAnalysisResultSchema>
 
-export const aiProviderIdSchema = z.enum(['codex-chatgpt','ollama','lmstudio','openai','gemini','anthropic','openai-compatible'])
+export const aiProviderIdSchema = z.enum(['codex-chatgpt','doubao-cli','workbuddy-cli','ollama','lmstudio','openai','gemini','anthropic','openai-compatible'])
 export const aiRunModeSchema = z.enum(['local-only','cloud-only','manual'])
 const providerConfigSchema = z.object({
   baseUrl: z.string().trim().max(500),
@@ -27,13 +27,13 @@ export const aiSettingsPatchSchema = z.object({
   autoAnalyzeOnImport: z.boolean().optional(),
   runMode: aiRunModeSchema.optional(),
   providerId: aiProviderIdSchema.optional(),
-  providerConfigs: z.record(aiProviderIdSchema, providerConfigSchema).optional(),
+  providerConfigs: z.partialRecord(aiProviderIdSchema, providerConfigSchema).optional(),
   concurrency: z.number().int().min(1).max(5).optional(),
   cloudPrivacyAccepted: z.boolean().optional()
 }).strict()
 
 export const aiProviderRequestSchema = z.object({ providerId: aiProviderIdSchema }).strict()
-export const aiProviderSecretSchema = z.object({ providerId: aiProviderIdSchema, secret: z.string().max(1000) }).strict()
+export const aiProviderSecretSchema = z.object({ providerId: aiProviderIdSchema.exclude(['doubao-cli','workbuddy-cli']), secret: z.string().max(1000) }).strict()
 
 export const aiAnalyzeAssetsSchema = z.object({
   assetIds: z.array(z.string().min(1).max(128)).min(1).max(5000),

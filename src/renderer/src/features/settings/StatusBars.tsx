@@ -4,12 +4,28 @@ import { useAIStore } from '../../stores/useAIStore'
 import { showNotice } from '../../stores/useNoticeStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 
-const PAUSE_REASON: Record<NonNullable<AIQueueStatus['pauseReason']>, string> = {
+export const PAUSE_REASON: Record<NonNullable<AIQueueStatus['pauseReason']>, string> = {
   manual: '已手动暂停',
   restart_checkpoint: '重启后已自动暂停',
   usage_limit: '达到额度限制',
   auth_required: '需要登录',
-  service_unavailable: 'Codex 服务暂时不可用'
+  service_unavailable: 'AI 服务暂时不可用',
+  engine_login: '当前账号需要重新登录',
+  engine_missing: '未安装对应 CLI，请安装后继续',
+  engine_quota: '当前账号额度已用完，额度恢复后可继续',
+  engine_rate_limit: '触发短时限流，请稍后继续',
+  engine_permission: '引擎请求了不允许的权限，请检查配置',
+  engine_vision: '当前模型不支持图片，请更换模型后重新加入队列',
+  engine_timeout: 'AI 请求超时，请稍后继续',
+  engine_unavailable: '引擎不可用，请检查 CLI 和模型设置',
+  local_only: '当前仅允许本地推理，请允许云端服务后继续'
+}
+
+export function queueEngineName(id: AIQueueStatus['providerId']) {
+  if (id === 'codex-chatgpt') return 'Codex AI'
+  if (id === 'doubao-cli') return '豆包 AI'
+  if (id === 'workbuddy-cli') return 'WorkBuddy AI'
+  return 'AI 分析'
 }
 
 export function AIQueueStatusBar(): React.JSX.Element | null {
@@ -20,7 +36,7 @@ export function AIQueueStatusBar(): React.JSX.Element | null {
   const clearQueue = useAIStore((state) => state.clearQueue)
   const active = queue.queued + queue.analyzing
   if (!active && !queue.failed) return null
-  const label = queue.providerId === 'codex-chatgpt' ? 'Codex AI' : 'AI 分析'
+  const label = queueEngineName(queue.providerId)
   const title = queue.paused ? `${PAUSE_REASON[queue.pauseReason ?? 'manual']}，点击打开设置` : '点击打开 AI 设置'
 
   const handleClear = async (): Promise<void> => {

@@ -1,3 +1,4 @@
+import type { HuntEvent } from '@shared/types/domain'
 import { contextBridge, ipcRenderer, webUtils } from 'electron'
 import { IPC } from '@shared/constants/ipc'
 import type { AIQueueStatus, AssetQuery, DesktopAction, DuplicateScanStatus, LibraryChangeEvent, MuseAgentEvent, VisualIndexStatus, WebCollectorPairingRequest } from '@shared/types/domain'
@@ -69,6 +70,38 @@ const api: MuseAPI = {
     markOpened: (id) => ipcRenderer.invoke(IPC.assets.markOpened, id),
     showContextMenu: (assetId, selectedAssetIds) => ipcRenderer.invoke(IPC.assets.showContextMenu, { assetId, selectedAssetIds }),
     sources: (assetId) => ipcRenderer.invoke(IPC.assets.sources, assetId)
+  },
+  hunt: {
+    planPrompt: (input) => ipcRenderer.invoke(IPC.hunt.planPrompt, input),
+    createAndStart: (input) => ipcRenderer.invoke(IPC.hunt.createAndStart, input),
+    listTasks: () => ipcRenderer.invoke(IPC.hunt.listTasks),
+    getTaskDetail: (taskId) => ipcRenderer.invoke(IPC.hunt.getTaskDetail, taskId),
+    pauseTask: (taskId) => ipcRenderer.invoke(IPC.hunt.pauseTask, taskId),
+    resumeTask: (taskId) => ipcRenderer.invoke(IPC.hunt.resumeTask, taskId),
+    stopTask: (taskId) => ipcRenderer.invoke(IPC.hunt.stopTask, taskId),
+    archiveTask: (taskId) => ipcRenderer.invoke(IPC.hunt.archiveTask, taskId),
+    deleteTask: (taskId) => ipcRenderer.invoke(IPC.hunt.deleteTask, taskId),
+    updateTaskConfig: (taskId, patch) => ipcRenderer.invoke(IPC.hunt.updateTaskConfig, { taskId, patch }),
+    rescueItems: (itemIds) => ipcRenderer.invoke(IPC.hunt.rescueItems, itemIds),
+    rejectItems: (itemIds) => ipcRenderer.invoke(IPC.hunt.rejectItems, itemIds),
+    assignTaskFolder: (taskId, folderId) => ipcRenderer.invoke(IPC.hunt.assignTaskFolder, { taskId, folderId }),
+    continueMoreGroups: taskId => ipcRenderer.invoke(IPC.hunt.continueMoreGroups, taskId),
+    trashTaskAssets: (taskId, assetIds) => ipcRenderer.invoke(IPC.hunt.trashTaskAssets, { taskId, assetIds }),
+    approveGroup: (groupId) => ipcRenderer.invoke(IPC.hunt.approveGroup, groupId),
+    cleanupExpiredCache: () => ipcRenderer.invoke(IPC.hunt.cleanupExpiredCache),
+    getBrainConfig: () => ipcRenderer.invoke(IPC.hunt.getBrainConfig),
+    setCollectorConfig: collector => ipcRenderer.invoke(IPC.hunt.setCollectorConfig, collector),
+    refreshCollectors: () => ipcRenderer.invoke(IPC.hunt.refreshCollectors),
+    setBrainConfig: input => ipcRenderer.invoke(IPC.hunt.setBrainConfig,input),
+    listEngineModels: input => ipcRenderer.invoke(IPC.hunt.listEngineModels,input),
+    testEngineVision: input => ipcRenderer.invoke(IPC.hunt.testEngineVision,input),
+    getCapabilities: () => ipcRenderer.invoke(IPC.hunt.getCapabilities),
+    submitExtensionGroup: (requestId, payload) => ipcRenderer.invoke(IPC.hunt.submitExtensionGroup, { requestId, payload }),
+    onEvent: (listener) => {
+      const handler = (_event: Electron.IpcRendererEvent, value: HuntEvent) => listener(value)
+      ipcRenderer.on(IPC.hunt.event, handler)
+      return () => { ipcRenderer.removeListener(IPC.hunt.event, handler) }
+    }
   },
   webCollector: {
     status: () => ipcRenderer.invoke(IPC.webCollector.status),

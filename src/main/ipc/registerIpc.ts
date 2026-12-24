@@ -1,3 +1,5 @@
+import type { HuntService } from '../services/hunt/HuntService'
+import { collectorIdSchema, engineSelectionSchema, engineListSchema, huntInputSchema, huntStartSchema, huntUpdateSchema, huntItemIds, huntGroupSchema } from '@shared/schemas/hunt'
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import { z } from 'zod'
@@ -60,6 +62,7 @@ interface IpcDependencies {
   duplicates: DuplicateDetectionService
   agent: MuseAgentService
   assetSources: AssetSourceRepository
+  hunt: HuntService
   webCollector: WebCollectorBridge
   webCollectorPairing: WebCollectorPairingService
   libraryTransfer: LibraryTransferService
@@ -103,6 +106,43 @@ export function registerIpc(dependencies: IpcDependencies): void {
       }
     })
   }
+  handle(IPC.hunt.planPrompt, huntInputSchema, (input) => dependencies.hunt.planPrompt(input))
+  handle(IPC.hunt.createAndStart, huntStartSchema, (input) => dependencies.hunt.createAndStart(input))
+  handle(IPC.hunt.listTasks, z.undefined(), () => dependencies.hunt.listTasks())
+  handle(IPC.hunt.getTaskDetail, idSchema, (taskId) => dependencies.hunt.getTaskDetail(taskId))
+  handle(IPC.hunt.pauseTask, idSchema, (taskId) => dependencies.hunt.pauseTask(taskId))
+  handle(IPC.hunt.resumeTask, idSchema, (taskId) => dependencies.hunt.resumeTask(taskId))
+  handle(IPC.hunt.stopTask, idSchema, (taskId) => dependencies.hunt.stopTask(taskId))
+  handle(IPC.hunt.archiveTask, idSchema, (taskId) => dependencies.hunt.archiveTask(taskId))
+  handle(IPC.hunt.deleteTask, idSchema, (taskId) => dependencies.hunt.deleteTask(taskId))
+  handle(IPC.hunt.updateTaskConfig, huntUpdateSchema, ({ taskId, patch }) => dependencies.hunt.updateTaskConfig(taskId, patch))
+  handle(IPC.hunt.rescueItems, huntItemIds, (itemIds) => dependencies.hunt.rescueItems(itemIds))
+  handle(IPC.hunt.rejectItems, huntItemIds, (itemIds) => dependencies.hunt.rejectItems(itemIds))
+  handle(IPC.hunt.assignTaskFolder, z.strictObject({ taskId: idSchema, folderId: idSchema }), ({ taskId, folderId }) => {
+    const count = dependencies.hunt.assignTaskFolder(taskId, folderId)
+    if (count) emitChange('asset:updated', dependencies.hunt.getTaskDetail(taskId).activeAssetIds)
+    return count
+  })
+  handle(IPC.hunt.continueMoreGroups, idSchema, taskId => dependencies.hunt.continueMoreGroups(taskId))
+  handle(IPC.hunt.trashTaskAssets, z.strictObject({ taskId: idSchema, assetIds: huntItemIds }), ({ taskId, assetIds }) => {
+    const count = dependencies.hunt.trashTaskAssets(taskId, assetIds)
+    if (count) {
+      dependencies.ai.queue.cancel(assetIds)
+      emitChange('asset:deleted', assetIds)
+    }
+    return count
+  })
+  handle(IPC.hunt.approveGroup, idSchema, (groupId) => dependencies.hunt.approveGroup(groupId))
+  handle(IPC.hunt.cleanupExpiredCache, z.undefined(), () => dependencies.hunt.cleanupExpiredCache())
+  handle(IPC.hunt.getBrainConfig, z.undefined(), () => dependencies.hunt.getBrainConfig())
+  handle(IPC.hunt.setCollectorConfig, collectorIdSchema, collector => dependencies.hunt.setCollectorConfig(collector))
+  handle(IPC.hunt.refreshCollectors, z.undefined(), () => dependencies.hunt.refreshCollectors())
+  handle(IPC.hunt.setBrainConfig, engineSelectionSchema, input => dependencies.hunt.setBrainConfig(input))
+  handle(IPC.hunt.listEngineModels, engineListSchema, input => dependencies.hunt.listEngineModels(input.engineId,input.forceRefresh))
+  handle(IPC.hunt.testEngineVision, engineSelectionSchema, input => dependencies.hunt.testEngineVision(input))
+  handle(IPC.hunt.getCapabilities, z.undefined(), () => dependencies.hunt.getCapabilities())
+  handle(IPC.hunt.submitExtensionGroup, z.strictObject({ requestId: z.string().uuid(), payload: huntGroupSchema }), ({ requestId, payload }) => dependencies.hunt.submitExtensionGroup(requestId, payload))
+
   const importWithDialog = async (folderId?: string) => {
     const images = ['jpg', 'jpeg', 'png', 'webp', 'gif']
     const videos = ['mp4', 'mov', 'webm']

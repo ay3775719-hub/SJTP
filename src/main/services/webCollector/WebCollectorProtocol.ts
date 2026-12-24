@@ -1,3 +1,4 @@
+import { huntGroupSchema } from '@shared/schemas/hunt'
 import { z } from 'zod'
 
 export const WEB_COLLECTOR_PROTOCOL_VERSION = 1
@@ -22,6 +23,13 @@ export const webCollectEnvelopeSchema = z.object({
   type: z.literal('collect_image'),
   requestId: z.string().uuid(),
   payload: webCollectPayloadSchema
+})
+
+export const submitGroupEnvelopeSchema = z.object({
+  protocolVersion: z.literal(2),
+  type: z.literal('submit_group'),
+  requestId: z.string().uuid(),
+  payload: huntGroupSchema
 })
 
 export const pairingRequestSchema = z.object({

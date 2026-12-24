@@ -7,7 +7,8 @@ export function runTransaction<T>(db: DatabaseSync, operation: () => T): T {
     db.exec('COMMIT')
     return result
   } catch (error) {
-    db.exec('ROLLBACK')
+    // SQLite can already have rolled back on I/O errors. Preserve the original error.
+    if (db.isTransaction) db.exec('ROLLBACK')
     throw error
   }
 }

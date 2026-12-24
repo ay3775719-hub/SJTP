@@ -1,3 +1,4 @@
+import { useHuntStore } from '../hunt/useHuntStore'
 import { ArrowLeft, ArrowsOutSimple, Check, Funnel, GridFour, SlidersHorizontal, SquaresFour, Trash, WarningCircle } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
 import { COLOR_BUCKETS, type ColorBucket } from '@shared/constants/colorBuckets'
@@ -77,14 +78,19 @@ export function GalleryToolbar(): React.JSX.Element {
     }
   }, [filterOpen, sortOpen, canShowPopovers])
 
+  const huntTitle = useHuntStore(state =>
+    query.huntTaskId ? state.tasks.find(task => task.id === query.huntTaskId)?.title : undefined
+  )
   let title = '全部素材'
   if (similarity) title = '相似图片'
   else if (agentResultTitle) title = agentResultTitle
+  else if (query.huntTaskId) title = 'AI 找图结果：' + (huntTitle ?? '已导入素材')
   else if (query.tagIds?.length && !query.folderId) title = query.tagIds.map((id) => bootstrap?.tags.find((tag) => tag.id === id)?.name ?? '标签').join(' + ')
   else if (query.naturalSearch) title = `搜索：${naturalQuery || '自然语言'}`
   else if (query.search) title = `搜索：${query.search}`
   else if (query.smartCollectionId) title = bootstrap?.smartCollections.find((collection) => collection.id === query.smartCollectionId)?.name ?? '智能集合'
   else if (query.folderId) title = bootstrap?.folders.find((folder) => folder.id === query.folderId)?.name ?? '文件夹'
+  else if (query.mediaType === 'video' && !query.deleted) title = '视频'
   else if (query.unclassified) title = '未分类'
   else if (favoriteView) title = '收藏'
   else if (query.deleted) title = '回收站'
@@ -106,6 +112,12 @@ export function GalleryToolbar(): React.JSX.Element {
       }}
     >
       <div className={`gallery-title no-drag ${similarity ? 'similarity-title' : ''}`}>
+        {query.huntTaskId && !similarity && (
+          <button className="similarity-back" title="退出找图结果，返回全部素材"
+            onClick={() => void useAssetStore.getState().loadAssets({ sort: 'imported-desc', limit: 160 })}>
+            <ArrowLeft size={16} />
+          </button>
+        )}
         {(similarity || agentResultTitle) && <button className="similarity-back" onClick={similarity ? exitSimilarity : exitAgentResult} title="返回之前的素材视图"><ArrowLeft size={16} /></button>}
         {similarity && <span className="similarity-source-stack">
           {similarity.sources.slice(0, 4).map((asset) => <img key={asset.id} className="similarity-source-thumb" src={asset.thumbnailUrl} alt="" title={asset.filename} />)}

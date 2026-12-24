@@ -1,3 +1,4 @@
+import type { HuntTask, HuntInput, HuntPatch, HuntSummary, HuntDetail, HuntCapabilities, HuntSubmission, HuntReceipt, HuntEvent } from './domain'
 import type { AIModelInfo, AIProviderId, AIProviderInfo, AIQueueStatus, AISettings, AISmartCollectionSuggestion, AITermType, AppPreferences, Asset, AssetPage, AssetQuery, AssetWebSource, BootstrapPayload, CodexAccountState, CodexLoginStartResult, CodexUsageState, CollectionSuggestionResult, DesktopAction, DuplicateGroup, DuplicateGroupKind, DuplicateScanStatus, Folder, IgnoredCollectionSuggestion, ImportResult, LibraryBackupResult, LibraryChangeEvent, LibraryMergeResult, LibraryTransferStatus, MuseAgentContextSnapshot, MuseAgentConversation, MuseAgentEvent, MuseAgentMessage, MuseAgentState, NaturalSearchChip, NaturalSearchHistoryItem, NaturalSearchIntent, NaturalSearchParseResult, ProviderConnectionResult, SmartCollection, SmartCollectionInput, Tag, TrashPurgeResult, VisualIndexStatus, VisualSimilarityResult, WebCollectorPairingRequest, WebCollectorStatus } from './domain'
 
 import type { AssetExportOptions, AssetExportResult, DatabaseCompactResult, LibraryHealthReport, OrphanCleanupResult } from './domain'
@@ -67,6 +68,34 @@ export interface MuseAPI {
     markOpened(id: string): Promise<void>
     showContextMenu(assetId: string, selectedAssetIds: string[]): Promise<void>
     sources(assetId: string): Promise<AssetWebSource[]>
+  }
+  hunt: {
+    planPrompt(input: HuntInput): Promise<HuntTask>
+    createAndStart(input: HuntInput | { taskId: string }): Promise<HuntTask>
+    listTasks(): Promise<HuntSummary[]>
+    getTaskDetail(taskId: string): Promise<HuntDetail>
+    pauseTask(taskId: string): Promise<HuntTask>
+    resumeTask(taskId: string): Promise<HuntTask>
+    stopTask(taskId: string): Promise<HuntTask>
+    archiveTask(taskId: string): Promise<HuntTask>
+    deleteTask(taskId: string): Promise<void>
+    updateTaskConfig(taskId: string, patch: HuntPatch): Promise<HuntTask>
+    rescueItems(itemIds: string[]): Promise<void>
+    rejectItems(itemIds: string[]): Promise<void>
+    assignTaskFolder(taskId:string,folderId:string): Promise<number>
+    continueMoreGroups(taskId:string): Promise<HuntTask>
+    trashTaskAssets(taskId:string,assetIds:string[]): Promise<number>
+    approveGroup(groupId: string): Promise<void>
+    cleanupExpiredCache(): Promise<number>
+    getBrainConfig(): Promise<import('./domain').BrainConfig>
+    setBrainConfig(input:import('./domain').EngineSelection): Promise<import('./domain').BrainConfig>
+    listEngineModels(input:{engineId:import('./domain').EngineId;forceRefresh?:boolean}):Promise<import('./domain').EngineCatalog>
+    testEngineVision(input:import('./domain').EngineSelection):Promise<import('./domain').EngineModel['visionSupport']>
+    setCollectorConfig(collector:import('./domain').CollectorId): Promise<HuntCapabilities>
+    refreshCollectors(): Promise<HuntCapabilities>
+    getCapabilities(): Promise<HuntCapabilities>
+    submitExtensionGroup(requestId: string, payload: HuntSubmission): Promise<HuntReceipt>
+    onEvent(listener: (event: HuntEvent) => void): () => void
   }
   webCollector: {
     status(): Promise<WebCollectorStatus>

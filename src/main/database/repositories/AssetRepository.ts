@@ -108,70 +108,88 @@ export class AssetRepository {
     private readonly toLocalUrl: (absolutePath: string, id: string, kind: AssetMediaKind) => string
   ) {}
 
+  findActiveIdByHash(hash: string): string | null {
+    return this.db.prepare('SELECT id FROM assets WHERE hash = ? AND deleted_at IS NULL LIMIT 1').get(hash)?.id as string | undefined ?? null
+  }
+
+  findTrashedIdByHash(hash: string): string | null {
+    return this.db.prepare('SELECT id FROM assets WHERE hash = ? AND deleted_at IS NOT NULL LIMIT 1').get(hash)?.id as string | undefined ?? null
+  }
+
   findIdByHash(hash: string): string | null {
     const row = this.db.prepare('SELECT id FROM assets WHERE hash = ?').get(hash) as unknown as { id: string } | undefined
     return row?.id ?? null
   }
 
-  insert(record: NewAssetRecord, beforeCommit?: (assetId: string) => void): void {
-    runTransaction(this.db, () => {
-      this.db.prepare(`
-        INSERT INTO assets (
-          id, filename, original_filename, path, thumbnail_path, mime_type, extension,
-          width, height, duration_ms, size, hash, import_source, created_at, updated_at, imported_at, notes
-        ) VALUES (
-          @id, @filename, @originalFilename, @path, @thumbnailPath, @mimeType, @extension,
-          @width, @height, @durationMs, @size, @hash, @importSource, @createdAt, @importedAt, @importedAt, @notes
-        )
-      `).run({
-        id: record.id,
-        filename: record.filename,
-        originalFilename: record.originalFilename,
-        path: record.path,
-        thumbnailPath: record.thumbnailPath,
-        mimeType: record.mimeType,
-        extension: record.extension,
-        width: record.width,
-        height: record.height,
-        durationMs: record.durationMs ?? null,
-        size: record.size,
-        hash: record.hash,
-        importSource: record.importSource,
-        createdAt: record.createdAt,
-        importedAt: record.importedAt,
-        notes: record.notes ?? ''
-      })
-
-      const thumbnailStatement = this.db.prepare(`
-        INSERT INTO thumbnails (asset_id, size_key, path, width, height, bytes, created_at)
-        VALUES (@assetId, @size, @path, @width, @height, @bytes, @createdAt)
-      `)
-      for (const thumbnail of record.thumbnails) {
-        thumbnailStatement.run({ ...thumbnail, assetId: record.id, createdAt: record.importedAt })
+  insert(record: NewAssetRecord, beforeCommit?: (assetId: string) => void, reuseExisting = false): string {
+    return runTransaction(this.db, () => {
+      if (reuseExisting) {
+        const active = this.findActiveIdByHash(record.hash)
+        if (active) { beforeCommit?.(active); return active }
+        if (this.findTrashedIdByHash(record.hash)) throw new Error('同一素材在回收站，请先手动恢复')
       }
-
-      const colorStatement = this.db.prepare(`
-        INSERT INTO asset_colors (asset_id, position, hex, population, ratio, hue, saturation, lightness, lab_l, lab_a, lab_b)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `)
-      record.colors.forEach((color, position) => {
-        const rgb = hexToRgb(color.hex), lab = rgbToLab(rgb.r, rgb.g, rgb.b)
-        colorStatement.run(record.id, position, color.hex, color.population ?? null, color.ratio ?? color.population ?? null,
-          color.hue ?? null, color.saturation ?? null, color.lightness ?? null, lab.l, lab.a, lab.b)
-      })
-      this.db.prepare(`INSERT INTO asset_color_analysis (asset_id,average_hex,brightness,saturation,temperature,analyzed_at) VALUES (?,?,?,?,?,?)`)
-        .run(record.id, record.colorAnalysis.averageHex, record.colorAnalysis.brightness, record.colorAnalysis.saturation, record.colorAnalysis.temperature, record.importedAt)
-
-      const folderIds = new Set(record.additionalFolderIds)
-      if (record.folderId) folderIds.add(record.folderId)
-      if (folderIds.size) {
-        const attach = this.db.prepare('INSERT INTO asset_folders (asset_id, folder_id, created_at) VALUES (?, ?, ?)')
-        for (const folderId of folderIds) attach.run(record.id, folderId, record.importedAt)
-      }
-      this.db.prepare('INSERT INTO assets_fts (asset_id, filename, description, tags, folders) VALUES (?, ?, ?, ?, ?)')
-        .run(record.id, record.filename, '', '', '')
-      beforeCommit?.(record.id)
+      this.insertInTransaction(record, beforeCommit)
+      return record.id
     })
+  }
+
+  insertInTransaction(record: NewAssetRecord, beforeCommit?: (assetId: string) => void): void {
+    this.db.prepare(`
+      INSERT INTO assets (
+        id, filename, original_filename, path, thumbnail_path, mime_type, extension,
+        width, height, duration_ms, size, hash, import_source, created_at, updated_at, imported_at, notes
+      ) VALUES (
+        @id, @filename, @originalFilename, @path, @thumbnailPath, @mimeType, @extension,
+        @width, @height, @durationMs, @size, @hash, @importSource, @createdAt, @importedAt, @importedAt, @notes
+      )
+    `).run({
+      id: record.id,
+      filename: record.filename,
+      originalFilename: record.originalFilename,
+      path: record.path,
+      thumbnailPath: record.thumbnailPath,
+      mimeType: record.mimeType,
+      extension: record.extension,
+      width: record.width,
+      height: record.height,
+      durationMs: record.durationMs ?? null,
+      size: record.size,
+      hash: record.hash,
+      importSource: record.importSource,
+      createdAt: record.createdAt,
+      importedAt: record.importedAt,
+      notes: record.notes ?? ''
+    })
+
+    const thumbnailStatement = this.db.prepare(`
+      INSERT INTO thumbnails (asset_id, size_key, path, width, height, bytes, created_at)
+      VALUES (@assetId, @size, @path, @width, @height, @bytes, @createdAt)
+    `)
+    for (const thumbnail of record.thumbnails) {
+      thumbnailStatement.run({ ...thumbnail, assetId: record.id, createdAt: record.importedAt })
+    }
+
+    const colorStatement = this.db.prepare(`
+      INSERT INTO asset_colors (asset_id, position, hex, population, ratio, hue, saturation, lightness, lab_l, lab_a, lab_b)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `)
+    record.colors.forEach((color, position) => {
+      const rgb = hexToRgb(color.hex), lab = rgbToLab(rgb.r, rgb.g, rgb.b)
+      colorStatement.run(record.id, position, color.hex, color.population ?? null, color.ratio ?? color.population ?? null,
+        color.hue ?? null, color.saturation ?? null, color.lightness ?? null, lab.l, lab.a, lab.b)
+    })
+    this.db.prepare(`INSERT INTO asset_color_analysis (asset_id,average_hex,brightness,saturation,temperature,analyzed_at) VALUES (?,?,?,?,?,?)`)
+      .run(record.id, record.colorAnalysis.averageHex, record.colorAnalysis.brightness, record.colorAnalysis.saturation, record.colorAnalysis.temperature, record.importedAt)
+
+    const folderIds = new Set(record.additionalFolderIds)
+    if (record.folderId) folderIds.add(record.folderId)
+    if (folderIds.size) {
+      const attach = this.db.prepare('INSERT INTO asset_folders (asset_id, folder_id, created_at) VALUES (?, ?, ?)')
+      for (const folderId of folderIds) attach.run(record.id, folderId, record.importedAt)
+    }
+    this.db.prepare('INSERT INTO assets_fts (asset_id, filename, description, tags, folders) VALUES (?, ?, ?, ?, ?)')
+      .run(record.id, record.filename, '', '', '')
+    beforeCommit?.(record.id)
   }
 
   list(query: AssetQuery = {}): AssetPage { return this.listWithPredicate(query) }
@@ -245,6 +263,12 @@ export class AssetRepository {
     const params: Record<string, SQLInputValue> = {}
     if (predicate) { where.push(predicate.sql); Object.assign(params, predicate.params) }
 
+    if (query.huntTaskId) {
+      where.push("a.id IN (SELECT asset_id FROM hunt_items WHERE task_id=@huntTaskId AND role='media' AND state='imported')")
+      params.huntTaskId = query.huntTaskId
+    }
+    if (query.mediaType === 'video') where.push("a.mime_type LIKE 'video/%'")
+    if (query.mediaType === 'image') where.push("a.mime_type NOT LIKE 'video/%'")
     if (query.favorite !== undefined) { where.push('a.favorite = @favorite'); params.favorite = query.favorite ? 1 : 0 }
     if (query.recent === 'added') where.push("a.imported_at >= datetime('now', '-30 days')")
     if (query.recent === 'opened') where.push("a.last_opened_at >= datetime('now', '-30 days')")
@@ -459,9 +483,13 @@ export class AssetRepository {
   }
 
   attachToFolder(ids: string[], folderId: string): void {
+    runTransaction(this.db, () => this.attachToFolderInTransaction(ids, folderId))
+  }
+
+  attachToFolderInTransaction(ids: string[], folderId: string): number {
     const statement = this.db.prepare(`INSERT OR IGNORE INTO asset_folders (asset_id, folder_id, created_at) VALUES (?, ?, ?)`)
     const now = new Date().toISOString()
-    runTransaction(this.db, () => ids.forEach((id) => statement.run(id, folderId, now)))
+    return ids.reduce((count,id)=>count+Number(statement.run(id, folderId, now).changes),0)
   }
 
   detachFromFolder(ids: string[], folderId: string): void {
@@ -487,6 +515,7 @@ export class AssetRepository {
     return this.db.prepare(`
       SELECT
         COALESCE(SUM(CASE WHEN deleted_at IS NULL THEN 1 ELSE 0 END), 0) AS total,
+        COALESCE(SUM(CASE WHEN deleted_at IS NULL AND mime_type LIKE 'video/%' THEN 1 ELSE 0 END), 0) AS videos,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND NOT EXISTS (SELECT 1 FROM asset_folders af WHERE af.asset_id = assets.id) THEN 1 ELSE 0 END), 0) AS unclassified,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND imported_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS recentlyAdded,
         COALESCE(SUM(CASE WHEN deleted_at IS NULL AND last_opened_at >= datetime('now', '-30 days') THEN 1 ELSE 0 END), 0) AS recentlyOpened,

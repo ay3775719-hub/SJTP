@@ -1,3 +1,4 @@
+import { subscribeHunt, useHuntStore } from './features/hunt/useHuntStore'
 import { lazy, Suspense, useEffect, useRef, useState } from 'react'
 import { Sidebar } from './features/sidebar/Sidebar'
 import { Gallery } from './features/gallery/Gallery'
@@ -30,9 +31,13 @@ const AISettingsDialog = lazy(() => import('./features/settings/AISettingsDialog
 const VisualIndexSetupDialog = lazy(() => import('./features/similarity/VisualIndexSetupDialog').then(({ VisualIndexSetupDialog }) => ({ default: VisualIndexSetupDialog })))
 const MuseAssistantPanel = lazy(() => import('./features/agent/MuseAssistantPanel').then(({ MuseAssistantPanel }) => ({ default: MuseAssistantPanel })))
 
+const huntDialogOpen = () => !!document.querySelector('[data-hunt-root][role="dialog"],[data-hunt-root] [role="dialog"]')
+const huntActive = () => useHuntStore.getState().open || huntDialogOpen()
+
 type Pane = 'sidebar' | 'inspector'
 
 export function App(): React.JSX.Element {
+  const huntOpen = useHuntStore(state => state.open)
   const error = useAssetStore((state) => state.error)
   const bootstrap = useAssetStore((state) => state.bootstrap)
   const previewOpen = useAssetStore((state) => state.previewOpen)
@@ -71,6 +76,7 @@ export function App(): React.JSX.Element {
       const suggestions = useCollectionSuggestionStore.getState()
       if (!suggestions.loading && !suggestions.result) void suggestions.refresh()
       void useDuplicateStore.getState().initialize()
+      void useHuntStore.getState().refreshTasks()
       const agent = useMuseAgentStore.getState()
       if (!agent.initialized) void agent.initialize()
     }
@@ -87,6 +93,7 @@ export function App(): React.JSX.Element {
   }, [])
   useEffect(() => { void useAIStore.getState().initialize() }, [])
   useEffect(() => { void useVisualSimilarityStore.getState().initialize() }, [])
+  useEffect(subscribeHunt, [])
   useEffect(() => museApi.webCollector.onPairingRequested(setPairing), [])
   useEffect(() => {
     if (!bootstrap) return
@@ -165,11 +172,17 @@ export function App(): React.JSX.Element {
   }, [])
   useEffect(() => museApi.app.onDesktopAction((action) => {
     const store = useAssetStore.getState()
+    if (action.type === 'open-hunt-workbench') {
+      useMuseAgentStore.getState().closePanel()
+      void useHuntStore.getState().openWorkbench(action.taskId)
+      return
+    }
+    if (['open-duplicates','agent-search-results','agent-similar-results'].includes(action.type)) useHuntStore.getState().closeWorkbench()
     if (action.type === 'copy-selection') {
       const target = document.activeElement
       const editing = target instanceof HTMLElement && target.matches('input, textarea, [contenteditable="true"]')
       if (editing) document.execCommand('copy')
-      else {
+      else if (!huntActive()) {
         const ids = [...store.selectedIds]
         if (ids.length) void museApi.desktop.copyAssets(ids)
           .then((result) => showNotice(`已复制 ${result.count} 张图片`, 'success'))
@@ -191,7 +204,7 @@ export function App(): React.JSX.Element {
     if (action.type === 'web-asset-collected') showNotice(action.status === 'saved' ? `已从 ${action.domain} 保存到 Muse` : action.status === 'already_collected' ? '图片已存在，来源信息无需更新' : '图片已存在，已添加新的网页来源', 'success')
   }), [])
   useEffect(subscribeAgentContext, [subscribeAgentContext])
-  useEffect(() => registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [])
+  useEffect(() => huntOpen ? undefined : registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [huntOpen])
   useEffect(() => {
     const openQuickAction = (): void => {
       if (quickActionOpen) return
@@ -199,7 +212,7 @@ export function App(): React.JSX.Element {
       setQuickActionOpen(true)
     }
     const onCommandKey = (event: KeyboardEvent): void => {
-      if (event.isComposing || useExportDialogStore.getState().assetIds) return
+      if (huntDialogOpen() || event.isComposing || useExportDialogStore.getState().assetIds) return
       const store = useAssetStore.getState()
       if (store.previewOpen || store.compareAssetIds.length || useDuplicateStore.getState().comparison) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
@@ -216,7 +229,7 @@ export function App(): React.JSX.Element {
         if (event.key === 'Escape' && !event.isComposing) setQuickActionOpen(false)
         return
       }
-      if (event.defaultPrevented || event.isComposing) return
+      if (huntActive() || event.defaultPrevented || event.isComposing) return
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'c' && !editing) {
         const ids = [...store.selectedIds]
         if (!ids.length) return
@@ -303,12 +316,14 @@ export function App(): React.JSX.Element {
 
   return (
     <ErrorBoundary>
-      <div className="app-shell" inert={compareOpen || quickActionOpen || Boolean(exportAssetIds)} style={{ '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
+      <div className="app-shell" inert={compareOpen || quickActionOpen || Boolean(exportAssetIds)} style={{ gridTemplateColumns: huntOpen ? 'var(--sidebar-width) 4px minmax(0, 1fr)' : undefined, '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
         <Sidebar />
         <div className="pane-resizer sidebar-resizer" onPointerDown={(event) => startResize('sidebar', event)} />
         <Gallery />
-        <div className="pane-resizer inspector-resizer" onPointerDown={(event) => startResize('inspector', event)} />
-        <Inspector />
+        {!huntOpen && <>
+          <div className="pane-resizer inspector-resizer" onPointerDown={(event) => startResize('inspector', event)} />
+          <Inspector />
+        </>}
       </div>
       {previewOpen && <Suspense fallback={null}><PreviewOverlay /></Suspense>}
       {compareOpen && <Suspense fallback={null}><CompareOverlay /></Suspense>}

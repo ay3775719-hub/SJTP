@@ -29,7 +29,7 @@ const asset: Asset = {
 }
 const bootstrap: BootstrapPayload = {
   appVersion: 'test', platform: 'darwin', libraryName: 'test', libraryPath: '',
-  stats: { total: 2, unclassified: 1, recentlyOpened: 0, recentlyAdded: 0, favorites: 0, trash: 0 },
+  stats: { total: 2, unclassified: 1, videos: 0, recentlyOpened: 0, recentlyAdded: 0, favorites: 0, trash: 0 },
   preferences: { galleryZoom: 0.48, galleryView: 'grid', sidebarWidth: 240, inspectorWidth: 400 },
   folders: [
     { id: 'inbox', name: '收件箱', parentId: null, assetCount: 1, createdAt: asset.createdAt },

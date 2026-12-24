@@ -1,0 +1,330 @@
+import type { DatabaseSync } from 'node:sqlite'
+import { randomInt } from 'node:crypto'
+import { join } from 'node:path'
+import sharp from 'sharp'
+import { z } from 'zod'
+import type { BrainConfig, EngineCatalog, EngineStatus, EngineModel, EngineId, EngineSelection } from '@shared/types/domain'
+import { defaultBrain, engineIdSchema, engineSelectionSchema, modelIdSchema } from '@shared/schemas/hunt'
+import { SettingsRepository } from '../../../database/repositories/SettingsRepository'
+import { AITurnScheduler } from './AITurnScheduler'
+import { CodexStructuredEngine, type HuntCodex } from './CodexStructuredEngine'
+import { WorkBuddyCliEngine } from './WorkBuddyCliEngine'
+import { DoubaoCliEngine } from './DoubaoCliEngine'
+import { isolated } from './CliProcessRunner'
+import {
+  EngineError,
+  engineFailure,
+  parseStructured,
+  type StructuredEngine,
+  type Turn,
+  type StructuredTurns
+} from './StructuredEngine'
+
+const saved = z.strictObject({ engineId: engineIdSchema, selections: z.record(engineIdSchema, engineSelectionSchema) })
+const ids = engineIdSchema.options
+const offlineModels: Record<EngineId, [string, string][]> = {
+  'codex-chatgpt': [['gpt-offline', 'Codex 示例']],
+  'doubao-cli': [
+    ['5', 'Doubao 2.1 Pro'],
+    ['seed-lite-7b', '豆包 2.1 Lite'],
+    ['seed-2-2-preview', '豆包 2.2 Turbo']
+  ],
+  'workbuddy-cli': [
+    ['glm-5.3', 'GLM-5.3'],
+    ['kimi-k3.1-pro', 'Kimi-K3.1-Pro']
+  ]
+}
+function hint(id: EngineId) {
+  return id === 'doubao-cli'
+    ? '请在终端运行 doubao login 登录'
+    : id === 'workbuddy-cli'
+      ? '请在终端运行 codebuddy 登录'
+      : '请在设置中连接 Codex'
+}
+export class StructuredEngineRegistry {
+  readonly scheduler: AITurnScheduler
+  private engines = new Map<EngineId, StructuredEngine>()
+  private cache = new Map<EngineId, { expires: number; models: EngineModel[] }>()
+  private pending = new Map<EngineId, Promise<EngineCatalog>>()
+  private states = {} as Record<EngineId, EngineStatus>
+  private catalogErrors = new Map<EngineId, EngineError>()
+  private vision = new Map<string, EngineModel['visionSupport']>()
+  private settings: SettingsRepository
+  constructor(
+    private db: DatabaseSync,
+    private codex: HuntCodex,
+    private offline = false
+  ) {
+    this.settings = new SettingsRepository(db)
+    this.scheduler = codex.scheduler ?? new AITurnScheduler()
+    if (offline) {
+      for (const id of ids) {
+        const disabled = async (): Promise<never> => {
+          throw new EngineError('engine_unavailable')
+        }
+        this.register({
+          id,
+          models: async () =>
+            offlineModels[id].map(([id, name]) => ({
+              id,
+              name,
+              efforts: ['low', 'medium', 'high'],
+              defaultEffort: 'medium',
+              visionSupport: 'unknown'
+            })),
+          // Deterministic Electron fixture. No CLI, account access or budget reservation.
+          runBatchTurn: async (input) => {
+            if (process.env.MUSE_E2E_HUNT_THROTTLE !== '1' || input.purpose !== 'hunt-evaluate') return disabled()
+            if (id === 'codex-chatgpt') throw new EngineError('engine_rate_limit')
+            // Missing results exercise the normal manual-review fallback.
+            return { modelId: input.modelId, text: '{"results":[]}' }
+          },
+          runStructuredTextTurn: disabled
+        })
+        this.states[id] = { available: true, connected: true, modelsCount: offlineModels[id].length, message: '离线测试' }
+      }
+    } else {
+      this.register(new CodexStructuredEngine(codex))
+      this.register(new DoubaoCliEngine())
+      this.register(new WorkBuddyCliEngine())
+    }
+  }
+  register(engine: StructuredEngine) {
+    this.engines.set(engine.id, engine)
+    this.cache.delete(engine.id)
+    this.catalogErrors.delete(engine.id)
+    const info = engine.status?.() ?? {}
+    this.states[engine.id] = {
+      available: true,
+      connected: false,
+      modelsCount: 0,
+      ...info,
+      message: info.available === false ? '未安装 CLI，请检查 PATH' : '尚未检查 · ' + hint(engine.id)
+    }
+  }
+  available(id: EngineId) {
+    return this.states[id].available
+  }
+  async galleryModel(engineId: 'doubao-cli' | 'workbuddy-cli', modelId: string): Promise<EngineSelection> {
+    this.assertCloud()
+    const { models } = await this.list(engineId)
+    if (!models.length) throw this.catalogErrors.get(engineId) ?? new EngineError('engine_unavailable')
+    const candidates = models.filter((m) => m.visionSupport !== 'unsupported')
+    const model = modelId === 'auto'
+      ? candidates.find((m) => m.isDefault) ?? candidates[0]
+      : candidates.find((m) => m.id === modelId)
+    if (!model) throw new EngineError('engine_vision')
+    return this.resolve({ engineId, modelId: model.id, effort: model.defaultEffort })
+  }
+  get config(): BrainConfig {
+    let value
+    const row = this.db.prepare("SELECT value FROM settings WHERE key='hunt.brain'").get()
+    if (row) {
+      try {
+        value = saved.parse(JSON.parse(String(row.value)))
+      } catch {
+        throw new EngineError('engine_invalid')
+      }
+      if (ids.some((id) => value!.selections[id].engineId !== id)) throw new EngineError('engine_invalid')
+    }
+    const statuses = { ...this.states }
+    for (const id of ids) {
+      const chosen = value?.selections[id]
+      const name = chosen && this.modelName(id, chosen.modelId)
+      statuses[id] = { ...statuses[id], modelName: name }
+    }
+    return {
+      engineId: value?.engineId ?? defaultBrain.engineId,
+      selections: value?.selections ?? {
+        'codex-chatgpt': defaultBrain,
+        'doubao-cli': { engineId: 'doubao-cli', modelId: 'auto', effort: 'medium' },
+        'workbuddy-cli': { engineId: 'workbuddy-cli', modelId: 'auto', effort: 'medium' }
+      },
+      statuses
+    }
+  }
+  modelName(engineId: EngineId, modelId: string) {
+    return this.cache.get(engineId)?.models.find((model) => model.id === modelId)?.name
+  }
+  get current() {
+    const config = this.config
+    return config.selections[config.engineId]
+  }
+  set(input: EngineSelection) {
+    const selection = engineSelectionSchema.parse(input)
+    const { engineId } = selection
+    const selections = { ...this.config.selections, [engineId]: selection }
+    this.db
+      .prepare(
+        "INSERT INTO settings(key,value,updated_at) VALUES('hunt.brain',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+      )
+      .run(JSON.stringify({ engineId, selections }))
+    return this.config
+  }
+  assertCloud() {
+    if (this.settings.getAISettings().runMode === 'local-only') throw new EngineError('local_only')
+  }
+  async refreshAccount() {
+    if (this.offline || this.current.engineId !== 'codex-chatgpt' || this.settings.getAISettings().runMode === 'local-only')
+      return
+    const [account, usage] = await Promise.all([
+      this.codex.account?.().catch(() => null),
+      this.codex.usage?.().catch(() => null)
+    ])
+    const state = this.states['codex-chatgpt']
+    this.states['codex-chatgpt'] = {
+      ...state,
+      connected: !!account?.connected,
+      usage: usage ?? null,
+      message: account?.connected ? (usage?.limitReached ? '额度已用完' : '已登录') : hint('codex-chatgpt')
+    }
+  }
+  private catalog(id: EngineId): EngineCatalog {
+    return {
+      status: this.states[id],
+      models: (this.cache.get(id)?.models ?? []).map((m) => ({
+        ...m,
+        visionSupport: this.vision.get(id + ':' + m.id) ?? m.visionSupport
+      }))
+    }
+  }
+  async list(id: EngineId, force = false): Promise<EngineCatalog> {
+    if (this.settings.getAISettings().runMode === 'local-only')
+      return { models: [], status: { ...this.states[id], connected: false, message: new EngineError('local_only').message } }
+    const inflight = this.pending.get(id)
+    if (inflight) return inflight
+    if (!force && (this.cache.get(id)?.expires ?? 0) > Date.now()) return this.catalog(id)
+    const engine = this.engines.get(id)!
+    const job = (async () => {
+      try {
+        const models = await engine.models()
+        if (!models.length) throw new EngineError('engine_unavailable')
+        this.catalogErrors.delete(id)
+        this.cache.set(id, { models, expires: Date.now() + 360000 })
+        const connected = this.offline || id === 'doubao-cli' || this.states[id].connected
+        this.states[id] = {
+          ...this.states[id],
+          ...engine.status?.(),
+          available: true,
+          connected,
+          modelsCount: models.length,
+          message: this.offline
+            ? '离线测试'
+            : connected
+              ? '已登录'
+              : id === 'workbuddy-cli'
+                ? 'CLI 已安装，登录待验证 · ' + hint(id)
+                : hint(id)
+        }
+      } catch (error) {
+        this.cache.delete(id)
+        this.catalogErrors.set(id, this.failure(id, engineFailure(error)))
+      }
+      return this.catalog(id)
+    })()
+    this.pending.set(id, job)
+    try {
+      return await job
+    } finally {
+      this.pending.delete(id)
+    }
+  }
+  private failure(id: EngineId, error: EngineError) {
+    this.states[id] = {
+      ...this.states[id],
+      available: error.code !== 'engine_missing',
+      connected: ['engine_rate_limit', 'engine_quota'].includes(error.code) ? this.states[id].connected : false,
+      modelsCount: this.cache.get(id)?.models.length ?? 0,
+      message: error.code === 'engine_login' ? hint(id) : error.message
+    }
+    return error
+  }
+  async resolve(selection: EngineSelection): Promise<EngineSelection> {
+    this.assertCloud()
+    const { engineId, modelId, effort } = engineSelectionSchema.parse(selection)
+    let models = this.catalog(engineId).models
+    if (modelId === 'auto') {
+      const catalog = await this.list(engineId)
+      models = catalog.models
+      if (!models.length) throw this.catalogErrors.get(engineId) ?? new EngineError('engine_unavailable')
+    }
+    const model = modelId === 'auto' ? (models.find((m) => m.isDefault) ?? models[0]) : models.find((m) => m.id === modelId)
+    const actual = model?.id ?? modelId
+    if (model?.visionSupport === 'unsupported' || this.vision.get(engineId + ':' + actual) === 'unsupported')
+      throw new EngineError('engine_vision')
+    return { engineId, modelId: actual, effort: model && !model.efforts.length ? '' : effort }
+  }
+  turns(id: EngineId, onModel: (model: string) => void): StructuredTurns {
+    const engine = this.engines.get(id)!
+    const run = async (input: Turn) => {
+      this.assertCloud()
+      const execute = async (signal?: AbortSignal) => {
+        signal?.throwIfAborted()
+        const options = {
+          ...input,
+          signal,
+          beforeTurn: () => {
+            signal?.throwIfAborted()
+            this.assertCloud()
+            input.beforeTurn?.()
+          }
+        }
+        const response = await (input.images
+          ? engine.runBatchTurn({ ...options, images: input.images })
+          : engine.runStructuredTextTurn(options))
+        signal?.throwIfAborted()
+        this.assertCloud()
+        onModel(modelIdSchema.parse(response.modelId))
+        this.states[id] = { ...this.states[id], available: true, connected: true, message: '已登录' }
+        return response
+      }
+      try {
+        return await (id === 'codex-chatgpt'
+          ? execute(input.signal)
+          : this.scheduler.schedule(input.priority ?? 'hunt', execute, {
+              engineId: id,
+              signal: input.signal,
+              timeoutMs: input.timeoutMs
+            }))
+      } catch (error) {
+        input.signal?.throwIfAborted()
+        if (error instanceof EngineError) throw this.failure(id, error)
+        if (error instanceof Error && 'reason' in error) throw error
+        throw this.failure(id, engineFailure(error))
+      }
+    }
+    return { runStructuredTextTurn: run, runBatchTurn: run }
+  }
+  async testVision(value: EngineSelection) {
+    this.assertCloud()
+    const key = value.engineId + ':' + value.modelId
+    const previous = this.vision.get(key)
+    if (previous) return previous
+    const selection = await this.resolve(value)
+    const colors = ['red', 'blue', 'green', 'yellow'] as const
+    const color = colors[randomInt(colors.length)]!
+    const schema = z.strictObject({ color: z.enum(colors) })
+    const support = await isolated(async (cwd) => {
+      const path = join(cwd, 'sample.jpg')
+      await sharp({ create: { width: 96, height: 96, channels: 3, background: color } })
+        .jpeg()
+        .toFile(path)
+      const response = await this.turns(selection.engineId, () => {}).runBatchTurn({
+        ...selection,
+        images: [{ assetId: 'sample', path }],
+        workspacePath: cwd,
+        priority: 'hunt',
+        baseInstructions: '只识别所附色块，只返回 JSON。',
+        prompt: 'What is the dominant color?',
+        outputSchema: z.toJSONSchema(schema, { target: 'draft-7' })
+      })
+      return parseStructured(response.text, schema).color === color
+        ? selection.engineId === 'doubao-cli'
+          ? 'relay'
+          : 'direct'
+        : 'unsupported'
+    })
+    this.vision.set(key, support)
+    return support
+  }
+}

@@ -4,8 +4,7 @@ import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import sharp from 'sharp'
 import { DatabaseService } from './DatabaseService'
-import { DatabaseSync } from 'node:sqlite'
-import { migrations } from './migrations'
+import { legacyLibraryFixture } from './legacyLibraryFixture'
 import { AssetRepository } from './repositories/AssetRepository'
 import { AssetImporter } from '../services/assets/AssetImporter'
 import { ensureLibrary } from '../services/filesystem/LibraryPaths'
@@ -52,9 +51,7 @@ describe('duplicate and near-duplicate detection', () => {
 
   it('upgrades an existing v9 Library without losing foreign-key data and permits duplicate hashes', async () => {
     const root = await mkdtemp(join(tmpdir(), 'muse-duplicates-upgrade-')); roots.push(root)
-    const databasePath = join(root, 'muse.db'), legacy = new DatabaseSync(databasePath)
-    legacy.exec('PRAGMA foreign_keys=ON; CREATE TABLE schema_migrations(version INTEGER PRIMARY KEY,name TEXT NOT NULL,applied_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);')
-    for (const migration of migrations.slice(0, 9)) { legacy.exec(migration.sql); legacy.prepare('INSERT OR IGNORE INTO schema_migrations(version,name) VALUES (?,?)').run(migration.version, migration.name) }
+    const databasePath = join(root, 'muse.db'), legacy = legacyLibraryFixture(databasePath, 9)
     const now = new Date().toISOString()
     legacy.prepare(`INSERT INTO assets(id,filename,original_filename,path,mime_type,extension,width,height,size,hash,created_at,updated_at,imported_at) VALUES ('old','old.png','old.png','old-path','image/png','png',10,10,100,'same-hash',?,?,?)`).run(now, now, now)
     legacy.prepare(`INSERT INTO tags(id,name,type,created_at) VALUES ('tag','keep-me','manual',?)`).run(now)

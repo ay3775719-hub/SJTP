@@ -1,3 +1,4 @@
+import { useHuntStore } from '../hunt/useHuntStore'
 import { MagnifyingGlass } from '@phosphor-icons/react'
 import { useEffect, useId, useRef, useState, type KeyboardEvent } from 'react'
 import type { Asset, AssetQuery, Tag } from '@shared/types/domain'
@@ -15,7 +16,7 @@ interface Action { id: string; label: string; run(): void | Promise<void> }
 interface ActionGroup { label: string; actions: Action[] }
 
 const views: ReadonlyArray<readonly [string, string, Partial<AssetQuery>]> = [
-  ['all', '全部素材', {}], ['unclassified', '未分类', { unclassified: true }],
+  ['all', '全部素材', {}], ['video', '视频', { mediaType: 'video' }], ['unclassified', '未分类', { unclassified: true }],
   ['added', '最近添加', { recent: 'added', sort: 'imported-desc' }], ['opened', '最近使用', { recent: 'opened' }],
   ['favorite', '收藏', { favorite: true }], ['trash', '回收站', { deleted: true }]
 ]
@@ -61,13 +62,14 @@ export default function QuickActionModal({ onClose }: { onClose(): void }): Reac
   const assets = useAssetStore((state) => state.assets)
   const selectedIds = useAssetStore((state) => state.selectedIds)
   const query = useAssetStore((state) => state.query)
+  const huntOpen = useHuntStore(state => state.open)
   const duplicatesOpen = useDuplicateStore((state) => state.open)
   const [search, setSearch] = useState('')
   const [highlightedId, setHighlightedId] = useState<string>()
   const running = useRef(false)
   const listId = useId()
   const optionRef = useRef<HTMLButtonElement>(null)
-  const selected = query.deleted || duplicatesOpen || !selectedIds.size ? [] : assets.filter(({ id }) => selectedIds.has(id))
+  const selected = query.deleted || duplicatesOpen || huntOpen || !selectedIds.size ? [] : assets.filter(({ id }) => selectedIds.has(id))
   const allFavorite = selected.every(({ favorite }) => favorite)
   const keyword = search.trim()
   const terms = keyword.toLowerCase().split(/\s+/)
@@ -104,7 +106,8 @@ export default function QuickActionModal({ onClose }: { onClose(): void }): Reac
   groups.push(
     { label: '跳转到视图', actions: [
       ...views.map(([id, label, patch]) => jump(`view-${id}`, label, patch)),
-      { id: 'duplicates', label: '重复素材', run: () => useDuplicateStore.getState().openPage() },
+      { id: 'duplicates', label: '重复素材', run: () => { useHuntStore.getState().closeWorkbench(); return useDuplicateStore.getState().openPage() } },
+      { id: 'hunt', label: 'AI 找图', run: () => useHuntStore.getState().openWorkbench() },
       { id: 'import', label: '导入图片', run: () => useAssetStore.getState().importFromDialog() },
       { id: 'settings', label: '打开设置', run: () => useAIStore.getState().openSettings() }
     ].filter(({ label }) => matches(label)) },

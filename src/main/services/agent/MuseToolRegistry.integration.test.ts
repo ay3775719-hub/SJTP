@@ -1,3 +1,4 @@
+import { huntFixture } from '../hunt/huntFixture'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -58,9 +59,9 @@ describe('Muse runtime tool boundary', () => {
     })
     const execution = { conversationId: conversation.id, threadId: 'thread-1', turnId: 'turn-1' }
 
-    expect(registry.permissions()).toHaveLength(16)
+    expect(registry.permissions()).toHaveLength(18)
     expect(registry.permissions().filter((item) => item.permission === 'safe-write').map((item) => item.name).sort())
-      .toEqual(['muse.add_tags', 'muse.create_smart_collection', 'muse.remove_tags', 'muse.set_favorite'])
+      .toEqual(['muse.add_tags', 'muse.create_smart_collection', 'muse.prepare_hunt', 'muse.remove_tags', 'muse.set_favorite'])
     expect(registry.permissions().some((item) => item.permission === 'destructive')).toBe(false)
     expect((await registry.execute('get_library_stats', {}, execution)).data).toMatchObject({ total: 2, favorites: 0 })
     expect((await registry.execute('get_selected_assets', { limit: 50, offset: 0 }, execution)).data).toMatchObject({ count: 2 })
@@ -105,4 +106,64 @@ describe('Muse runtime tool boundary', () => {
     expect(new AssetRepository(reopened.db, (path) => path).stats().favorites).toBe(2)
     reopened.close()
   }, 30_000)
+})
+
+it('shows the proposed hunt, creates nothing before approval and opens the approved task without leaking URLs', async t => {
+  const f = await huntFixture(t)
+  const approval = new MuseAgentApprovalService()
+  const repository = new MuseAgentRepository(f.db)
+  const actions: unknown[] = []
+  const registry = new MuseToolRegistry({
+    assets:f.assets, folders:f.folders, tags:new TagRepository(f.db), smartCollections:new SmartCollectionService(new SmartCollectionRepository(f.db),f.assets),
+    search: {} as NaturalLanguageSearchService, visualSimilarity: {} as VisualEmbeddingService, duplicates: {} as DuplicateDetectionService,
+    context:new MuseAgentContextService(), approval,repository,hunt:f.service,
+    emitAction: a=>actions.push(a),emitActivity:()=>undefined,emitLibraryChange:()=>undefined
+  })
+  const execution={conversationId:repository.createConversation().id,threadId:'thread',turnId:'turn'}
+  expect(registry.specs().find(s=>s.name==='get_hunt_status')?.permission).toBe('read')
+  const proposed={prompt:'寻找山景',platforms:['douyin'],turnCap:5}
+  let requestId=''
+  let preview = ''
+  const off = approval.onRequested(request => {
+    requestId = request.id
+    preview = JSON.stringify(request.details)
+  })
+  f.service.setBrainConfig({engineId:'doubao-cli', modelId:'5', effort:'medium'})
+  const denied=registry.execute('prepare_hunt',proposed,execution)
+  expect(preview).toContain('豆包 · 5')
+  expect(preview).toContain('5 轮 AI')
+  expect(requestId).toBeTruthy()
+  expect(f.service.listTasks()).toHaveLength(0)
+  approval.resolve(requestId,false)
+  expect(await denied).toMatchObject({code:'USER_DECLINED'})
+  expect(f.service.listTasks()).toHaveLength(0)
+  expect(f.codex.runStructuredTextTurn).not.toHaveBeenCalled()
+  const changed = registry.execute('prepare_hunt', proposed, {...execution, turnId:'changed'})
+  f.service.setBrainConfig({engineId:'codex-chatgpt', modelId:'auto', effort:'low'})
+  approval.resolve(requestId,true)
+  expect((await changed).code).toBe('TARGET_CHANGED')
+  expect(f.service.listTasks()).toHaveLength(0)
+  expect(actions).toHaveLength(0)
+  f.service.setCollectorConfig('opencli')
+  const moved = registry.execute('prepare_hunt', proposed, {...execution, turnId:'collector'})
+  expect(preview).toContain('OpenCLI')
+  f.service.setCollectorConfig('ego-browser')
+  approval.resolve(requestId,true)
+  expect((await moved).code).toBe('TARGET_CHANGED')
+  expect(f.service.listTasks()).toHaveLength(0)
+  const accepted=registry.execute('prepare_hunt',proposed,{...execution,turnId:'second'})
+  expect(preview).toContain('Codex · 自动')
+  expect(preview).toContain('ego-browser')
+  approval.resolve(requestId,true)
+  const result=await accepted
+  off()
+  expect(result.success).toBe(true)
+  const id=f.service.listTasks()[0]!.id
+  expect(actions).toEqual([{type:'open-hunt-workbench',taskId:id}])
+  await f.service.idle(id)
+  expect((await registry.execute('get_hunt_status',{},execution)).data).toMatchObject({tasks:[{id}]})
+  const status=await registry.execute('get_hunt_status',{taskId:id},execution)
+  expect(status.data).toMatchObject({id,turnCap:5,stats:{imported:1}})
+  expect(JSON.stringify(status.data)).not.toMatch(/cacheKey|mediaUrl|pageUrl|https?:/)
+  expect((await registry.execute('prepare_hunt',{...proposed,turnCap:101},execution)).code).toBe('INVALID_TOOL_INPUT')
 })

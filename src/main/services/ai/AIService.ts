@@ -3,6 +3,7 @@ import type { AIAnalysisRepository } from '../../database/repositories/AIAnalysi
 import type { AssetRepository } from '../../database/repositories/AssetRepository'
 import type { SettingsRepository } from '../../database/repositories/SettingsRepository'
 import { MuseError } from '../../errors'
+import type { StructuredEngineRegistry } from './engines/StructuredEngineRegistry'
 import { AICredentialStore } from './AICredentialStore'
 import { AIAnalysisQueue } from './AIAnalysisQueue'
 import { AIProviderRegistry } from './AIProviderRegistry'
@@ -19,21 +20,23 @@ export class AIAnalysisService {
     private readonly credentials: AICredentialStore,
     private readonly codex: CodexAppServerManager,
     codexWorkspaceRoot: string,
-    onAssetChanged: (assetId: string) => void
+    onAssetChanged: (assetId: string) => void,
+    private readonly engines: StructuredEngineRegistry
   ) {
-    this.providers = new AIProviderRegistry(credentials, codex, codexWorkspaceRoot)
+    this.providers = new AIProviderRegistry(credentials, codex, codexWorkspaceRoot, engines)
     this.repository.recoverInterruptedJobs()
     this.queue = new AIAnalysisQueue(repository, assets, (snapshot) => this.providers.create(snapshot), onAssetChanged)
     this.applyConcurrency(this.getSettings())
   }
 
   getSettings(): AISettings {
-    const provisional = this.settings.getAISettings(false)
-    return this.settings.getAISettings(this.credentials.hasSecret(provisional.providerId))
+    const { providerId } = this.settings.getAISettings()
+    if (providerId === 'doubao-cli' || providerId === 'workbuddy-cli')
+      return this.settings.getAISettings(false, this.engines.available(providerId))
+    return this.settings.getAISettings(this.credentials.hasSecret(providerId))
   }
   updateSettings(patch: Partial<Omit<AISettings, 'configured' | 'secretConfigured'>>): AISettings {
-    const selectedId = patch.providerId ?? this.getSettings().providerId
-    this.settings.updateAISettings(patch, this.credentials.hasSecret(selectedId))
+    this.settings.updateAISettings(patch)
     const next = this.getSettings(); this.applyConcurrency(next); return next
   }
   listProviders(): AIProviderInfo[] { return this.providers.list() }

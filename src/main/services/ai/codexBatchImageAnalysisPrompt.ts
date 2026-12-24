@@ -8,7 +8,7 @@ const styles = Object.entries(MINIMAL_STYLE_VOCABULARY).map(([key, label]) => `$
 
 export const CODEX_BATCH_BASE_INSTRUCTIONS = `You are Muse's lightweight image indexing engine.
 
-Codex Batch Recognition is an image-classification workflow, not a coding workflow.
+This batch is for image classification.
 Analyze only the explicitly supplied images. Do not inspect source code, unrelated files, directories, databases, or environment state. Do not execute shell commands, tools, Git operations, or file mutations. Never identify real people.
 
 For each image return only four fields: one primary object, one primary scene, one primary visual style, and one short searchable Simplified Chinese description. Choose only the single most important answer for object, scene, and style.

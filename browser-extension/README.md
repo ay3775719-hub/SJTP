@@ -5,9 +5,11 @@ Chrome and Edge use this same Manifest V3 package. In development, run
 enable Developer mode, and load `release/browser-extension` as an unpacked
 extension.
 
-The extension requests only `contextMenus`, `storage`, `activeTab`, `scripting`,
-and `nativeMessaging`. It does not request cookies, history, downloads,
-`webRequest`, or `<all_urls>`.
+The extension uses `contextMenus`, `storage`, `activeTab`, `scripting`,
+`nativeMessaging` and read-only `webRequest`. For MSE playback it checks the
+response type and size, keeping up to 24 recent video URLs per tab in memory.
+Entries expire after five minutes and are cleared on navigation or tab close.
+It never intercepts or changes traffic, persists this cache or forwards cookies.
 
 The unpacked development extension has a stable manifest key and therefore a
 stable extension id: `pammmlffogkfhnapajdjgelkkcpiijll`. Muse registers the
@@ -32,9 +34,17 @@ slide, restores the initially displayed image, and saves every distinct image
 through the existing Muse import path with the post URL as its source. Progress
 and saved/already-present/failed counts appear on completion. One action reads
 up to 30 slides; if a site does not expose an accessible carousel or refuses to
-load a slide, the summary reports that the group may be incomplete. A video
-slide can also stop the scan before later photos. No account or cookie access
-is requested.
+load a slide, the summary reports that the group may be incomplete. For videos, the orange **存视频** action and mixed groups use Muse's v2
+protocol. At submission the extension can read the current player, post
+metadata and Resource Timing entries. If the player only exposes a blob URL,
+start playback briefly and retry. Muse needs a direct MP4, MOV or WEBM file.
+Encrypted and segmented-only streams are unsupported.
+
+For Xiaohongshu, open an individual photo note and hover over the main
+photo for about 1.2 seconds. The extension reads slides from that note's
+Swiper track in order, including lazy image URLs and background images,
+even when arrows are hidden. If slides are missing, it tries the note's
+arrows or pagination dots and returns to the starting photo when possible.
 
 After updating an unpacked build, reload the extension once in
 `chrome://extensions` or `edge://extensions` so the browser adopts the new

@@ -4,6 +4,8 @@ import type { AIProviderConfig, AIProviderId, AISettings, AppPreferences, Visual
 const DEFAULTS: AppPreferences = { sidebarWidth: 243, inspectorWidth: 402, galleryZoom: 0.48, galleryView: 'grid' }
 const DEFAULT_PROVIDER_CONFIGS: Record<AIProviderId, AIProviderConfig> = {
   'codex-chatgpt': { baseUrl: '', modelId: 'auto', displayName: 'Codex / ChatGPT' },
+  'doubao-cli': { baseUrl: '', modelId: 'auto' },
+  'workbuddy-cli': { baseUrl: '', modelId: 'auto' },
   ollama: { baseUrl: 'http://localhost:11434', modelId: '' },
   lmstudio: { baseUrl: 'http://localhost:1234', modelId: '' },
   openai: { baseUrl: 'https://api.openai.com/v1', modelId: process.env.MUSE_OPENAI_MODEL?.trim() || 'gpt-4.1-mini' },
@@ -44,7 +46,7 @@ export class SettingsRepository {
     return next
   }
 
-  getAISettings(secretConfigured = false): AISettings {
+  getAISettings(secretConfigured = false, cliAvailable = false): AISettings {
     const row = this.db.prepare("SELECT value FROM settings WHERE key = 'ai.settings'").get() as unknown as { value: string } | undefined
     let value: Record<string, unknown> = {}
     try { value = row ? JSON.parse(row.value) as Record<string, unknown> : {} } catch { value = {} }
@@ -58,6 +60,7 @@ export class SettingsRepository {
       return [id, { ...defaults, ...stored, baseUrl: cleanUrl(stored?.baseUrl ?? defaults.baseUrl), modelId: stored?.modelId?.trim() ?? defaults.modelId }]
     })) as Record<AIProviderId, AIProviderConfig>
     const selected = providerConfigs[providerId]
+    const cli = providerId === 'doubao-cli' || providerId === 'workbuddy-cli'
     const requiresSecret = providerId === 'openai' || providerId === 'gemini' || providerId === 'anthropic'
     return {
       enabled: typeof value.enabled === 'boolean' ? value.enabled : AI_DEFAULTS.enabled,
@@ -65,8 +68,8 @@ export class SettingsRepository {
       runMode: legacyUnusedLocalDefault ? 'cloud-only' : (value.runMode === 'cloud-only' || value.runMode === 'manual' || value.runMode === 'local-only' ? value.runMode : AI_DEFAULTS.runMode),
       providerId, providerConfigs, concurrency: clamp(typeof value.concurrency === 'number' ? value.concurrency : undefined,1,5,providerId === 'ollama' || providerId === 'lmstudio' ? 1 : 2),
       cloudPrivacyAccepted: typeof value.cloudPrivacyAccepted === 'boolean' ? value.cloudPrivacyAccepted : false,
-      secretConfigured,
-      configured: Boolean(selected.modelId && (!requiresSecret || secretConfigured))
+      secretConfigured: !cli && secretConfigured,
+      configured: Boolean(selected.modelId && (!cli || cliAvailable) && (!requiresSecret || secretConfigured))
     }
   }
 
@@ -88,4 +91,4 @@ export class SettingsRepository {
 
 function clamp(value: number | undefined, min: number, max: number, fallback: number): number { return typeof value === 'number' && Number.isFinite(value) ? Math.min(max, Math.max(min, value)) : fallback }
 function cleanUrl(value: string): string { return value.trim().replace(/\/+$/, '') }
-function isProviderId(value: unknown): value is AIProviderId { return ['codex-chatgpt','ollama','lmstudio','openai','gemini','anthropic','openai-compatible'].includes(String(value)) }
+function isProviderId(value: unknown): value is AIProviderId { return typeof value === 'string' && Object.hasOwn(DEFAULT_PROVIDER_CONFIGS, value) }

@@ -1,9 +1,21 @@
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createServer, type IncomingMessage, type RequestListener, type Server, type ServerResponse } from 'node:http'
 import { OllamaProvider } from './OllamaProvider'
 import { LMStudioProvider } from './LMStudioProvider'
 import { OpenAICompatibleProvider } from './OpenAICompatibleProvider'
 import { MUSE_ANALYSIS_JSON_SCHEMA } from '../MuseAnalysisContract'
+
+import { join } from 'node:path'
+import sharp from 'sharp'
+import { huntFixture } from '../../hunt/huntFixture'
+import { AIProviderRegistry } from '../AIProviderRegistry'
+import { AIAnalysisQueue } from '../AIAnalysisQueue'
+import { AIAnalysisRepository } from '../../../database/repositories/AIAnalysisRepository'
+import { EngineError } from '../engines/StructuredEngine'
+import type { CodexAppServerManager } from '../codex/CodexAppServerManager'
+import type { AICredentialStore } from '../AICredentialStore'
+import { SettingsRepository } from '../../../database/repositories/SettingsRepository'
+import { aiSettingsPatchSchema } from '@shared/schemas/ai'
 
 const servers: Server[] = []
 afterEach(async () => Promise.all(servers.splice(0).map((server) => new Promise<void>((resolve) => server.close(() => resolve())))))
@@ -61,3 +73,74 @@ async function listen(handler: RequestListener): Promise<string> {
   return `http://127.0.0.1:${address.port}`
 }
 function json(res: import('node:http').ServerResponse, body: unknown): void { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify(body)) }
+
+it.for(['doubao-cli', 'workbuddy-cli'] as const)('runs four gallery previews through the shared %s scheduler and pauses safely', { timeout: 15000 }, async (id, t) => {
+  const f = await huntFixture(t)
+  const engines = f.service.engines
+  const run = vi.fn(async (turn: Parameters<typeof f.batch>[0]) => ({
+    ...f.result({ results: turn.images.map(({ assetId }) => ({ assetId, analysis })) }),
+    modelId: 'actual-v1'
+  }))
+  engines.register({
+    id, runBatchTurn: run, runStructuredTextTurn: f.codex.runStructuredTextTurn,
+    models: async () => [
+      { id: 'vision', name: '默认', efforts: ['medium'], defaultEffort: 'medium', visionSupport: 'unknown', isDefault: true },
+      { id: 'text', name: '文本', efforts: [], defaultEffort: '', visionSupport: 'unsupported' }
+    ]
+  })
+  const registry = new AIProviderRegistry({} as AICredentialStore, f.codex as unknown as CodexAppServerManager, f.library.cache, engines)
+  expect(registry.list()).toContainEqual(expect.objectContaining({ id, supportsBatchImages: true, requiresApiKey: false }))
+  const settings = new SettingsRepository(f.db)
+  settings.updateAISettings(aiSettingsPatchSchema.parse({ runMode: 'cloud-only', providerId: id }), false)
+  const snapshot = registry.snapshot(settings.getAISettings())
+  expect(snapshot).toMatchObject({ providerId: id, baseUrl: '', modelId: 'auto' })
+  const provider = registry.create(snapshot)
+  expect((await provider.listModels()).map((model) => model.capabilities.vision)).toEqual([true, false])
+  const schedule = vi.spyOn(engines.scheduler, 'schedule')
+  const files = await Promise.all([1,2,3,4,5].map(async (i) => {
+    const file = join(f.library.cache, i + '.png')
+    await sharp({ create: { width: 40 + i, height: 40, channels: 3, background: 'blue' } }).png().toFile(file)
+    return file
+  }))
+  const ids = (await f.importer.import(files)).imported.map((asset) => asset.id)
+  const repository = new AIAnalysisRepository(f.db)
+  const queue = new AIAnalysisQueue(repository, f.assets, (snap) => registry.create(snap), () => {})
+  queue.enqueue(ids.slice(0,4), snapshot)
+  await vi.waitFor(() => expect(queue.status().completed).toBe(4), { timeout: 5000 })
+  expect(schedule.mock.calls[0]?.[0]).toBe('background')
+  expect(run).toHaveBeenCalledTimes(1)
+  expect(run.mock.calls[0]![0]).toMatchObject({ modelId: 'vision', effort: 'medium' })
+  expect(run.mock.calls[0]![0].images).toHaveLength(4)
+  expect(f.db.prepare('SELECT provider,model FROM asset_ai_analysis').all())
+    .toEqual(Array(4).fill({ provider: id, model: 'actual-v1' }))
+  const code = id === 'doubao-cli' ? 'engine_login' : 'engine_quota'
+  run.mockRejectedValueOnce(new EngineError(code))
+  const paused = new Promise<void>((resolve) => {
+    const unsubscribe = queue.onStatus((status) => {
+      if (status.paused) {
+        unsubscribe()
+        resolve()
+      }
+    })
+  })
+  queue.enqueue(ids.slice(4), snapshot)
+  // Wait for the queue's final event after the temporary preview directory is gone.
+  await paused
+  expect(queue.status()).toMatchObject({ paused: true, pauseReason: code, queued: 1, failed: 0, providerId: id })
+  expect(repository.getQueuePause()).toMatchObject({ paused: true, reason: code })
+})
+
+it('reports missing or logged-out CLIs without accepting a secret or guessing a second engine', async (t) => {
+  const f = await huntFixture(t)
+  const engines = f.service.engines
+  const { CliStructuredAIProvider } = await import('./CliStructuredAIProvider')
+  const id = 'doubao-cli'
+  const models = vi.fn().mockRejectedValueOnce(new EngineError('engine_missing')).mockRejectedValueOnce(new EngineError('engine_login'))
+  engines.register({ id, models, runBatchTurn: f.batch, runStructuredTextTurn: f.codex.runStructuredTextTurn })
+  const provider = new CliStructuredAIProvider(id, engines)
+  expect(await provider.testConnection()).toMatchObject({ status: 'disconnected', message: expect.stringContaining('@bytedance/doubao-cli') })
+  expect(await provider.testConnection()).toMatchObject({ status: 'auth_failed', message: expect.stringContaining('doubao login') })
+  await expect(provider.analyzeImageBatch(Array(5).fill({ assetId: 'a', localImagePath: '' }), { modelId: 'auto' }))
+    .rejects.toMatchObject({ code: 'engine_invalid' })
+  expect(f.batch).not.toHaveBeenCalled()
+})

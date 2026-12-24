@@ -2,11 +2,10 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { mkdir, mkdtemp, readFile, readdir, rm, stat, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { DatabaseSync } from 'node:sqlite'
 import sharp from 'sharp'
 import { assetQuerySchema, renameAssetSchema, saveCapturedFrameSchema, setNotesSchema, setRatingSchema } from '@shared/schemas/ipc'
 import { DatabaseService } from './DatabaseService'
-import { migrations } from './migrations'
+import { legacyLibraryFixture } from './legacyLibraryFixture'
 import { AssetRepository } from './repositories/AssetRepository'
 import { FolderRepository } from './repositories/FolderRepository'
 import { TagRepository } from './repositories/TagRepository'
@@ -27,16 +26,8 @@ describe('SQLite performance settings and migration', () => {
     const path = join(root, 'muse.sqlite3')
 
     if (version !== null) {
-      const legacy = new DatabaseSync(path)
+      const legacy = legacyLibraryFixture(path, version)
       try {
-        for (const migration of migrations) {
-          if (migration.version > version) break
-          const needsForeignKeysOff = 'foreignKeysOff' in migration && migration.foreignKeysOff
-          if (needsForeignKeysOff) legacy.exec('PRAGMA foreign_keys = OFF')
-          legacy.exec(migration.sql)
-          if (needsForeignKeysOff) legacy.exec('PRAGMA foreign_keys = ON')
-          legacy.prepare('INSERT INTO schema_migrations (version, name) VALUES (?, ?)').run(migration.version, migration.name)
-        }
         legacy.exec(`
           INSERT INTO assets (id, filename, original_filename, path, mime_type, extension, width, height, size, hash, rating, created_at, updated_at, imported_at)
           VALUES ('legacy', 'green.png', 'green.png', 'green.png', 'image/png', 'png', 32, 32, 100, 'hash', 4, '2026-01-01', '2026-01-01', '2026-01-01');
@@ -145,6 +136,12 @@ describe('managed videos and captured frames', () => {
         .rejects.toThrow('有效的 PNG')
       expect(saveCapturedFrameSchema.safeParse({ ...capture, timestampMs: -1 }).success).toBe(false)
       expect(await readdir(library.cache)).toEqual([])
+      expect(assets.stats().videos).toBe(1)
+      expect(assets.list(assetQuerySchema.parse({mediaType:'video'})).items.map(i=>i.id)).toEqual([video.id])
+      expect(assets.list(assetQuerySchema.parse({mediaType:'image'})).items.map(i=>i.id)).toEqual([frame.id])
+      assets.softDelete([video.id])
+      expect(assets.stats().videos).toBe(0)
+      expect(assets.list({mediaType:'video'}).total).toBe(0)
     } finally { database.close() }
   })
 
@@ -179,7 +176,7 @@ describe('real Library statistics and persistence', () => {
     const importer = new AssetImporter(library, assets)
 
     try {
-      expect(assets.stats()).toEqual({ total: 0, unclassified: 0, recentlyAdded: 0, recentlyOpened: 0, favorites: 0, trash: 0 })
+      expect(assets.stats()).toEqual({ total: 0, unclassified: 0, recentlyAdded: 0, videos: 0, recentlyOpened: 0, favorites: 0, trash: 0 })
       expect(assets.list().total).toBe(0)
 
     const paths = await Promise.all(Array.from({ length: 10 }, async (_, index) => {

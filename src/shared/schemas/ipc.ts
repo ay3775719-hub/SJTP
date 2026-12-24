@@ -2,7 +2,10 @@ import { z } from 'zod'
 import { COLOR_BUCKETS, type ColorBucket } from '../constants/colorBuckets'
 import { naturalSearchExpressionSchema } from './naturalSearch'
 
+export const idSchema = z.string().min(1).max(128)
 export const assetQuerySchema = z.object({
+  huntTaskId: idSchema.optional(),
+  mediaType: z.enum(['image','video']).optional(),
   search: z.string().trim().max(200).optional(),
   naturalSearch: naturalSearchExpressionSchema.optional(),
   searchResultSetId: z.string().min(1).max(128).optional(),
@@ -26,7 +29,6 @@ export const assetQuerySchema = z.object({
   limit: z.number().int().min(1).max(500).default(120)
 })
 
-export const idSchema = z.string().min(1).max(128)
 export const saveCapturedFrameSchema = z.object({
   sourceAssetId: idSchema,
   pngBase64: z.string().min(16).max(25_000_000),

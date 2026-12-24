@@ -6,6 +6,8 @@ const ACTION_HEIGHT = 42
 const HOVER_RESOLVE_INTERVAL_MS = 90
 const HOVER_INTENT_DELAY_MS = 1200
 const MAX_GROUP_IMAGES = 30
+const IS_XHS = /(^|\.)xiaohongshu\.com$/i.test(location.hostname)
+const XHS_SLIDER = '.note-slider, .slider-container, .swiper-container, .swiper, .swiper-wrapper'
 const NEXT_CONTROLS = 'button[aria-label="Next"], button[aria-label="Next photo"], button[aria-label="Next slide"], button[aria-label="下一张"], button[aria-label="下一页"], button[title="Next"], button[title="下一张"], button:has(svg[aria-label="Next"]), button:has(svg[aria-label="下一张"]), [role="button"][aria-label="Next"], [role="button"][aria-label="下一张"], [role="button"]:has(svg[aria-label="Next"]), .swiper-button-next, .carousel-next, .arrow-controller.next'
 const PREVIOUS_CONTROLS = 'button[aria-label="Previous"], button[aria-label="Previous photo"], button[aria-label="Previous slide"], button[aria-label="上一张"], button[aria-label="上一页"], button[title="Previous"], button[title="上一张"], button:has(svg[aria-label="Previous"]), button:has(svg[aria-label="上一张"]), [role="button"][aria-label="Previous"], [role="button"][aria-label="上一张"], [role="button"]:has(svg[aria-label="Previous"]), .swiper-button-prev, .carousel-prev, .arrow-controller.prev'
 let lastContextImage = null
@@ -37,6 +39,11 @@ document.addEventListener('pointermove', (event) => {
       rectContainsPoint(actionAnchor.getBoundingClientRect(), event.clientX, event.clientY)) {
     cancelHoverIntent()
     cancelHideAction()
+    // A player can replace a poster after the original action was revealed.
+    if (!(actionAnchor instanceof HTMLVideoElement) && Date.now() - lastHoverResolveAt >= HOVER_RESOLVE_INTERVAL_MS) {
+      lastHoverResolveAt = Date.now()
+      upgradePoster()
+    }
     return
   }
   const now = Date.now()
@@ -55,8 +62,18 @@ document.addEventListener('pointermove', (event) => {
     return
   }
   if (current) removeAction()
-  scheduleHoverIntent(event.clientX, event.clientY, resolved)
+  scheduleHoverIntent(resolved)
 }, { capture: true, passive: true })
+
+function upgradePoster() {
+  const button = document.getElementById(ACTION_ID)
+  if (!button || button.disabled || button.dataset.mediaType !== 'image' || groupCollecting) return
+  const hit = resolveVideoAt(document.elementsFromPoint(lastPointerX, lastPointerY), lastPointerX, lastPointerY)
+  if (hit) showAction(lastPointerX, lastPointerY, hit.payload, hit.anchorRect, hit.anchorElement)
+}
+
+document.addEventListener('loadedmetadata', upgradePoster, true)
+document.addEventListener('playing', upgradePoster, true)
 
 document.addEventListener('pointerleave', (event) => {
   if (groupCollecting) return
@@ -91,7 +108,9 @@ document.addEventListener('contextmenu', (event) => {
 chrome.runtime.onMessage.addListener((message, _sender, sendResponse) => {
   if (message?.type !== 'get_last_context_image') return
   const fresh = lastContextImage && Date.now() - lastContextAt <= CONTEXT_TTL_MS
-  sendResponse({ payload: fresh ? lastContextImage : null })
+  if (fresh && lastContextImage.mediaType === 'video') {
+    sendResponse({ group: groupPayload([lastContextImage], false) })
+  } else sendResponse({ payload: fresh ? lastContextImage : null })
 })
 
 document.addEventListener('keydown', (event) => {
@@ -99,14 +118,12 @@ document.addEventListener('keydown', (event) => {
 }, { capture: true })
 document.addEventListener('scroll', () => { if (!groupCollecting) { cancelHoverIntent(); removeAction() } }, { capture: true, passive: true })
 
-function scheduleHoverIntent(x, y, resolved) {
+function scheduleHoverIntent(resolved) {
   const imageUrl = resolved.payload.imageUrl
-  if (hoverIntent?.imageUrl === imageUrl) {
-    hoverIntent = { imageUrl, x, y, payload: resolved.payload, anchorRect: resolved.anchorRect }
-    return
-  }
+  if (hoverIntent?.imageUrl === imageUrl ||
+      (resolved.payload.mediaType === 'video' && hoverIntent?.anchorElement === resolved.anchorElement)) return
   cancelHoverIntent()
-  hoverIntent = { imageUrl, x, y, payload: resolved.payload, anchorRect: resolved.anchorRect }
+  hoverIntent = { imageUrl, anchorElement: resolved.anchorElement }
   hoverIntentTimer = setTimeout(() => {
     const pending = hoverIntent
     hoverIntentTimer = null
@@ -114,7 +131,8 @@ function scheduleHoverIntent(x, y, resolved) {
     if (!pending) return
     const target = document.elementFromPoint(lastPointerX, lastPointerY)
     const confirmed = resolveImageAt(target, lastPointerX, lastPointerY, false)
-    if (!confirmed || confirmed.payload.imageUrl !== pending.imageUrl || !isHoverableRect(confirmed.anchorRect)) return
+    if (!confirmed || !isHoverableRect(confirmed.anchorRect)) return
+    if (confirmed.payload.imageUrl !== pending.imageUrl && confirmed.payload.mediaType !== 'video') return
     showAction(lastPointerX, lastPointerY, confirmed.payload, confirmed.anchorRect, confirmed.anchorElement)
   }, HOVER_INTENT_DELAY_MS)
 }
@@ -125,12 +143,42 @@ function cancelHoverIntent() {
   hoverIntent = null
 }
 
+function resolveVideoAt(pointElements, x, y) {
+  if (!Number.isFinite(x) || !Number.isFinite(y)) return null
+  const hit = video => {
+    if (!(video instanceof HTMLVideoElement) || video.closest('header,nav,aside,[hidden],[aria-hidden="true"]')) return
+    const rect = video.getBoundingClientRect()
+    if (!isHoverableRect(rect) || !rectContainsPoint(rect, x, y)) return
+    const style = getComputedStyle(video)
+    if (style.display === 'none' || style.visibility === 'hidden' || Number(style.opacity || 1) <= 0.05) return
+    if (video.checkVisibility && !video.checkVisibility({ opacityProperty: true, visibilityProperty: true })) return
+    const payload = videoPayload(video)
+    if (payload) return { payload, anchorElement: video, anchorRect: snapshotRect(rect) }
+  }
+  for (const el of pointElements) {
+    const result = hit(el)
+    if (result) return result
+  }
+  // xgplayer controls and the cover can be the only hit-testable elements.
+  for (const video of document.getElementsByTagName('video')) {
+    const result = hit(video)
+    if (result) return result
+  }
+  return null
+}
+
 function resolveImageAt(node, clientX, clientY, allowBackground = true) {
   if (!(node instanceof Element)) return null
 
   const pointElements = Number.isFinite(clientX) && Number.isFinite(clientY)
     ? document.elementsFromPoint(clientX, clientY)
     : []
+  const video = resolveVideoAt(pointElements, clientX, clientY)
+  if (video) return video
+  if (IS_XHS) {
+    const slide = resolveNoteSlide(pointElements, clientX, clientY)
+    if (slide) return slide
+  }
   const candidates = allowBackground
     ? uniqueElements([...pointElements, node])
     : uniqueElements(pointElements.filter((element) => element instanceof HTMLImageElement))
@@ -250,11 +298,30 @@ function showAction(x, y, payload, anchorRect, anchorElement) {
   const mark = document.createElement('span')
   const label = document.createElement('span')
   button.id = ACTION_ID
+  const isVideo = payload.mediaType === 'video'
+  button.dataset.mediaType = isVideo ? 'video' : 'image'
   button.dataset.imageUrl = payload.imageUrl
   button.type = 'button'
-  mark.textContent = '✦'
-  label.textContent = 'Muse'
-  button.title = '保存到 Muse'
+  mark.setAttribute('aria-hidden', 'true')
+  if (isVideo) {
+    const ns = 'http://www.w3.org/2000/svg'
+    const svg = document.createElementNS(ns, 'svg')
+    svg.setAttribute('width', '18')
+    svg.setAttribute('height', '18')
+    svg.setAttribute('viewBox', '0 0 24 24')
+    const play = document.createElementNS(ns, 'path')
+    play.setAttribute('fill', '#fff')
+    play.setAttribute('d', 'M6 5.8a2 2 0 0 1 3-1.73l11 6.2a2 2 0 0 1 0 3.46l-11 6.2A2 2 0 0 1 6 18.2Z')
+    svg.appendChild(play)
+    mark.appendChild(svg)
+  } else mark.textContent = '✦'
+  label.textContent = isVideo ? '存视频' : 'Muse'
+  button.title = isVideo ? '保存视频到 Muse' : '保存图片到 Muse'
+  button.setAttribute('aria-label', button.title)
+  const border = isVideo ? 'rgba(255,145,98,.55)' : 'rgba(169,183,255,.34)'
+  const glow = isVideo ? 'rgba(255,102,69,.4)' : 'rgba(89,111,224,.22)'
+  const shadow = '0 12px 34px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.12), 0 0 0 1px ' +
+    (isVideo ? 'rgba(255,115,74,.2)' : 'rgba(76,110,219,.08)')
   Object.assign(button.style, {
     all: 'initial',
     position: 'fixed',
@@ -265,13 +332,13 @@ function showAction(x, y, payload, anchorRect, anchorElement) {
     width: `${ACTION_WIDTH}px`,
     height: `${ACTION_HEIGHT}px`,
     padding: '0 13px 0 8px',
-    border: '1px solid rgba(169,183,255,.34)',
+    border: '1px solid ' + border,
     borderRadius: '14px',
-    background: 'linear-gradient(135deg, rgba(22,25,38,.96), rgba(48,61,105,.96))',
+    background: isVideo ? 'linear-gradient(135deg, #321f24, #632e32)' : 'linear-gradient(135deg, rgba(22,25,38,.96), rgba(48,61,105,.96))',
     backdropFilter: 'blur(18px) saturate(145%)',
     WebkitBackdropFilter: 'blur(18px) saturate(145%)',
     color: '#fff',
-    boxShadow: '0 12px 34px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.12), 0 0 0 1px rgba(76,110,219,.08)',
+    boxShadow: shadow,
     font: '600 13px system-ui, "Microsoft YaHei", sans-serif',
     textAlign: 'center',
     cursor: 'pointer',
@@ -291,8 +358,8 @@ function showAction(x, y, payload, anchorRect, anchorElement) {
     placeItems: 'center',
     borderRadius: '9px',
     color: '#fff',
-    background: 'linear-gradient(145deg, #7187ff, #8d63df)',
-    boxShadow: '0 4px 12px rgba(92,111,221,.46), inset 0 1px 0 rgba(255,255,255,.28)',
+    background: isVideo ? 'linear-gradient(145deg, #ff7a45, #d94862)' : 'linear-gradient(145deg, #7187ff, #8d63df)',
+    boxShadow: isVideo ? '0 4px 12px rgba(237,92,65,.55)' : '0 4px 12px rgba(92,111,221,.46), inset 0 1px 0 rgba(255,255,255,.28)',
     font: '700 14px system-ui'
   })
   Object.assign(label.style, {
@@ -306,13 +373,13 @@ function showAction(x, y, payload, anchorRect, anchorElement) {
     cancelHoverIntent()
     cancelHideAction()
     button.style.transform = 'translateY(-2px) scale(1.015)'
-    button.style.borderColor = 'rgba(190,200,255,.62)'
-    button.style.boxShadow = '0 15px 38px rgba(0,0,0,.44), 0 0 22px rgba(89,111,224,.22), inset 0 1px 0 rgba(255,255,255,.16)'
+    button.style.borderColor = isVideo ? '#ffad83' : 'rgba(190,200,255,.62)'
+    button.style.boxShadow = '0 15px 38px rgba(0,0,0,.44), 0 0 22px ' + glow + ', inset 0 1px 0 rgba(255,255,255,.16)'
   })
   button.addEventListener('mouseleave', () => {
     button.style.transform = 'none'
-    button.style.borderColor = 'rgba(169,183,255,.34)'
-    button.style.boxShadow = '0 12px 34px rgba(0,0,0,.38), inset 0 1px 0 rgba(255,255,255,.12), 0 0 0 1px rgba(76,110,219,.08)'
+    button.style.borderColor = border
+    button.style.boxShadow = shadow
   })
   button.addEventListener('contextmenu', (event) => event.preventDefault())
   button.addEventListener('click', async (event) => {
@@ -320,15 +387,26 @@ function showAction(x, y, payload, anchorRect, anchorElement) {
     event.stopPropagation()
     button.disabled = true
     mark.textContent = '·'
-    label.textContent = '正在保存…'
+    label.textContent = isVideo ? '提交视频…' : '正在保存…'
     button.style.cursor = 'default'
     try {
-      const result = await chrome.runtime.sendMessage({ type: 'collect_page_image', payload })
-      mark.textContent = result?.ok ? '✓' : '!'
-      label.textContent = compactResultMessage(result?.ok ? result.message : (result?.message || '保存失败'))
+      const currentVideo = isVideo && anchorElement instanceof HTMLVideoElement && anchorElement.isConnected &&
+        payload.pageUrl === location.href && videoPayload(anchorElement)
+      const result = isVideo
+        ? await chrome.runtime.sendMessage({ type: 'submit_group', payload: groupPayload([currentVideo || payload], false, anchorElement) })
+        : await chrome.runtime.sendMessage({ type: 'collect_page_image', payload })
+      if (result?.legacy) result.message = '请更新 Muse 以采集视频'
+      const accepted = result?.ok || result?.accepted
+      mark.textContent = accepted ? '✓' : '!'
+      label.textContent = isVideo && accepted ? '已提交 1 个视频' : compactResultMessage(result?.ok ? result.message : (result?.message || '保存失败'))
     } catch {
       mark.textContent = '!'
       label.textContent = '保存失败，请重试'
+    }
+    if (isVideo) {
+      label.style.whiteSpace = 'normal'
+      label.style.lineHeight = '16px'
+      fitVideoMessage(button)
     }
     setTimeout(() => {
       if (document.getElementById(ACTION_ID) === button) removeAction()
@@ -359,7 +437,8 @@ function showGroupAction(singleButton, carousel, sourcePayload, position) {
   const button = document.createElement('button')
   button.id = GROUP_ACTION_ID
   button.type = 'button'
-  button.title = '保存这组轮播图片到 Muse'
+  button.title = '保存整组图片和视频到 Muse'
+  button.setAttribute('aria-label', button.title)
   button.textContent = '✦ 采集整组'
   Object.assign(button.style, {
     all: 'initial', position: 'fixed', left: `${position.left}px`,
@@ -383,11 +462,32 @@ function showGroupAction(singleButton, carousel, sourcePayload, position) {
     button.textContent = '正在读取整组…'
     try {
       const { payloads, incomplete } = await readCarousel(carousel, sourcePayload, (count) => {
-        button.textContent = `已识别 ${count} 张…`
+        button.textContent = `已识别 ${count} 项…`
       })
-      if (!payloads.length) throw new Error('未找到可采集的图片')
+      if (!payloads.length) throw new Error('未找到可采集的媒体')
+      if (location.href !== sourcePayload.pageUrl) throw new Error('页面已变化，请重新采集')
+      const videos = payloads.filter(p => p.mediaType === 'video').length
+      const videoCount = videos ? ' · ' + videos + ' 个视频' : ''
+      if (videos) fitVideoMessage(button)
+      button.textContent = '提交 ' + payloads.length + ' 项' + videoCount
+      const receipt = await chrome.runtime.sendMessage({
+        type: 'submit_group', payload: groupPayload(payloads, incomplete, carousel.root, carousel.count)
+      })
+      if (receipt?.accepted) {
+        button.textContent = '已提交 ' + receipt.itemCount + ' 项' + videoCount + (incomplete ? ' · 部分' : '')
+        groupCollecting = false
+        setTimeout(() => { if (document.getElementById(GROUP_ACTION_ID) === button) removeAction() }, 3000)
+        return
+      }
+      // Older content bridges acknowledge unknown messages as a legacy save.
+      if (!receipt?.legacy && receipt?.status !== 'saved') throw new Error(receipt?.message || '未收到组图回执')
       let saved = 0, existing = 0, failed = 0
       for (const [index, payload] of payloads.entries()) {
+        if (IS_XHS && location.href !== sourcePayload.pageUrl) {
+          failed += payloads.length - index
+          break
+        }
+        if (payload.mediaType === 'video') { failed++; continue }
         button.textContent = `保存中 ${index + 1}/${payloads.length}`
         const result = await chrome.runtime.sendMessage({ type: 'collect_group_image', payload })
           .catch(() => ({ ok: false }))
@@ -395,17 +495,26 @@ function showGroupAction(singleButton, carousel, sourcePayload, position) {
         else if (result?.ok) existing++
         else failed++
       }
-      const summary = `整组：保存 ${saved} 张，已存在 ${existing} 张，失败 ${failed} 张${incomplete ? '；部分图片未读取' : ''}`
+      const summary = videos ? `整组：保存 ${saved} 张，已存在 ${existing} 张，失败 ${failed} 项（含 ${videos} 个视频，需升级 Muse）` : `整组：保存 ${saved} 张，已存在 ${existing} 张，失败 ${failed} 张${incomplete ? '；部分图片未读取' : ''}`
       button.textContent = failed || incomplete ? '部分完成' : '整组已保存'
       await chrome.runtime.sendMessage({ type: 'collect_group_complete', summary, failed: failed + Number(incomplete) })
         .catch(() => undefined)
     } catch (error) {
       button.textContent = error instanceof Error ? error.message : '整组采集失败'
+      fitVideoMessage(button)
     }
     groupCollecting = false
     setTimeout(() => { if (document.getElementById(GROUP_ACTION_ID) === button) removeAction() }, 4000)
   }, { capture: true })
   document.documentElement.appendChild(button)
+}
+
+function fitVideoMessage(button) {
+  const max = Math.min(260, window.innerWidth - 24)
+  Object.assign(button.style, {
+    width: 'auto', maxWidth: max + 'px', height: 'auto', minHeight: ACTION_HEIGHT + 'px',
+    left: clamp(parseFloat(button.style.left), 12, window.innerWidth - max - 12) + 'px'
+  })
 }
 
 function actionPosition(x, y, anchorRect) {
@@ -507,7 +616,7 @@ function absoluteWebUrl(value) {
   try {
     if (!value) return undefined
     const url = new URL(value, document.baseURI)
-    return url.protocol === 'http:' || url.protocol === 'https:' ? url.href : undefined
+    return !url.username && !url.password && /^https?:$/.test(url.protocol) ? url.href : undefined
   } catch {
     return undefined
   }
@@ -518,15 +627,155 @@ function positiveInteger(value) {
   return Number.isFinite(parsed) && parsed > 0 ? Math.round(parsed) : undefined
 }
 
+const videoIds = new WeakMap()
+let nextVideoId = 0
+
+function timingVideoUrl() {
+  // In the isolated world only trust an unambiguous public media resource.
+  const entries = performance.getEntriesByType?.('resource') || []
+  let found
+  for (const entry of entries.slice(-250).reverse()) {
+    if (entry.encodedBodySize > 0 && entry.encodedBodySize < 50000) continue
+    const href = absoluteWebUrl(entry.name)
+    if (!href || /mime[_-]?type=audio|\/(?:audio|init|segment|chunk|frag)\b|\.(?:m4s|m4a|mp3|aac|ts|m3u8|mpd|jpg|png|webp)(?:[?#]|$)/i.test(href)) continue
+    const { hostname, pathname } = new URL(href)
+    const file = /\.(mp4|webm|mov)$/i.test(pathname)
+    const xhs = /(^|\.)xhscdn\.com$/i.test(hostname) && (file || /video/i.test(hostname + pathname))
+    const douyin = /(^|\.)douyinvod\.com$/i.test(hostname) || /\/video\/tos|mime_type=video_mp4/i.test(href)
+    if (!(IS_XHS ? xhs : /(^|\.)douyin\.com$/i.test(location.hostname) ? douyin : file)) continue
+    if (found && found !== href) return
+    found = href
+  }
+  return found
+}
+
+function videoPayload(video) {
+  const sources = [video.currentSrc, video.getAttribute('src'), ...Array.from(video.querySelectorAll('source[src]'), s => s.getAttribute('src'))]
+  if (!sources.some(Boolean) && !video.readyState && !video.videoWidth) return null
+  const direct = firstWebUrl(...sources.filter(s => !/\.(m3u8|mpd|m4s|ts)(?:[?#]|$)/i.test(s || '')))
+  if (!videoIds.has(video)) videoIds.set(video, 'blob-video:' + location.href + ':' + ++nextVideoId)
+  const marker = sources.find(value => /^blob:/i.test(value)) || videoIds.get(video)
+  const hint = !direct && document.getElementsByTagName('video').length === 1 && timingVideoUrl()
+  const url = direct || hint
+  return {
+    ...buildPayload(url || marker, '', video.videoWidth, video.videoHeight),
+    mediaType: 'video', posterUrl: absoluteWebUrl(video.poster),
+    needsVideoUrlResolve: !url, videoSource: hint ? marker : undefined
+  }
+}
+
+function readPostMedia(root) {
+  const items = new Map()
+  for (const el of root.querySelectorAll('video,img')) {
+    if (el.closest('header,nav,aside,[class*="avatar"],[class*="comment"],.swiper-slide-duplicate')) continue
+    const video = el instanceof HTMLVideoElement
+    if (!video && (el.naturalWidth && el.naturalWidth < 120 || el.closest('li,.swiper-slide,.xgplayer,.player-container,[data-e2e="video-player"]')?.querySelector('video'))) continue
+    const payload = video ? videoPayload(el) : buildPayload(firstWebUrl(el.dataset.original, el.dataset.src, el.currentSrc, el.src), el.alt, el.naturalWidth, el.naturalHeight)
+    if (payload?.imageUrl && !items.has(payload.imageUrl)) items.set(payload.imageUrl, payload)
+  }
+  return [...items.values()]
+}
+
+function groupPayload(payloads, incomplete, element, expected) {
+  const provider = IS_XHS ? 'xiaohongshu' : /(^|\.)douyin\.com$/i.test(location.hostname) ? 'douyin'
+    : /(^|\.)instagram\.com$/i.test(location.hostname) ? 'instagram' : 'web'
+  const post = element?.closest('article,.note-container,[data-e2e="video-detail"]') || element
+  const pageUrl = payloads[0].pageUrl
+  const url = new URL(pageUrl)
+  const postKey = url.pathname.match(/\/(?:explore|discovery\/item|video|note|p|reels?)\/([\w-]+)/)?.[1] || url.searchParams.get('modal_id') || pageUrl
+  return {
+    provider, postKey, pageUrl, title: (payloads[0].pageTitle || '').slice(0, 500),
+    author: post?.querySelector('header a,.author .name,[data-e2e="user-name"]')?.textContent?.trim().slice(0, 200),
+    note: post?.querySelector('#detail-desc,[data-e2e="video-desc"],h1')?.textContent?.trim().slice(0, 5000),
+    coverage: incomplete ? 'partial' : 'complete', expectedCount: expected || (incomplete ? undefined : payloads.length),
+    items: payloads.map((p, position) => ({ position, mediaUrl: p.imageUrl, mediaType: p.mediaType || 'image',
+      ...(p.videoSource ? { videoSource: p.videoSource } : {}),
+      posterUrl: p.posterUrl, width: p.imageWidth, height: p.imageHeight }))
+  }
+}
+
+function noteSlideMedia(slide) {
+  const image = slide.querySelector('img.note-slider-img, img.swiper-lazy, img[data-src], img[data-original]') ||
+    slide.querySelector('img')
+  const imageUrl = image && firstWebUrl(
+    image.getAttribute('data-original'), image.getAttribute('data-src'),
+    largestSrcsetUrl(image.srcset || image.getAttribute('data-srcset'), image),
+    image.currentSrc, image.getAttribute('src')
+  )
+  if (imageUrl) return { element: image, imageUrl }
+  for (const element of [slide, ...slide.querySelectorAll('.note-slider-img, [data-background], [style*="background"]')]) {
+    const url = firstWebUrl(element.getAttribute('data-background'), backgroundImageUrl(element))
+    if (url) return { element, imageUrl: url }
+  }
+  return null
+}
+
+function resolveNoteSlide(elements, x, y) {
+  for (const element of elements) {
+    const slide = element.closest('.swiper-slide') ||
+      element.closest(XHS_SLIDER)?.querySelector('.swiper-slide-active')
+    if (!slide) continue
+    const rect = slide.getBoundingClientRect()
+    if (!rectContainsPoint(rect, x, y) || !isHoverableRect(rect)) continue
+    const media = noteSlideMedia(slide)
+    if (!media) continue
+    const { element: image, imageUrl } = media
+    return {
+      payload: buildPayload(imageUrl, image.alt, image.naturalWidth, image.naturalHeight),
+      anchorRect: snapshotRect(rect), anchorElement: slide
+    }
+  }
+  return null
+}
+
+function noteSlideIndex(slide) {
+  const value = slide.getAttribute('data-swiper-slide-index')
+  return /^\d+$/.test(value) ? Number(value) : null
+}
+
+function noteSlides(track) {
+  return [...track.children].filter((child) =>
+    child.matches('.swiper-slide:not(.swiper-slide-duplicate)'))
+}
+
+function noteCounter(root) {
+  return root.querySelector('.fraction, .swiper-pagination-fraction, .pagination, .page-number, .slide-count')
+    ?.textContent.match(/(\d+)\s*\/\s*(\d+)/)
+}
+
+function findNoteCarousel(anchor) {
+  const slide = anchor.closest('.swiper-slide')
+  const track = slide?.parentElement
+  if (!track) return null
+  const root = track.closest('.note-slider, .slider-container, .media-container') ||
+    track.closest('.swiper-container, .swiper') || track.parentElement
+  if (!root || root === document.body) return null
+  const slides = noteSlides(track)
+  const bullets = root.querySelectorAll('.swiper-pagination-bullet')
+  const total = Number(noteCounter(root)?.[2]) || 0
+  const count = Math.max(slides.length, bullets.length, total, ...slides.map((item) => (noteSlideIndex(item) ?? -1) + 1))
+  if (count < 2) return null
+  return { root, track, count, stage: snapshotRect(anchor.getBoundingClientRect()) }
+}
+
 function findCarousel(anchor) {
-  if (!(anchor instanceof HTMLImageElement) || !isUsableImage(anchor)) return null
+  if (IS_XHS && anchor instanceof Element) {
+    const note = findNoteCarousel(anchor)
+    if (note) return note
+    if (anchor.matches('.swiper-slide')) anchor = anchor.querySelector('img')
+  }
+  if (!(anchor instanceof HTMLVideoElement) && (!(anchor instanceof HTMLImageElement) || !isUsableImage(anchor))) return null
   const stage = snapshotRect(anchor.getBoundingClientRect())
   let current = anchor.parentElement
   for (; current && current !== document.body && current !== document.documentElement; current = current.parentElement) {
     const carousel = { root: current, stage }
     if (carouselControlCandidates(carousel, 'next').length || carouselControlCandidates(carousel, 'previous').length) return carousel
+    if (current.matches('.swiper-wrapper,[data-e2e="video-detail"],[data-e2e="feed-active-video"],[class*="picture-list"],[role="list"],.gallery') && readPostMedia(current).length > 1) {
+      return { ...carousel, staticGroup: true }
+    }
     // Do not mistake a neighbouring post's arrows for this image's carousel.
-    if (current.matches('article, [role="dialog"], .note-container')) break
+    if (current.matches('article, [role="dialog"], .note-container') ||
+        (IS_XHS && current.matches('.note-item, .note-slider, .media-container'))) break
   }
   return null
 }
@@ -534,6 +783,11 @@ function findCarousel(anchor) {
 function carouselControlCandidates(carousel, direction) {
   const selector = direction === 'next' ? NEXT_CONTROLS : PREVIOUS_CONTROLS
   const controls = [...carousel.root.querySelectorAll(selector)]
+  if (IS_XHS) {
+    controls.push(...carousel.root.querySelectorAll(direction === 'next'
+      ? '.arrow-controller.right, .arrow-controller .right, .arrow-controller .next, .arrow-right, .right-arrow'
+      : '.arrow-controller.left, .arrow-controller .left, .arrow-controller .prev, .arrow-left, .left-arrow'))
+  }
   if (location.hostname === 'instagram.com' || location.hostname.endsWith('.instagram.com')) {
     // Instagram also renders arrows as empty buttons with CSS sprite icons,
     // without aria-label or SVG. Keep these alternatives inside this post.
@@ -580,6 +834,9 @@ function carouselImage(carousel) {
 }
 
 function carouselPayload(carousel, sourcePayload) {
+  const { left, top, width, height } = carousel.stage
+  const video = [...carousel.root.querySelectorAll('video')].find(el => rectContainsPoint(el.getBoundingClientRect(), left + width / 2, top + height / 2))
+  if (video) return videoPayload(video)
   const image = carouselImage(carousel)
   if (!image) return null
   const imageUrl = preferredCompatibleUrl(
@@ -589,8 +846,7 @@ function carouselPayload(carousel, sourcePayload) {
     image.getAttribute('data-original'), image.getAttribute('data-src')
   )
   if (!imageUrl) return null
-  return { ...sourcePayload, imageUrl, altText: image.alt || sourcePayload.altText,
-    imageWidth: positiveInteger(image.naturalWidth), imageHeight: positiveInteger(image.naturalHeight) }
+  return buildPayload(imageUrl, image.alt || sourcePayload.altText, image.naturalWidth, image.naturalHeight)
 }
 
 async function advanceCarousel(carousel, direction) {
@@ -606,7 +862,96 @@ async function advanceCarousel(carousel, direction) {
   return false
 }
 
+function activeNoteIndex({ root, track }) {
+  const active = track.querySelector(':scope > .swiper-slide-active')
+  const index = active && noteSlideIndex(active)
+  if (index != null) return index
+  const bullets = [...root.querySelectorAll('.swiper-pagination-bullet')]
+  const selected = bullets.findIndex((item) => item.classList.contains('swiper-pagination-bullet-active'))
+  if (selected >= 0) return selected
+  const current = Number(noteCounter(root)?.[1])
+  return current > 0 ? current - 1 : noteSlides(track).indexOf(active)
+}
+
+async function readNoteCarousel(carousel, sourcePayload, onProgress) {
+  const { root, track, count } = carousel
+  const initial = activeNoteIndex(carousel)
+  const limit = Math.min(count, MAX_GROUP_IMAGES)
+  const collected = new Map()
+  const sameNote = () => track.isConnected && root.contains(track) && location.href === sourcePayload.pageUrl
+  // Read the complete track before clicking anything. Looping Swipers may
+  // reorder slides, and offscreen images need not have a natural size yet.
+  const scan = () => {
+    if (!sameNote()) return
+    const slides = noteSlides(track)
+    for (const [position, slide] of slides.entries()) {
+      let index = noteSlideIndex(slide)
+      if (index == null && slides.length === count) index = position
+      if (index == null && slide.matches('.swiper-slide-active')) index = activeNoteIndex(carousel)
+      if (index == null) continue
+      if (index < 0 || index >= limit || collected.has(index)) continue
+      const video = slide.querySelector('video')
+      if (video) {
+        const videoItem = videoPayload(video)
+        if (videoItem) { collected.set(index, videoItem); onProgress(collected.size) }
+        continue
+      }
+      const media = noteSlideMedia(slide)
+      if (!media) continue
+      const { element: image, imageUrl } = media
+      collected.set(index, buildPayload(imageUrl, image.alt, image.naturalWidth, image.naturalHeight))
+      onProgress(collected.size)
+    }
+  }
+  const moveTo = async (target) => {
+    for (let step = 0; step < MAX_GROUP_IMAGES && sameNote(); step++) {
+      const current = activeNoteIndex(carousel)
+      if (current === target) return true
+      if (current < 0) return false
+      const control = carouselControl(carousel, current < target ? 'next' : 'previous') ||
+        root.querySelectorAll('.swiper-pagination-bullet')[target]
+      if (!control) return false
+      control.click()
+      for (let i = 0; i < 20 && sameNote() && activeNoteIndex(carousel) === current; i++) {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+      }
+      if (!sameNote() || activeNoteIndex(carousel) === current) return false
+      // Let the transition finish before sending another click.
+      await new Promise((resolve) => setTimeout(resolve, 350))
+      scan()
+    }
+    return sameNote() && activeNoteIndex(carousel) === target
+  }
+  scan()
+  let restored = true
+  if (collected.size < limit && initial >= 0) {
+    try {
+      for (let i = 0; i < limit && sameNote(); i++) {
+        if (collected.has(i)) continue
+        if (!await moveTo(i)) break
+        for (let retry = 0; retry < 10 && sameNote() && !collected.has(i); retry++) {
+          await new Promise((resolve) => setTimeout(resolve, 100))
+          scan()
+        }
+      }
+    } finally {
+      restored = await moveTo(initial)
+    }
+  }
+  if (!sameNote()) throw new Error('笔记已切换，请重试')
+  const payloads = new Map()
+  for (const [, payload] of [...collected].sort(([a], [b]) => a - b)) {
+    if (!payloads.has(payload.imageUrl)) payloads.set(payload.imageUrl, payload)
+  }
+  return { payloads: [...payloads.values()], incomplete: collected.size < count || !restored }
+}
+
 async function readCarousel(carousel, sourcePayload, onProgress = () => undefined) {
+  if (carousel.staticGroup) {
+    const items = readPostMedia(carousel.root)
+    return { payloads: items.slice(0, MAX_GROUP_IMAGES), incomplete: items.length > MAX_GROUP_IMAGES }
+  }
+  if (carousel.track) return readNoteCarousel(carousel, sourcePayload, onProgress)
   const initial = carouselPayload(carousel, sourcePayload)
   if (!initial) return { payloads: [], incomplete: true }
   let stepsBack = 0, stepsForward = 0, incomplete = false

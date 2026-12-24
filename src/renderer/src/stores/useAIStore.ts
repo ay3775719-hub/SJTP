@@ -55,6 +55,8 @@ export const useAIStore = create<AIState>((set, get) => ({
     try { const results = await museApi.ai.detectLocalProviders(); set((state) => ({ health: { ...state.health, ...Object.fromEntries(results.map((item) => [item.providerId, item])) }, models: { ...state.models, ...Object.fromEntries(results.map((item) => [item.providerId, item.models])) } })) } catch { /* silent detection */ }
   },
   refreshModels: async (providerId) => {
+    // CLI connection checks already return the fresh catalog and login guidance.
+    if (providerId === 'doubao-cli' || providerId === 'workbuddy-cli') return get().testConnection(providerId)
     set({ loadingProvider: true, error: null })
     try { const models = await museApi.ai.listModels(providerId); set((state) => ({ models: { ...state.models, [providerId]: models }, loadingProvider: false })) }
     catch (error) { set({ loadingProvider: false, error: messageFor(error) }) }

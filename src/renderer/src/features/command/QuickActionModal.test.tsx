@@ -17,7 +17,7 @@ vi.mock('../../api/client', () => ({ museApi: api }))
 const folder = (id: string, name: string, parentId: string | null): Folder => ({ id, name, parentId, assetCount: 0, createdAt: '' })
 const bootstrap: BootstrapPayload = {
   appVersion: 'test', libraryName: 'Library', libraryPath: 'library', platform: 'win32',
-  stats: { total: 0, unclassified: 0, recentlyAdded: 0, recentlyOpened: 0, favorites: 0, trash: 0 },
+  stats: { total: 0, unclassified: 0, recentlyAdded: 0, videos: 0, recentlyOpened: 0, favorites: 0, trash: 0 },
   preferences: { sidebarWidth: 243, inspectorWidth: 402, galleryZoom: 0.48, galleryView: 'masonry' },
   folders: [
     folder('poses', '姿势', null), folder('side', '侧面', 'poses'),
@@ -107,6 +107,21 @@ describe('QuickActionModal', () => {
     await key('Enter')
     expect(setQuery).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ recent: 'opened', folderId: undefined }), undefined)
     expect(onClose).toHaveBeenCalledOnce()
+  })
+
+  it('jumps to videos', async () => {
+    render()
+    filter('视频')
+    await key('Enter')
+    expect(setQuery).toHaveBeenCalledWith(expect.objectContaining({ mediaType: 'video', deleted: false }), undefined)
+  })
+
+  it('clears the video filter when jumping back to the entire library', async () => {
+    useAssetStore.setState({ query: { mediaType: 'video' } })
+    render()
+    filter('全部素材')
+    await key('Enter')
+    expect(setQuery).toHaveBeenLastCalledWith(expect.objectContaining({ mediaType: undefined }), undefined)
   })
 
   it('closes on Escape without running the highlighted action', async () => {

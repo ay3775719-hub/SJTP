@@ -122,6 +122,7 @@ function matchesMetadataFilters(asset: Asset, query: AssetQuery, folders: readon
     ? (Math.abs(asset.width - asset.height) * 20 <= longEdge ? 'square' : asset.width < asset.height ? 'portrait' : 'landscape')
     : undefined
   return (!folderIds || asset.folderIds.some(id => folderIds.has(id))) &&
+    (!query.mediaType || (asset.mediaType ?? 'image') === query.mediaType) &&
     (!query.unclassified || asset.folderIds.length === 0) &&
     (!tagIds?.length || tagIds.every((id) => asset.tags.some((tag) => tag.id === id))) &&
     (query.favorite === undefined || asset.favorite === query.favorite) &&
@@ -222,7 +223,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       if (scope === 'updated' && updatedAssetIds?.length && updatedAssetIds.length <= MAX_INCREMENTAL_ASSET_UPDATES) {
         const { query } = state
         // SQLite evaluates Lab matches, including newly analyzed colors on already visible assets.
-        const needsFullRefresh = Boolean(state.similarity || query.smartCollectionId || query.search || query.naturalSearch || query.searchResultSetId || query.sourceDomains?.length || query.sourceTypes?.length || query.similarColorHex)
+        const needsFullRefresh = Boolean(state.similarity || query.huntTaskId || query.smartCollectionId || query.search || query.naturalSearch || query.searchResultSetId || query.sourceDomains?.length || query.sourceTypes?.length || query.similarColorHex)
         const beforeFetch = get()
         if (!needsFullRefresh || beforeFetch.previewContext || beforeFetch.previousGalleryView || beforeFetch.compareAssetIds.length) {
           const latest = new Map(await Promise.all([...new Set(updatedAssetIds)].map(async id => [id, await museApi.assets.get(id)] as const)))

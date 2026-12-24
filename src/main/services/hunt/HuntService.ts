@@ -1,0 +1,986 @@
+import { OpenCliHuntProvider, checkOpenCliSupport } from './providers/OpenCliHuntProvider'
+import { collectorIdSchema, defaultCollector, defaultBrain } from '@shared/schemas/hunt'
+import type { CollectorId, CollectorStatus, EngineSelection, EngineId } from '@shared/types/domain'
+import type { HuntCodex } from '../ai/engines/CodexStructuredEngine'
+import { StructuredEngineRegistry } from '../ai/engines/StructuredEngineRegistry'
+import { EngineError } from '../ai/engines/StructuredEngine'
+import type { DatabaseSync } from 'node:sqlite'
+import { join } from 'node:path'
+import { setTimeout as delay } from 'node:timers/promises'
+import type {
+  HuntCapabilities,
+  HuntDetail,
+  HuntEvent,
+  HuntGroup,
+  HuntInput,
+  HuntItem,
+  HuntPatch,
+  HuntPlan,
+  HuntReceipt,
+  HuntSubmission,
+  HuntTask
+} from '@shared/types/domain'
+import { defaultPlan, huntConfigPatch, huntGroupSchema, huntPlanSchema, huntStartSchema } from '@shared/schemas/hunt'
+import { MuseError } from '../../errors'
+import { HuntRepository } from '../../database/repositories/HuntRepository'
+import type { AssetRepository } from '../../database/repositories/AssetRepository'
+import { runTransaction } from '../../database/transaction'
+import type { LibraryDirectories } from '../filesystem/LibraryPaths'
+import type { AssetImporter } from '../assets/AssetImporter'
+import type { VideoMetadataExtractor } from '../assets/videoMetadata'
+import { HuntIntentPlanner, type HuntTurn } from './HuntIntentPlanner'
+import { HuntImageEvaluator } from './HuntImageEvaluator'
+import { HuntCoverClassifier } from './HuntCoverClassifier'
+import { directImport, HuntImportService, policyDecision, taskAttribution } from './HuntImportService'
+import { HuntStagingService, AuthRequired, localRejection, type DownloadOptions } from './HuntStagingService'
+import { assertTransition, groupState, HuntPause } from './HuntStateMachine'
+import { HuntScheduler, inBatches } from './HuntScheduler'
+import { EgoBrowserHuntProvider } from './providers/EgoBrowserHuntProvider'
+import {
+  discoverySchema,
+  platformForUrl,
+  postKeyForUrl,
+  type Challenge,
+  type StagedMedia,
+  type HuntProvider
+} from './providers/HuntProvider'
+
+interface Dependencies extends DownloadOptions {
+  engines?: StructuredEngineRegistry
+  db: DatabaseSync
+  library: LibraryDirectories
+  assets: AssetRepository
+  importer: AssetImporter
+  extractVideo: VideoMetadataExtractor
+  provider?: HuntProvider
+  providers?: Record<CollectorId, HuntProvider>
+  offline?: boolean
+  rateLimitRetryDelayMs?: number
+  codex: HuntCodex
+  emit?: (event: HuntEvent) => void
+  onImported?: (id: string) => void
+}
+
+const message = (error: unknown) => (error instanceof Error ? error.message : '找图操作失败')
+const kind = (items: HuntSubmission['items']) =>
+  items.some((i) => i.mediaType !== items[0]?.mediaType) ? 'mixed' : items[0]!.mediaType
+const mediaOnly = (i: HuntItem) => i.role === 'media'
+
+function stagedFields(item: HuntItem, data: StagedMedia, task: HuntTask): Partial<HuntItem> {
+  const reason = mediaOnly(item) ? localRejection({ ...item, ...data }, task.plan!) : null
+  const state = reason ? (task.savePolicy === 'stage_all' ? 'review' : 'rejected') : 'staged'
+  return { ...data, state, reason, errorMessage: null, decision: reason ? 'reject' : null }
+}
+
+function publicationCutoff(period: HuntPlan['publishTime']) {
+  const date = new Date()
+  if (period === 'anytime') return 0
+  if (period === 'half-year') date.setUTCMonth(date.getUTCMonth() - 6)
+  else date.setUTCDate(date.getUTCDate() - (period === 'week' ? 7 : 1))
+  return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate())
+}
+function applyPlan(plan: HuntPlan, patch: HuntPatch) {
+  const next = { ...plan }
+  for (const [key, value] of Object.entries(patch))
+    if (value !== undefined && Object.hasOwn(plan, key)) Object.assign(next, { [key]: value })
+  return huntPlanSchema.parse(next)
+}
+
+export class HuntService {
+  readonly engines: StructuredEngineRegistry
+  private readonly repo: HuntRepository
+  private readonly staging: HuntStagingService
+  private readonly imports: HuntImportService
+  private readonly providers: Record<CollectorId, HuntProvider>
+  private readonly planner: HuntIntentPlanner
+  private readonly evaluator: HuntImageEvaluator
+  private readonly classifier: HuntCoverClassifier
+  private readonly publications = new Map<string, Promise<void>>()
+  private readonly scheduler = new HuntScheduler((id, signal) => this.run(id, signal))
+
+  constructor(private readonly deps: Dependencies) {
+    this.engines = deps.engines ?? new StructuredEngineRegistry(deps.db, deps.codex, deps.offline)
+    this.repo = new HuntRepository(deps.db)
+    this.repo.recoverInterruptedTasks()
+    this.staging = new HuntStagingService(this.repo, deps.library, deps.extractVideo, deps)
+    this.providers = deps.providers ?? {
+      'ego-browser': deps.provider ?? new EgoBrowserHuntProvider(deps.offline),
+      opencli: new OpenCliHuntProvider(this.staging, { offline: deps.offline })
+    }
+    this.imports = new HuntImportService(this.repo, this.staging, deps.importer, deps.assets, (item) => {
+      this.emitItem(item)
+      this.refreshGroup(item.groupId)
+      if (item.assetId) deps.onImported?.(item.assetId)
+    })
+    this.planner = new HuntIntentPlanner()
+    this.evaluator = new HuntImageEvaluator()
+    this.classifier = new HuntCoverClassifier()
+  }
+
+  private emitItem(item: HuntItem) {
+    this.deps.emit?.({ type: 'item', taskId: item.taskId, groupId: item.groupId, itemId: item.id })
+  }
+  private item(item: HuntItem, patch: Partial<HuntItem>) {
+    this.repo.updateItem(item.id, patch)
+    this.emitItem(item)
+  }
+  private group(group: HuntGroup, patch: Partial<HuntGroup>) {
+    this.repo.updateGroup(group.id, patch)
+    this.deps.emit?.({ type: 'group', taskId: group.taskId, groupId: group.id })
+  }
+  private refreshGroup(id: string) {
+    const items = this.repo.groupItems(id).filter(mediaOnly)
+    if (items.length) this.group(this.repo.getGroup(id), { state: groupState(items) })
+  }
+  private transition(id: string, state: HuntTask['state'], patch: Partial<HuntTask> = {}) {
+    assertTransition(this.repo.getTask(id).state, state)
+    this.repo.updateTask(id, { state, pauseReason: null, errorMessage: null, ...patch })
+    this.deps.emit?.({ type: 'task', taskId: id })
+    return this.repo.getTask(id)
+  }
+  private checkpoint(id: string, data: HuntTask['checkpoint']) {
+    this.repo.updateTask(id, { checkpoint: { ...this.repo.getTask(id).checkpoint, ...data } })
+  }
+
+  listTasks() {
+    return this.repo.listTasks().map((t) => ({ ...t, stats: this.repo.stats(t.id) }))
+  }
+  getTaskDetail(id: string): HuntDetail {
+    return {
+      ...this.repo.getTask(id),
+      stats: this.repo.stats(id),
+      activeAssetIds: this.repo.activeAssetIds(id),
+      groups: this.repo.listGroups(id),
+      items: this.repo.listItems(id)
+    }
+  }
+  getBrainConfig() {
+    return this.engines.config
+  }
+  setBrainConfig(selection: EngineSelection) {
+    return this.engines.set(selection)
+  }
+  listEngineModels(id: EngineId, force?: boolean) {
+    return this.engines.list(id, force)
+  }
+  testEngineVision(selection: EngineSelection) {
+    return this.engines.testVision(selection)
+  }
+  getDefaultBrain() {
+    return this.engines.current
+  }
+  getDefaultCollector(): CollectorId {
+    const row = this.deps.db.prepare("SELECT value FROM settings WHERE key='hunt.collector'").get()
+    return row?.value === 'opencli' ? 'opencli' : defaultCollector
+  }
+  setCollectorConfig(value: CollectorId) {
+    const collector = collectorIdSchema.parse(value)
+    this.deps.db
+      .prepare(
+        "INSERT INTO settings(key,value,updated_at) VALUES('hunt.collector',?,datetime('now')) ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at"
+      )
+      .run(collector)
+    return this.collectorSnapshot()
+  }
+  refreshCollectors() {
+    return this.collectorSnapshot(true)
+  }
+  private providerFor(task: HuntTask) {
+    return this.providers[task.config.collector ?? defaultCollector]
+  }
+  async getCapabilities(): Promise<HuntCapabilities> {
+    await this.engines.refreshAccount()
+    return this.collectorSnapshot()
+  }
+  private async collectorSnapshot(force = false): Promise<HuntCapabilities> {
+    const describe = async (id: CollectorId): Promise<CollectorStatus> => {
+      const provider = this.providers[id]
+      if (provider.checkHealth) return provider.checkHealth(force)
+      const available = provider.capabilities.available
+      return {
+        id,
+        available,
+        connected: available,
+        supportedPlatforms:
+          id === 'opencli' ? ['xiaohongshu', 'douyin', 'instagram'] : ['xiaohongshu', 'douyin', 'instagram', 'web']
+      }
+    }
+    const [ego, opencli] = await Promise.all([describe('ego-browser'), describe('opencli')])
+    const brain = this.engines.config
+    const codex = brain.statuses['codex-chatgpt']
+    return {
+      brain,
+      activeEngine: { ...brain.selections[brain.engineId], ...brain.statuses[brain.engineId] },
+      collector: this.getDefaultCollector(),
+      collectors: { 'ego-browser': ego, opencli },
+      egoBrowserAvailable: ego.available,
+      codexConnected: codex.connected,
+      codexUsage: codex.usage ?? null,
+      schedulerStatus: this.engines.scheduler.status()
+    }
+  }
+  idle(id: string) {
+    return this.scheduler.idle(id)
+  }
+  previewPath(itemId: string) {
+    return this.staging.path(this.repo.getItem(itemId), true)
+  }
+  mediaPath(itemId: string) {
+    const item = this.repo.getItem(itemId)
+    if (
+      item.role !== 'media' ||
+      item.mediaType !== 'video' ||
+      item.state === 'cache_missing' ||
+      (item.expiresAt && Date.parse(item.expiresAt) <= Date.now())
+    )
+      return null
+    return this.staging.path(item)
+  }
+  assignTaskFolder(id: string, folderId: string) {
+    const count = runTransaction(this.deps.db, () => {
+      const task = this.repo.getTask(id)
+      if (!this.deps.db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId)) throw Error('文件夹已不存在')
+      const changed = this.deps.assets.attachToFolderInTransaction(this.repo.activeAssetIds(id), folderId)
+      this.repo.updateTask(id, { folderId, config: { ...task.config, folderId } })
+      return changed
+    })
+    this.deps.emit?.({ type: 'task', taskId: id })
+    return count
+  }
+  trashTaskAssets(id: string, expectedIds: string[]) {
+    const ids = this.repo.activeAssetIds(id)
+    const expected = new Set(expectedIds)
+    if (ids.length !== expected.size || ids.some((assetId) => !expected.has(assetId)))
+      throw Error('任务素材已变化，请刷新后重新确认')
+    if (ids.length) this.deps.assets.softDelete(ids)
+    this.deps.emit?.({ type: 'task', taskId: id })
+    return ids.length
+  }
+  continueMoreGroups(id: string) {
+    const source = this.repo.getTask(id)
+    if (!['completed', 'stopped'].includes(source.state) || source.mode !== 'keyword' || !source.plan)
+      throw Error('只能续抓已有方案的已完成或已停止关键词任务')
+    const next = runTransaction(this.deps.db, () => {
+      const task = this.createTask({
+        ...source.config,
+        mode: 'keyword',
+        title: source.title,
+        prompt: source.prompt,
+        requestKey: undefined,
+        platforms: source.platforms,
+        folderId: source.folderId,
+        savePolicy: source.savePolicy,
+        autoRun: true,
+        dedupeAcrossTasks: true,
+        brain: source.config.brain ?? defaultBrain,
+        collector: source.config.collector ?? defaultCollector
+      })
+      this.repo.updateTask(task.id, {
+        plan: source.plan,
+        checkpoint: { modelId: source.checkpoint?.modelId, modelName: source.checkpoint?.modelName }
+      })
+      return task
+    })
+    return this.start(next.id)
+  }
+  cleanupExpiredCache() {
+    return this.staging.cleanupExpired()
+  }
+  detectMissingCache() {
+    return this.staging.cleanupExpired(true)
+  }
+  rescueItems(ids: string[]) {
+    return this.imports.rescueItems(ids)
+  }
+  rejectItems(ids: string[]) {
+    this.imports.rejectItems(ids)
+  }
+  approveGroup(id: string) {
+    return this.rescueItems(
+      this.repo
+        .groupItems(id)
+        .filter((i) => mediaOnly(i) && ['review', 'rejected'].includes(i.state))
+        .map((i) => i.id)
+    )
+  }
+
+  private createTask(input: HuntInput) {
+    const brain = input.brain ?? this.engines.current
+    const collector = input.collector ?? this.getDefaultCollector()
+    if (collector === 'opencli' && input.mode !== 'current_page') {
+      const links = input.links ?? []
+      if (input.mode === 'links' || (!input.mode && links.length)) {
+        for (const url of links) checkOpenCliSupport(platformForUrl(url), false)
+      } else {
+        if (!input.platforms) input = { ...input, platforms: ['xiaohongshu', 'douyin'] }
+        for (const platform of input.platforms ?? []) checkOpenCliSupport(platform, true)
+      }
+    }
+    return this.repo.createTask({ ...input, brain, collector }, this.engines.modelName(brain.engineId, brain.modelId))
+  }
+
+  planPrompt(input: HuntInput) {
+    return this.createAndStart({ ...input, autoRun: false })
+  }
+  async createAndStart(raw: HuntInput | { taskId: string }): Promise<HuntTask> {
+    const input = huntStartSchema.parse(raw)
+    if ('taskId' in input) {
+      const task = this.repo.getTask(input.taskId)
+      if (task.state !== 'draft' || !task.plan) throw Error('请先确认已生成的草案')
+      this.updateTaskConfig(task.id, { autoRun: true })
+      return this.start(task.id)
+    }
+    const existing = input.requestKey && this.repo.findTask(input.requestKey)
+    if (existing) return existing
+    const task = this.createTask(input)
+    if (!input.prompt) {
+      this.savePlan(task, defaultPlan(''))
+      if (!input.autoRun || task.mode === 'current_page') return this.repo.getTask(task.id)
+    }
+    const started = this.start(task.id)
+    if (!input.autoRun) {
+      await this.idle(task.id)
+      return this.repo.getTask(task.id)
+    }
+    return started
+  }
+  private start(id: string) {
+    const task = this.repo.getTask(id)
+    if (task.plan && task.mode === 'current_page' && !this.repo.listGroups(id).length) return task
+    const next = this.transition(id, task.plan ? 'running' : 'planning')
+    this.scheduler.enqueue(id)
+    return next
+  }
+  pauseTask(id: string) {
+    return this.pause(id, 'user')
+  }
+  private pause(id: string, reason: string) {
+    const task = this.transition(id, 'paused', { pauseReason: reason })
+    this.scheduler.cancel(id)
+    this.repo.resetWork(id)
+    return task
+  }
+  resumeTask(id: string) {
+    const task = this.repo.getTask(id)
+    if (!['paused', 'failed'].includes(task.state)) throw Error('任务未暂停')
+    if (task.state === 'failed' && task.config.collector === 'opencli') {
+      for (const g of this.repo.listGroups(id)) {
+        if (g.state === 'failed' && !this.repo.groupItems(g.id).some(mediaOnly))
+          this.group(g, { state: 'discovered', errorMessage: null })
+      }
+    }
+    return this.start(id)
+  }
+  stopTask(id: string) {
+    const task = this.transition(id, 'stopped')
+    this.scheduler.cancel(id)
+    this.repo.resetWork(id)
+    if (!task.checkpoint?.spaceName)
+      void this.providerFor(task)
+        .dispose(id)
+        .catch(() => undefined)
+    return task
+  }
+  archiveTask(id: string) {
+    return this.transition(id, 'archived')
+  }
+  async deleteTask(id: string) {
+    const provider = this.providerFor(this.repo.getTask(id))
+    const items = this.repo.listItems(id)
+    this.scheduler.cancel(id)
+    this.repo.deleteTask(id)
+    this.deps.emit?.({ type: 'deleted', taskId: id })
+    await Promise.all(items.map((item) => this.staging.remove(item)))
+    await provider.dispose(id).catch(() => undefined)
+  }
+  updateTaskConfig(id: string, raw: HuntPatch) {
+    const patch = huntConfigPatch.parse(raw),
+      task = this.repo.getTask(id)
+    const { turnCap, savePolicy, folderId, createGroupSubfolders, mediaFilter, brain } = patch
+    if (!brain) delete patch.brain // Explicit undefined over IPC must preserve the task snapshot.
+    if (brain && !['draft', 'paused', 'failed'].includes(task.state)) {
+      throw new MuseError('HUNT_ENGINE_LOCKED', '请先暂停任务再切换 AI 引擎')
+    }
+    runTransaction(this.deps.db, () => {
+      let checkpoint: HuntTask['checkpoint'] | undefined
+      if (brain) {
+        // Older evaluations had no item-level attribution. Pin it before replacing the task snapshot.
+        for (const item of this.repo.listItems(id)) {
+          if (item.analysis && !item.analysis.attribution) {
+            this.repo.updateItem(item.id, { analysis: { ...item.analysis, attribution: taskAttribution(task) } })
+          }
+        }
+        checkpoint = {
+          ...task.checkpoint,
+          modelId: brain.modelId === 'auto' ? undefined : brain.modelId,
+          modelName: this.engines.modelName(brain.engineId, brain.modelId)
+        }
+      }
+      this.repo.updateTask(id, {
+        turnCap,
+        savePolicy,
+        folderId,
+        createGroupSubfolders,
+        mediaFilter,
+        checkpoint,
+        pauseReason:
+          brain && task.state === 'paused' && /^(engine_|codex_)/.test(task.pauseReason ?? '')
+            ? 'engine_changed'
+            : undefined,
+        config: { ...task.config, ...patch },
+        plan: task.plan && applyPlan(task.plan, patch)
+      })
+    })
+    this.deps.emit?.({ type: 'task', taskId: id })
+    return this.repo.getTask(id)
+  }
+
+  submitExtensionGroup(requestId: string, raw: HuntSubmission): HuntReceipt {
+    const input = huntGroupSchema.parse(raw)
+    const receipt = runTransaction(this.deps.db, () => {
+      const requestKey = 'extension-' + requestId
+      const task = input.taskId
+        ? this.repo.getTask(input.taskId)
+        : (this.repo.findTask(requestKey) ??
+          this.createTask({
+            requestKey,
+            title: input.title,
+            mode: 'current_page',
+            skipEvaluation: true,
+            platforms: [input.provider],
+            perGroupLimit: Math.max(12, input.items.length)
+          }))
+      const groups = this.repo.listGroups(task.id)
+      const previous = task.checkpoint?.requests?.[requestId]
+      const existing = groups.find(
+        (g) => g.id === previous || (g.provider === input.provider && g.postKey === input.postKey)
+      )
+      if (existing)
+        return {
+          accepted: true as const,
+          taskId: task.id,
+          groupId: existing.id,
+          itemCount: this.repo.groupItems(existing.id).filter(mediaOnly).length,
+          added: false
+        }
+      if (!['draft', 'running', 'completed'].includes(task.state)) throw Error('任务无法接收新组')
+      if (
+        groups.length >= task.config.targetGroups ||
+        input.items.length > task.config.perGroupLimit ||
+        this.repo.listItems(task.id).filter(mediaOnly).length + input.items.length > task.config.maxTotalItems
+      )
+        throw Error('组图超过当前任务上限')
+      const group = this.repo.createGroup(task.id, { ...input, mediaKind: kind(input.items) })
+      for (const item of input.items) this.repo.createItem(task.id, group.id, item)
+      if (!task.plan) this.savePlan(task, defaultPlan(''))
+      this.checkpoint(task.id, { requests: { ...task.checkpoint?.requests, [requestId]: group.id } })
+      this.repo.updateTask(task.id, {
+        state: 'running',
+        mode: task.state === 'draft' ? 'current_page' : task.mode,
+        config: { ...task.config, autoRun: true }
+      })
+      return { accepted: true as const, taskId: task.id, groupId: group.id, itemCount: input.items.length, added: true }
+    })
+    const { added, ...result } = receipt
+    if (added) {
+      this.deps.emit?.({ type: 'group', taskId: result.taskId, groupId: result.groupId })
+      this.deps.emit?.({ type: 'task', taskId: result.taskId })
+      this.scheduler.enqueue(result.taskId)
+    }
+    return result
+  }
+
+  private savePlan(task: HuntTask, raw: HuntPlan) {
+    const c = task.config
+    const { platforms: _, ...settings } = c
+    const plan = applyPlan(raw, {
+      ...settings,
+      mediaFilter: c.mediaFilter === 'all' ? raw.mediaFilter : c.mediaFilter,
+      targetGroups: c.targetGroups === 10 ? raw.targetGroups : c.targetGroups,
+      perGroupLimit: c.perGroupLimit === 12 ? raw.perGroupLimit : c.perGroupLimit
+    })
+    if (task.mode === 'links' && c.targetGroups === 10)
+      plan.targetGroups = Math.min(30, Math.max(plan.targetGroups, c.links.length))
+    if (c.platforms.join(',') !== defaultPlan('').platforms.join(',') || task.mode !== 'keyword')
+      plan.platforms = c.platforms
+    if (task.mode === 'keyword' && !plan.searchKeywords.length) plan.searchKeywords = [task.prompt.slice(0, 120)]
+    this.repo.updateTask(task.id, {
+      plan,
+      platforms: plan.platforms,
+      mediaFilter: plan.mediaFilter,
+      config: {
+        ...c,
+        platforms: plan.platforms,
+        mediaFilter: plan.mediaFilter,
+        targetGroups: plan.targetGroups,
+        perGroupLimit: plan.perGroupLimit
+      }
+    })
+  }
+
+  private async withRateRetry<T>(id: string, signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+    try {
+      return await run()
+    } catch (error) {
+      signal.throwIfAborted()
+      const code = (error as { code?: string })?.code
+      if (code !== 'engine_rate_limit' && code !== 'CODEX_RATE_LIMITED') throw error
+      const task = this.repo.getTask(id)
+      if (task.turnsUsed >= task.turnCap) throw new HuntPause('turn_cap')
+      const wait = this.deps.rateLimitRetryDelayMs ?? (this.deps.offline || process.env.VITEST ? 10 : 10_000)
+      await delay(wait, undefined, { signal })
+      signal.throwIfAborted()
+      // Re-enter the scheduler once. Only beforeTurn may reserve an actual attempt.
+      return run()
+    }
+  }
+
+  private async turn(id: string, signal: AbortSignal): Promise<HuntTurn> {
+    signal.throwIfAborted()
+    const task = this.repo.getTask(id)
+    if (task.turnsUsed >= task.turnCap) throw new HuntPause('turn_cap')
+    const snapshot = task.config.brain ?? defaultBrain
+    const { engineId, modelId, effort } = await this.engines.resolve({
+      ...snapshot,
+      modelId: task.checkpoint?.modelId ?? snapshot.modelId
+    })
+    signal.throwIfAborted()
+    if (!task.checkpoint?.modelId)
+      this.checkpoint(id, { modelId, modelName: this.engines.modelName(engineId, modelId) ?? task.checkpoint?.modelName })
+    const engine = this.engines.turns(engineId, (actual) => {
+      signal.throwIfAborted()
+      if (this.repo.getTask(id).checkpoint?.modelId !== actual)
+        this.checkpoint(id, { modelId: actual, modelName: this.engines.modelName(engineId, actual) })
+    })
+    return {
+      engine: {
+        runBatchTurn: (input) => this.withRateRetry(id, signal, () => engine.runBatchTurn(input)),
+        runStructuredTextTurn: (input) => this.withRateRetry(id, signal, () => engine.runStructuredTextTurn(input))
+      },
+      modelId,
+      workspacePath: join(this.deps.library.cache, 'hunt-codex'),
+      signal,
+      effort,
+      priority: 'hunt',
+      beforeTurn: () => {
+        signal.throwIfAborted()
+        if (!this.repo.reserveTurn(id)) throw new HuntPause('turn_cap')
+        const { turnsUsed, turnCap } = this.repo.getTask(id)
+        this.deps.emit?.({ type: 'budget', taskId: id, turnsUsed, turnCap })
+      }
+    }
+  }
+  private challenge(id: string, data: Challenge): never {
+    this.checkpoint(id, { spaceName: data.spaceName, pageUrl: data.pageUrl })
+    throw new HuntPause('auth_or_captcha')
+  }
+  private async run(id: string, signal: AbortSignal) {
+    try {
+      let task = this.repo.getTask(id)
+      if (!['planning', 'running'].includes(task.state)) return
+      if (!directImport(task)) this.engines.assertCloud()
+      if (!task.plan) {
+        const plan = await this.planner.plan(task, await this.turn(id, signal))
+        signal.throwIfAborted()
+        this.savePlan(this.repo.getTask(id), plan)
+        if (!this.repo.getTask(id).config.autoRun || task.mode === 'current_page') {
+          this.transition(id, 'draft')
+          return
+        }
+        task = this.transition(id, 'running')
+      }
+      // Resume publication before any new network request can pause this task again.
+      await this.publishEvaluated(id, signal)
+      signal.throwIfAborted()
+      const spaceName = task.checkpoint?.spaceName
+      if (spaceName) {
+        const auth = await this.providerFor(task).checkAuthStatus({ taskId: id, spaceName, signal })
+        signal.throwIfAborted()
+        if (auth.paused) this.challenge(id, auth)
+      }
+      await this.discover(task, signal)
+      signal.throwIfAborted()
+      await this.covers(id, signal)
+      signal.throwIfAborted()
+      await this.fetchGroups(id, signal)
+      signal.throwIfAborted()
+      do {
+        await this.processMedia(id, signal)
+        signal.throwIfAborted()
+      } while (this.repo.listItems(id).some((i) => mediaOnly(i) && i.state === 'pending'))
+      this.checkpoint(id, { spaceName: undefined, pageUrl: undefined })
+      this.transition(id, 'completed')
+      await this.providerFor(task)
+        .dispose(id)
+        .catch(() => undefined)
+    } catch (error) {
+      if (signal.aborted) return
+      if (error instanceof EngineError) {
+        this.pause(id, error.code)
+        return
+      }
+      if (error instanceof HuntPause) {
+        this.pause(id, error.reason)
+        return
+      }
+      if (error instanceof AuthRequired) {
+        this.pause(id, 'auth_or_captcha')
+        return
+      }
+      const code = (error as { code?: string })?.code
+      if (code === 'CODEX_RATE_LIMITED' || code === 'CODEX_USAGE_LIMIT' || code === 'CODEX_AUTH_REQUIRED') {
+        this.pause(
+          id,
+          code === 'CODEX_RATE_LIMITED'
+            ? 'engine_rate_limit'
+            : code === 'CODEX_USAGE_LIMIT'
+              ? 'engine_quota'
+              : 'codex_auth_required'
+        )
+        return
+      }
+      this.scheduler.cancel(id)
+      this.repo.resetWork(id)
+      this.transition(id, 'failed', { errorMessage: message(error) })
+    }
+  }
+
+  private async discover(task: HuntTask, signal: AbortSignal) {
+    const id = task.id
+    if (task.mode === 'current_page') return
+    const known = new Set(this.repo.listGroups(id).map((g) => g.provider + ':' + g.postKey))
+    const add = (raw: unknown) => {
+      const post = discoverySchema.parse(raw),
+        key = post.provider + ':' + post.postKey
+      if (known.has(key) || known.size >= this.repo.getTask(id).config.targetGroups) return
+      const group = runTransaction(this.deps.db, () => {
+        const group = this.repo.createGroup(id, post)
+        if (post.coverUrl)
+          this.repo.createItem(id, group.id, { position: 0, mediaType: 'image', mediaUrl: post.coverUrl }, 'cover')
+        return group
+      })
+      known.add(key)
+      this.deps.emit?.({ type: 'group', taskId: id, groupId: group.id })
+    }
+    if (task.mode === 'links') {
+      for (const pageUrl of task.config.links)
+        add({ pageUrl, postKey: postKeyForUrl(pageUrl), provider: platformForUrl(pageUrl), title: '', coverage: 'unknown' })
+      return
+    }
+    const plan = task.plan!
+    const history = task.config.dedupeAcrossTasks === false ? new Set<string>() : this.repo.listKnownPostKeys(id)
+    const platforms = [...new Set(task.platforms)]
+    const historySize = new Map<string, number>()
+    for (const key of history) {
+      const provider = key.slice(0, key.indexOf(':'))
+      historySize.set(provider, (historySize.get(provider) ?? 0) + 1)
+    }
+    const cutoff = publicationCutoff(plan.publishTime)
+    let skipped = 0,
+      filtered = 0
+    // Publish a whole keyword round together. A challenge never advances past an unsearched platform.
+    for (let index = task.checkpoint?.discoveryIndex ?? 0; index < plan.searchKeywords.length * platforms.length; ) {
+      const remaining = this.repo.getTask(id).config.targetGroups - known.size
+      if (remaining <= 0) break
+      const keyword = plan.searchKeywords[Math.floor(index / platforms.length)]!
+      const queues = []
+      for (const provider of platforms.slice(index % platforms.length)) {
+        const result = await this.providerFor(task).discoverByKeyword({
+          taskId: id,
+          signal,
+          spaceName: task.checkpoint?.spaceName,
+          provider,
+          keyword,
+          limit: Math.min(30, remaining * 2 + (historySize.get(provider) ?? 0)),
+          publishTime: plan.publishTime,
+          sort: plan.sort,
+          minLikes: plan.minLikes,
+          mediaFilter: task.mediaFilter
+        })
+        signal.throwIfAborted()
+        if (!Array.isArray(result)) this.challenge(id, result)
+        const rows = result.filter((post) => {
+          const key = provider + ':' + post.postKey
+          if (post.provider !== provider || known.has(key)) return false
+          if (history.has(key)) {
+            skipped++
+            return false
+          }
+          if (
+            (post.likes !== undefined && post.likes < plan.minLikes) ||
+            (cutoff && post.publishedAt && Date.parse(post.publishedAt) < cutoff)
+          ) {
+            filtered++
+            return false
+          }
+          return true
+        })
+        if (plan.sort === 'most-liked') rows.sort((a, b) => (b.likes ?? -1) - (a.likes ?? -1))
+        if (plan.sort === 'most-collected') rows.sort((a, b) => (b.collections ?? -1) - (a.collections ?? -1))
+        if (plan.sort === 'latest')
+          rows.sort((a, b) => (Date.parse(b.publishedAt ?? '') || 0) - (Date.parse(a.publishedAt ?? '') || 0))
+        queues.push(rows)
+        index++
+      }
+      while (queues.some((q) => q.length) && known.size < this.repo.getTask(id).config.targetGroups) {
+        for (const q of queues) {
+          const row = q.shift()
+          if (row) add(row)
+        }
+      }
+      if (known.size) this.checkpoint(id, { discoveryIndex: index })
+    }
+    if (!known.size && skipped) throw Error('本次符合条件的作品此前均已采集过，可关闭“跳过历史重复”或更换关键词')
+    if (!known.size && filtered) throw Error('未发现满足点赞和发布时间条件的新作品，请放宽筛选或更换关键词')
+    if (!known.size) throw Error('未发现可用作品，请检查登录状态、关键词或作品链接')
+  }
+
+  private limits(id: string) {
+    const task = this.repo.getTask(id)
+    return {
+      batchSize: task.config.batchSize,
+      concurrency: Math.min(task.config.concurrency, Math.max(1, task.turnCap - task.turnsUsed))
+    }
+  }
+
+  private saveStaged(item: HuntItem, data: StagedMedia, task: HuntTask, signal: AbortSignal) {
+    this.repo.updateItem(item.id, { ...stagedFields(item, data, task), attempts: Math.max(1, item.attempts) })
+    return mediaOnly(item) && task.config.dedupeAcrossTasks !== false && this.imports.reuseInTransaction(item.id, signal)
+  }
+  private stagedEvent(item: HuntItem) {
+    this.emitItem(item)
+    if (item.assetId) this.deps.onImported?.(item.assetId)
+  }
+  private async stageItems(id: string, items: HuntItem[], signal: AbortSignal) {
+    await inBatches(
+      items.filter((i) => i.state === 'pending'),
+      () => ({ batchSize: 1, concurrency: this.repo.getTask(id).config.concurrency }),
+      signal,
+      async (batch) => {
+        const item = batch[0]!
+        this.item(item, { state: 'downloading', attempts: item.attempts + 1 })
+        try {
+          const data = await this.staging.stage(item, signal)
+          if (signal.aborted) {
+            await this.staging.remove({ ...item, ...data })
+            signal.throwIfAborted()
+          }
+          const task = this.repo.getTask(id)
+          runTransaction(this.deps.db, () => {
+            this.repo.updateTask(id, { bytesUsed: task.bytesUsed + data.bytes })
+            this.saveStaged(this.repo.getItem(item.id), data, task, signal)
+          })
+          this.stagedEvent(this.repo.getItem(item.id))
+        } catch (error) {
+          signal.throwIfAborted()
+          if (error instanceof AuthRequired) throw error
+          this.item(item, { state: 'failed', errorMessage: message(error) })
+          if (!mediaOnly(item))
+            this.group(this.repo.getGroup(item.groupId), { coverDecision: 'review', coverReason: '封面不可用' })
+        }
+      }
+    )
+  }
+  private async covers(id: string, signal: AbortSignal) {
+    await this.stageItems(
+      id,
+      this.repo.listItems(id).filter((i) => !mediaOnly(i)),
+      signal
+    )
+    signal.throwIfAborted()
+    const items = this.repo.listItems(id).filter((i) => i.role === 'cover' && i.state === 'staged' && !i.decision)
+    await inBatches(
+      items,
+      () => this.limits(id),
+      signal,
+      async (batch) => {
+        const images = await Promise.all(
+          batch.map(async (i) => ({ assetId: i.groupId, path: await this.staging.requireFile(i, true) }))
+        )
+        const turn = await this.turn(id, signal)
+        signal.throwIfAborted()
+        const task = this.repo.getTask(id)
+        const results = await this.classifier.classify(images, task.plan!, turn)
+        signal.throwIfAborted()
+        for (const { groupId, decision, score, reason } of results) {
+          const item = batch.find((i) => i.groupId === groupId)!
+          const skip = decision === 'reject' && task.savePolicy !== 'stage_all'
+          this.group(this.repo.getGroup(groupId), {
+            coverDecision: decision,
+            coverReason: reason,
+            state: skip ? 'rejected' : 'discovered'
+          })
+          this.item(item, { state: skip ? 'rejected' : 'staged', decision, score, reason })
+        }
+      }
+    )
+  }
+  private async fetchGroups(id: string, signal: AbortSignal) {
+    for (const group of this.repo.listGroups(id)) {
+      signal.throwIfAborted()
+      if (group.state !== 'discovered' || this.repo.groupItems(group.id).some(mediaOnly)) continue
+      const remaining = this.repo.getTask(id).config.maxTotalItems - this.repo.listItems(id).filter(mediaOnly).length
+      if (remaining <= 0) {
+        this.group(group, { state: 'rejected', errorMessage: '已达总条目上限' })
+        continue
+      }
+      const task = this.repo.getTask(id)
+      const limit = Math.min(remaining, task.config.perGroupLimit)
+      this.group(group, { state: 'fetching' })
+      let staged: StagedMedia[] = []
+      let published = 0
+      try {
+        const result = await this.providerFor(task).fetchGroupByUrl({
+          taskId: id,
+          provider: group.provider,
+          pageUrl: group.pageUrl,
+          limit,
+          spaceName: task.checkpoint?.spaceName,
+          signal
+        })
+        if ('paused' in result) {
+          signal.throwIfAborted()
+          this.challenge(id, result)
+        }
+        const { staged: local, ...submission } = result
+        staged = local ?? []
+        signal.throwIfAborted()
+        const post = huntGroupSchema.parse(submission)
+        if (local && local.length !== post.items.length) throw Error('暂存条目数量不匹配')
+        const currentLimit = this.repo.getTask(id).config
+        const allowed = Math.min(
+          currentLimit.perGroupLimit,
+          currentLimit.maxTotalItems - this.repo.listItems(id).filter(mediaOnly).length
+        )
+        if (allowed <= 0) {
+          this.group(group, { state: 'rejected', errorMessage: '已达总条目上限' })
+          continue
+        }
+        const items = post.items.sort((a, b) => a.position - b.position).slice(0, allowed)
+        runTransaction(this.deps.db, () => {
+          const current = this.repo.getTask(id)
+          let bytes = 0
+          for (const media of items) {
+            const item = this.repo.createItem(id, group.id, media)
+            if (local) {
+              const data = local[media.position]!
+              bytes += data.bytes
+              this.saveStaged(item, data, current, signal)
+            }
+          }
+          if (bytes) this.repo.updateTask(id, { bytesUsed: current.bytesUsed + bytes })
+          this.repo.updateGroup(group.id, {
+            title: post.title || group.title,
+            note: post.note,
+            author: post.author,
+            mediaKind: kind(items),
+            expectedCount: post.expectedCount,
+            coverage: items.length < (post.expectedCount ?? post.items.length) ? 'partial' : post.coverage,
+            state: 'staged',
+            errorMessage: null
+          })
+        })
+        published = items.length
+        this.deps.emit?.({ type: 'group', taskId: id, groupId: group.id })
+        if (local) for (const item of this.repo.groupItems(group.id).filter(mediaOnly)) this.stagedEvent(item)
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof HuntPause || error instanceof AuthRequired) throw error
+        this.group(group, { state: 'failed', errorMessage: message(error) })
+        if (task.config.collector === 'opencli' && this.repo.listGroups(id).every((g) => g.state === 'failed')) throw error
+      } finally {
+        await Promise.all(staged.slice(published).map((data) => this.staging.remove({ taskId: id, ...data })))
+      }
+    }
+  }
+
+  private async processMedia(id: string, signal: AbortSignal) {
+    await this.stageItems(id, this.repo.listItems(id).filter(mediaOnly), signal)
+    signal.throwIfAborted()
+    if (directImport(this.repo.getTask(id))) {
+      await this.publishEvaluated(id, signal)
+      for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
+      return
+    }
+    const staged = this.repo.listItems(id).filter((i) => mediaOnly(i) && i.state === 'staged' && !i.decision)
+    await inBatches(
+      staged,
+      () => this.limits(id),
+      signal,
+      async (batch) => {
+        const images = await Promise.all(
+          batch.map(async (i) => ({ assetId: i.id, path: await this.staging.requireFile(i, true) }))
+        )
+        const turn = await this.turn(id, signal)
+        signal.throwIfAborted()
+        for (const item of batch) this.item(item, { state: 'evaluating' })
+        for (const groupId of new Set(batch.map((i) => i.groupId))) this.refreshGroup(groupId)
+        const task = this.repo.getTask(id)
+        const { results, modelId } = await this.evaluator.evaluate(images, task.plan!, turn)
+        const attribution = { engineId: task.config.brain?.engineId ?? defaultBrain.engineId, modelId }
+        signal.throwIfAborted()
+        // Persist the complete batch before any asynchronous import. A restart
+        // replays only publication, never another paid turn for a saved decision.
+        runTransaction(this.deps.db, () => {
+          for (const r of results)
+            this.repo.updateItem(r.itemId, {
+              state: 'staged',
+              decision: r.decision,
+              score: r.matchScore,
+              reason: r.reasons.join('，'),
+              flags: r.flags,
+              analysis: r.analysis && { ...r.analysis, attribution }
+            })
+        })
+        await this.publishEvaluated(
+          id,
+          signal,
+          results.map((r) => r.itemId)
+        )
+      },
+      'settle-in-flight'
+    )
+    signal.throwIfAborted()
+    for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
+  }
+
+  private async publishEvaluated(id: string, signal: AbortSignal, itemIds?: string[]) {
+    const previous = this.publications.get(id) ?? Promise.resolve()
+    const current = previous
+      .catch(() => undefined)
+      .then(async () => {
+        signal.throwIfAborted()
+        const items = itemIds ? itemIds.map((itemId) => this.repo.getItem(itemId)) : this.repo.listItems(id)
+        for (const item of items) {
+          signal.throwIfAborted()
+          if (!mediaOnly(item) || item.state !== 'staged') continue
+          const task = this.repo.getTask(id)
+          const direct = directImport(task)
+          if (!direct && !item.decision) continue
+          const decision = direct ? 'accept' : policyDecision(task, this.repo.getGroup(item.groupId), item)
+          if (decision === 'accept') {
+            try {
+              // importItem uses attribution saved atomically with this item's decision.
+              await this.imports.importItem(item, signal)
+              continue // the importer emits and refreshes the group after commit
+            } catch (error) {
+              signal.throwIfAborted()
+              this.item(item, { state: 'failed', errorMessage: message(error) })
+            }
+          } else {
+            this.item(item, { state: decision === 'review' ? 'review' : 'rejected' })
+          }
+          this.refreshGroup(item.groupId)
+        }
+      })
+    this.publications.set(id, current)
+    try {
+      await current
+    } finally {
+      if (this.publications.get(id) === current) this.publications.delete(id)
+    }
+  }
+  dispose() {
+    this.scheduler.dispose()
+  }
+}

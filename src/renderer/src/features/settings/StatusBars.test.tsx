@@ -5,10 +5,15 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { AIQueueStatus } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useNoticeStore } from '../../stores/useNoticeStore'
+import { AISettingsDialog } from './AISettingsDialog'
 import { AIQueueStatusBar } from './StatusBars'
 
 const { queueCleared } = vi.hoisted(() => ({ queueCleared: vi.fn() }))
-vi.mock('../../api/client', () => ({ museApi: { ai: { clearQueue: queueCleared } } }))
+vi.mock('../../api/client', () => ({ museApi: {
+  ai: { clearQueue: queueCleared },
+  desktop: { getLibraryPath: async () => 'test-library' },
+  webCollector: { status: async () => null }
+} }))
 
 const emptyQueue: AIQueueStatus = { queued: 0, analyzing: 0, completed: 0, failed: 0, paused: false, pauseReason: null }
 const openSettings = vi.fn()
@@ -66,6 +71,15 @@ describe('AIQueueStatusBar', () => {
     expect(useNoticeStore.getState().notice).toMatchObject({ message: '已清空 AI 分析队列', tone: 'success' })
   })
 
+  it.each([['doubao-cli', '豆包 AI'], ['workbuddy-cli', 'WorkBuddy AI']] as const)(
+    'labels the paused %s queue with its actual provider', (providerId, label) => {
+      renderStatus({ queued: 1, paused: true, pauseReason: 'engine_login', providerId })
+      const main = container.querySelector<HTMLButtonElement>('.status-bar-main')!
+      expect(main.textContent).toBe(label + ' 已暂停 · 剩余 1')
+      expect(main.title).toContain('重新登录')
+    }
+  )
+
   it('pauses a running queue', () => {
     renderStatus({ analyzing: 1, completed: 2 })
     expect(container.querySelector('.status-bar-main')?.textContent).toBe('AI 分析 2 / 3')
@@ -93,3 +107,25 @@ describe('AIQueueStatusBar', () => {
     expect(useNoticeStore.getState().notice).toMatchObject({ tone: 'error', detail: '数据库不可用' })
   })
 })
+
+it.each([['doubao-cli', '豆包 CLI', 'doubao login'], ['workbuddy-cli', 'WorkBuddy CLI', 'codebuddy']] as const)(
+  'offers %s without API credentials or endpoints', async (providerId, name, login) => {
+    useAIStore.setState({
+      settingsOpen: true,
+      providers: [{ id: providerId, name, kind: 'cloud', requiresApiKey: false, defaultBaseUrl: null,
+        recommendedConcurrency: 1, available: true, supportsBatchImages: true }],
+      settings: {
+        enabled: true, autoAnalyzeOnImport: false, concurrency: 1, runMode: 'cloud-only', providerId,
+        providerConfigs: { [providerId]: { modelId: 'auto', baseUrl: '' } },
+        configured: false, secretConfigured: false, cloudPrivacyAccepted: false
+      }
+    })
+    await act(async () => root.render(<AISettingsDialog />))
+    expect(container.querySelector('select[aria-label="AI 引擎"]')?.textContent).toContain(name)
+    expect(container.querySelector<HTMLSelectElement>('select[aria-label="图片识别模型"]')?.value).toBe('auto')
+    expect(container.textContent).toContain(login)
+    expect(container.textContent).toContain('测试连接')
+    expect(container.textContent).not.toContain('服务地址')
+    expect(container.querySelector('input[type=password]')).toBeNull()
+  }
+)

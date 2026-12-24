@@ -76,7 +76,7 @@ export interface ColorAnalysis {
 export type AIAnalysisStatus = 'not_analyzed' | 'queued' | 'analyzing' | 'completed' | 'failed'
 export type AITermType = 'object' | 'scene' | 'style' | 'mood' | 'lighting' | 'composition' | 'material' | 'usage' | 'semantic_color' | 'open_tag'
 export type AITermSource = 'ai' | 'manual' | 'system'
-export type AIProviderId = 'codex-chatgpt' | 'ollama' | 'lmstudio' | 'openai' | 'gemini' | 'anthropic' | 'openai-compatible'
+export type AIProviderId = 'codex-chatgpt' | 'doubao-cli' | 'workbuddy-cli' | 'ollama' | 'lmstudio' | 'openai' | 'gemini' | 'anthropic' | 'openai-compatible'
 export type AIRunMode = 'local-only' | 'cloud-only' | 'manual'
 export type AIProviderKind = 'local' | 'cloud' | 'custom'
 export type AIProviderHealthStatus = 'connected' | 'disconnected' | 'model_missing' | 'model_incompatible' | 'auth_failed' | 'rate_limited' | 'unknown'
@@ -353,7 +353,9 @@ export interface AIQueueStatus {
   completed: number
   failed: number
   paused: boolean
-  pauseReason?: 'manual' | 'usage_limit' | 'auth_required' | 'service_unavailable' | 'restart_checkpoint' | null
+  pauseReason?: 'manual' | 'usage_limit' | 'auth_required' | 'service_unavailable' | 'restart_checkpoint'
+    | 'engine_missing' | 'engine_login' | 'engine_quota' | 'engine_rate_limit' | 'engine_permission'
+    | 'engine_vision' | 'engine_unavailable' | 'engine_timeout' | 'local_only' | null
   providerId?: AIProviderId | null
 }
 
@@ -514,6 +516,8 @@ export interface SmartCollection {
 export type AssetOrientation = 'portrait' | 'landscape' | 'square'
 
 export interface AssetQuery {
+  huntTaskId?: string
+  mediaType?: 'image' | 'video'
   search?: string
   naturalSearch?: NaturalSearchExpression
   /** Ephemeral, Muse-owned ranked result set. Never place full asset ids in an agent thread. */
@@ -563,6 +567,7 @@ export interface SearchResultSetSummary {
 }
 
 export interface LibraryStats {
+  videos: number
   total: number
   unclassified: number
   recentlyAdded: number
@@ -669,6 +674,7 @@ export type DesktopAction =
   | { type: 'find-similar'; assetId: string }
   | { type: 'find-similar-group'; assetIds: string[] }
   | { type: 'open-duplicates' }
+  | { type: 'open-hunt-workbench'; taskId: string }
   | { type: 'open-ai-settings' }
   | { type: 'open-muse-ai' }
   | { type: 'copy-selection' }
@@ -764,3 +770,122 @@ export type MuseAgentEvent =
   | { type: 'turn-completed'; conversationId: string; turnId: string; status: 'completed' | 'interrupted' | 'failed' }
   | { type: 'state-changed' }
   | { type: 'error'; conversationId: string | null; code: string; message: string }
+
+import type { CollectorId, HuntConfig, HuntPlan, HuntSubmission } from '../schemas/hunt'
+import type { RawAIAnalysisResult } from '../schemas/ai'
+export type { CollectorId, HuntConfig, HuntPlan, HuntSubmission, HuntInput, HuntPatch, HuntMedia } from '../schemas/hunt'
+export type HuntPlatform = HuntSubmission['provider']
+export type HuntDecision = 'accept' | 'review' | 'reject'
+export type HuntFlags = { watermark:boolean; advertisement:boolean; collage:boolean; textPoster:boolean }
+interface HuntRecord { id:string; createdAt:string; updatedAt:string; errorMessage:string|null }
+export interface HuntTask extends HuntRecord {
+  requestKey:string
+  title:string
+  prompt:string
+  mode:'keyword'|'links'|'current_page'
+  platforms:HuntPlatform[]
+  mediaFilter:HuntConfig['mediaFilter']
+  savePolicy:HuntConfig['savePolicy']
+  state:'draft'|'planning'|'running'|'paused'|'completed'|'stopped'|'failed'|'archived'
+  pauseReason:string|null
+  plan:HuntPlan|null
+  config:HuntConfig
+  folderId:string|null
+  createGroupSubfolders:boolean
+  turnCap:number
+  turnsUsed:number
+  bytesUsed:number
+  checkpoint:{ spaceName?:string; pageUrl?:string; discoveryIndex?:number; modelId?:string; modelName?:string; requests?:Record<string,string> }|null
+}
+export interface HuntGroup extends HuntRecord {
+  taskId:string
+  provider:HuntPlatform
+  postKey:string
+  ordinal:number
+  pageUrl:string
+  title:string
+  author:string|null
+  note:string
+  expectedCount:number|null
+  coverage:'complete'|'partial'|'unknown'
+  mediaKind:'image'|'video'|'mixed'
+  coverDecision:HuntDecision|null
+  coverReason:string|null
+  state:'discovered'|'fetching'|'staged'|'evaluating'|'imported'|'review'|'rejected'|'paused'|'failed'
+  folderId:string|null
+}
+export interface HuntItem extends HuntRecord {
+  taskId:string
+  groupId:string
+  role:'cover'|'media'
+  mediaType:'image'|'video'
+  position:number
+  mediaUrl:string
+  posterUrl:string|null
+  width:number|null
+  height:number|null
+  durationMs:number|null
+  bytes:number
+  hash:string|null
+  cacheKey:string|null
+  previewCacheKey:string|null
+  expiresAt:string|null
+  state:'pending'|'downloading'|'staged'|'evaluating'|'imported'|'review'|'rejected'|'failed'|'cache_missing'
+  attempts:number
+  decision:HuntDecision|null
+  score:number|null
+  reason:string|null
+  flags:HuntFlags|null
+  analysis: (RawAIAnalysisResult & { attribution?: Pick<EngineSelection, 'engineId' | 'modelId'> }) | null
+  assetId:string|null
+  sourceId:string|null
+}
+export interface HuntStats { discoveredGroups:number; completedGroups:number; imported:number; review:number; rejected:number; failed:number }
+export type HuntSummary = HuntTask & { stats:HuntStats }
+export type HuntDetail = HuntSummary & { groups:HuntGroup[]; items:HuntItem[]; activeAssetIds:string[] }
+export type HuntReceipt = { accepted:true; taskId:string; groupId:string; itemCount:number }
+export type HuntEvent = { type:'task'|'group'|'item'|'budget'|'deleted'; taskId:string; groupId?:string; itemId?:string; turnsUsed?:number; turnCap?:number }
+export type { EngineId, EngineSelection } from '../schemas/hunt'
+import type {EngineId,EngineSelection} from '../schemas/hunt'
+export interface EngineModel {
+  id:string
+  name:string
+  efforts:string[]
+  defaultEffort:string
+  visionSupport:'direct'|'relay'|'unknown'|'unsupported'
+  isDefault?:boolean
+}
+export interface EngineStatus {
+  modelName?:string
+  available:boolean
+  connected:boolean
+  message:string
+  modelsCount:number
+  version?:string
+  usage?:CodexUsageState|null
+}
+export interface BrainConfig {
+  engineId: EngineId
+  selections: Record<EngineId,EngineSelection>
+  statuses: Record<EngineId,EngineStatus>
+}
+export interface EngineCatalog { models:EngineModel[]; status:EngineStatus }
+export interface CollectorStatus {
+  warning?: string
+  id: CollectorId
+  available: boolean
+  connected: boolean
+  version?: string
+  message?: string
+  supportedPlatforms: HuntPlatform[]
+}
+export interface HuntCapabilities {
+  collector: CollectorId
+  collectors: Record<CollectorId, CollectorStatus>
+  brain: BrainConfig
+  activeEngine: EngineSelection & EngineStatus
+  egoBrowserAvailable:boolean
+  codexConnected:boolean
+  codexUsage:CodexUsageState|null
+  schedulerStatus:{ running:number; queued:number; maxConcurrency:number }
+}

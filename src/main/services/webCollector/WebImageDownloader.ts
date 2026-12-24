@@ -113,6 +113,14 @@ export class WebImageDownloader {
     }
   }
 
+  async prepareDownloadedImage(path: string, url: URL, header: Buffer): Promise<DownloadedWebImage> {
+    const format = detectFormat(header)
+    if (!format) throw new WebDownloadError('unsupported_format', '不支持的图片格式')
+    const finalPath = join(this.tempRoot, `${basename(path, extname(path))}.${format.extension}`)
+    await rename(path, finalPath)
+    return this.prepareLibraryFile(finalPath, url, format, null)
+  }
+
   private async prepareLibraryFile(
     path: string,
     sourceUrl: URL,
@@ -198,8 +206,20 @@ async function electronNetRequest(url: URL, init: RequestInit): Promise<Response
 
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error) }
 
-async function assertPublicHttpUrl(url: URL): Promise<void> {
-  if (!['http:', 'https:'].includes(url.protocol)) throw new WebDownloadError('invalid_request', '仅支持 http/https 图片地址')
+// Origin-only metadata, never a request target. Media destinations still require
+// full DNS and public-address validation before each request and redirect.
+export function publicPageOrigin(value: string): string | undefined {
+  try {
+    const url = new URL(value)
+    if (url.username || url.password || !/^https?:$/.test(url.protocol)) return
+    const host = url.hostname.replace(/^\[|\]$|\.$/g, '')
+    if (isIP(host) ? !isPublicAddress(host) : !host.includes('.') || /\.(localhost|local|internal|lan|home|arpa)$/i.test(host)) return
+    return url.origin + '/'
+  } catch { return }
+}
+
+export async function assertPublicHttpUrl(url: URL): Promise<void> {
+  if (url.username || url.password || !['http:', 'https:'].includes(url.protocol)) throw new WebDownloadError('invalid_request', '仅支持 http/https 图片地址')
   const hostname = url.hostname.replace(/^\[|\]$/g, '').toLocaleLowerCase('en-US')
   if (!hostname || hostname === 'localhost' || hostname.endsWith('.localhost')) throw new WebDownloadError('invalid_request', '不允许访问本机或私有网络地址')
   const addresses = isIP(hostname) ? [{ address: hostname }] : await dns.lookup(hostname, { all: true, verbatim: true }).catch(() => [])
@@ -209,6 +229,7 @@ async function assertPublicHttpUrl(url: URL): Promise<void> {
 function isPublicAddress(address: string): boolean {
   const normalized = address.toLocaleLowerCase('en-US')
   if (normalized === '::' || normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd') || /^fe[89ab]/.test(normalized)) return false
+  if (normalized.startsWith('::ffff:') && !normalized.includes('.')) return false
   const mapped = /^::ffff:(\d+\.\d+\.\d+\.\d+)$/.exec(normalized)?.[1]
   const ipv4 = mapped ?? (isIP(normalized) === 4 ? normalized : null)
   if (!ipv4) return isIP(normalized) === 6

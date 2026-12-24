@@ -1,3 +1,5 @@
+import { resolvePageVideo } from './videoResolver.js'
+
 const PROTOCOL_VERSION = 1
 const MENU_ID = 'save-to-muse'
 const NATIVE_HOST = 'com.muse.web_collector'
@@ -35,6 +37,10 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     void collectPageImage(message.payload, sender.tab).then(sendResponse)
     return true
   }
+  if (message?.type === 'submit_group') {
+    void submitGroup(message.payload, sender.tab, sender.frameId, sender.documentId).then(sendResponse)
+    return true
+  }
   if (message?.type === 'collect_group_image') {
     void collectPageImage(message.payload, sender.tab, true).then(sendResponse)
     return true
@@ -44,6 +50,159 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     return true
   }
 })
+
+const RETRY_VIDEO = '暂未解析到该视频直链，请先播放 1 秒后重试'
+const videoResponses = new Map()
+const VIDEO_TTL = 5 * 60 * 1000
+
+function webUrl(value) {
+  if (typeof value !== 'string' || value.length > 8192 || !/^https?:\/\//i.test(value)) return
+  try {
+    const url = new URL(value)
+    if (!url.username && !url.password) return url
+  } catch {
+    /* reject invalid sources before crossing the native bridge */
+  }
+}
+
+function videoLink(value) {
+  const url = webUrl(value)
+  if (
+    !url ||
+    /mime[_-]?type=audio|(?:^|[/?_.&=-])(?:audio|init|segment|chunk|frag)(?:[/?_.&=-]|\d|$)|\.(?:m4s|m4a|mp3|aac|ts|m3u8|mpd|jpg|png|webp)(?:[?#]|$)/i.test(
+      url.href
+    )
+  )
+    return
+  return url
+}
+
+// Observe responses only. Retain no headers, request bodies or persistent data.
+function rememberVideo(details) {
+  const { tabId, frameId = 0, documentId, responseHeaders = [], statusCode } = details
+  if (!Number.isInteger(tabId) || tabId < 0 || (statusCode && statusCode !== 200 && statusCode !== 206)) return
+  const url = videoLink(details.url)
+  if (!url) return
+  const header = (key) => responseHeaders.find((h) => h.name.toLowerCase() === key)?.value || ''
+  const mime = header('content-type').split(';')[0].trim().toLowerCase()
+  const size = Number(header('content-length')) || 0
+  if ((size > 0 && size < 50000) || size > 300 * 1024 * 1024) return
+  const knownType = ['video/mp4', 'video/quicktime', 'video/webm'].includes(mime)
+  if (!knownType) {
+    if (mime && mime !== 'application/octet-stream' && mime !== 'binary/octet-stream') return
+    const host = url.hostname
+    const hint = /video|\.mp4\b|mime_type=video_mp4/i.test(url.href)
+    if (
+      !(
+        /(^|\.)douyinvod\.com$/.test(host) ||
+        (/(^|\.)(xhscdn|zjcdn)\.com$/.test(host) && hint) ||
+        /(^|\.)bytecdn\.(com|cn|net)$/.test(host) ||
+        (/(^|\.)cdninstagram\.com$/.test(host) && /\.mp4$/i.test(url.pathname))
+      )
+    )
+      return
+  }
+  const time = Date.now()
+  const entries = (videoResponses.get(tabId) || []).filter(
+    (e) => time - e.time < VIDEO_TTL && (e.href !== url.href || e.frameId !== frameId)
+  )
+  entries.unshift({ href: url.href, size, time, frameId, documentId })
+  videoResponses.delete(tabId)
+  videoResponses.set(tabId, entries.slice(0, 24))
+  if (videoResponses.size > 64) videoResponses.delete(videoResponses.keys().next().value)
+}
+
+chrome.webRequest?.onResponseStarted.addListener(
+  rememberVideo,
+  {
+    urls: ['https://*/*', 'http://*/*'],
+    types: ['media', 'xmlhttprequest', 'other']
+  },
+  ['responseHeaders']
+)
+chrome.tabs?.onRemoved?.addListener((tabId) => videoResponses.delete(tabId))
+chrome.tabs?.onUpdated?.addListener((tabId, change) => {
+  if (change.url || change.status === 'loading') videoResponses.delete(tabId)
+})
+
+function cachedVideo(tabId, frameId, documentId, used) {
+  const entries = (videoResponses.get(tabId) || []).filter(
+    (e) =>
+      e.frameId === frameId &&
+      (!documentId || !e.documentId || e.documentId === documentId) &&
+      Date.now() - e.time < VIDEO_TTL &&
+      !used.has(e.href)
+  )
+  if (!entries.length) return
+  // Among requests of the most recent playback prefer the largest rendition.
+  const newest = entries[0].time
+  return entries.filter((e) => newest - e.time < 15000).sort((a, b) => b.size - a.size)[0]?.href
+}
+
+async function resolveGroupVideos(payload, tabId, frameId, documentId) {
+  const videos = payload.items.filter((item) => item.mediaType === 'video')
+  const used = new Set(videos.map((item) => videoLink(item.mediaUrl)?.href).filter(Boolean))
+  for (const item of videos) {
+    if (videoLink(item.mediaUrl) && !item.videoSource) continue
+    if (!Number.isInteger(tabId)) return RETRY_VIDEO
+    const source = item.videoSource || item.mediaUrl
+    delete item.videoSource
+    const allowFallback = videos.length === 1
+    let result
+    try {
+      const [frame] = await chrome.scripting.executeScript({
+        target: frameId ? { tabId, frameIds: [frameId] } : { tabId },
+        world: 'MAIN',
+        func: resolvePageVideo,
+        args: [{ provider: payload.provider, pageUrl: payload.pageUrl, source: source || '', allowFallback }]
+      })
+      if (documentId && frame?.documentId && documentId !== frame.documentId) return '页面已变化，请重试'
+      result = frame?.result
+      if (result?.changed) return '页面已变化，请重试'
+    } catch {
+      /* Some pages disallow MAIN injection. Only use this tab's playback. */
+    }
+    const link =
+      videoLink(result?.mediaUrl)?.href ||
+      (allowFallback && (videoLink(item.mediaUrl)?.href || cachedVideo(tabId, frameId, documentId, used)))
+    if (!link || (!allowFallback && used.has(link))) return RETRY_VIDEO
+    used.add(link)
+    item.mediaUrl = link
+    const poster = webUrl(result?.posterUrl)
+    if (poster && !webUrl(item.posterUrl)) item.posterUrl = poster.href
+  }
+}
+
+async function submitGroup(payload, tab, frameId = 0, documentId) {
+  try {
+    const info = await status()
+    if (!info.available) return { message: '请先启动 Muse' }
+    if (info.protocolVersion < 2) return { legacy: true }
+    if (tab?.url && new URL(tab.url).origin !== new URL(payload.pageUrl).origin) return { message: '页面已变化，请重试' }
+    if (!frameId && tab?.url && tab.url !== payload.pageUrl && payload.items?.some((item) => item.mediaType === 'video')) {
+      return { message: '页面已变化，请重试' }
+    }
+    if (!Array.isArray(payload.items) || !payload.items.length || payload.items.length > 30)
+      return { message: '无效的组图数量' }
+    const error = await resolveGroupVideos(payload, tab?.id, frameId, documentId)
+    if (error) return { message: error }
+    for (const item of payload.items) {
+      if (!webUrl(item.mediaUrl)) return { message: '无效的媒体链接' }
+      if (!webUrl(item.posterUrl)) delete item.posterUrl
+      delete item.videoSource
+      delete item.needsVideoUrlResolve
+    }
+    const response = await nativeMessage({ type: 'submit_group', protocolVersion: 2, requestId: crypto.randomUUID(), payload })
+    if (response.status === 'unsupported_version') return { legacy: true }
+    if (!response.accepted) return { message: '组图提交失败，请检查链接和数量' }
+    const videos = payload.items.filter((item) => item.mediaType === 'video').length
+    const message = '已提交 ' + response.itemCount + ' 项到 Muse 找图' + (videos ? '，含 ' + videos + ' 个视频' : '')
+    void feedback('✓', message, tab?.id).catch(() => undefined)
+    return { ...response, ok: true, message }
+  } catch {
+    return { message: '未收到 Muse 回执，请检查任务列表' }
+  }
+}
 
 async function collectImage(info, tab) {
   await feedback('…', '正在保存到 Muse...', tab?.id)
@@ -80,6 +239,11 @@ async function collectLastContextImage(info, tab) {
     if (!tab?.id) throw new Error('invalid_request')
     const options = Number.isInteger(info.frameId) ? { frameId: info.frameId } : undefined
     const response = await chrome.tabs.sendMessage(tab.id, { type: 'get_last_context_image' }, options)
+    if (response?.group) {
+      const result = await submitGroup(response.group, tab, info.frameId)
+      if (!result.accepted) await feedback('!', result.message || '请更新 Muse 以采集视频', tab.id)
+      return
+    }
     if (!response?.payload) {
       await feedback('!', '没有识别到右键位置的图片', tab.id)
       return

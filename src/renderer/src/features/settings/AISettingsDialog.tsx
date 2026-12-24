@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Archive, ArrowClockwise, CheckCircle, Cloud, Cpu, FolderOpen, HardDrives, Key, LockKey, Pause, Play, PlugsConnected, SignOut, Sparkle, X } from '@phosphor-icons/react'
-import type { AIProviderId, AIRunMode, LibraryBackupResult, LibraryMergeResult, WebCollectorStatus } from '@shared/types/domain'
+import { PAUSE_REASON, queueEngineName } from './StatusBars'
+import type { AIQueueStatus, AIProviderId, AIRunMode, LibraryBackupResult, LibraryMergeResult, WebCollectorStatus } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { museApi } from '../../api/client'
@@ -27,6 +28,8 @@ export function AISettingsDialog(): React.JSX.Element | null {
   if (!store.settingsOpen || !settings || !provider || !config) return null
 
   const isCodex = settings.providerId === 'codex-chatgpt'
+  const isCli = settings.providerId === 'doubao-cli' || settings.providerId === 'workbuddy-cli'
+  const cliLogin = settings.providerId === 'doubao-cli' ? 'doubao login' : 'codebuddy'
   const selectMode = (runMode: AIRunMode): void => {
     const providerId = MODE_COPY[runMode].provider
     void store.updateSettings({ runMode, providerId, concurrency: 1 })
@@ -34,7 +37,7 @@ export function AISettingsDialog(): React.JSX.Element | null {
     if (providerId === 'codex-chatgpt') void store.refreshCodex()
   }
   const selectProvider = (providerId: AIProviderId): void => {
-    void store.updateSettings({ providerId, concurrency: providerId === 'codex-chatgpt' ? 1 : settings.concurrency })
+    void store.updateSettings({ providerId, concurrency: allowedProviders.find((p) => p.id === providerId)?.recommendedConcurrency === 1 ? 1 : settings.concurrency })
     void store.refreshModels(providerId)
     if (providerId === 'codex-chatgpt') void store.refreshCodex()
   }
@@ -51,7 +54,7 @@ export function AISettingsDialog(): React.JSX.Element | null {
         <LibraryTransferSettings />
         <LibraryHealthSettings />
         <div className="settings-group"><span className="settings-group-label">AI 模式</span><div className="ai-mode-switch">{(Object.keys(MODE_COPY) as AIRunMode[]).map((mode) => <button key={mode} className={settings.runMode === mode ? 'active' : ''} onClick={() => selectMode(mode)}>{mode === 'local-only' ? <Cpu size={15} /> : mode === 'cloud-only' ? <Cloud size={15} /> : <PlugsConnected size={15} />}{MODE_COPY[mode].label}</button>)}</div></div>
-        <div className="settings-field"><span>AI 引擎</span><select value={settings.providerId} onChange={(event) => selectProvider(event.target.value as AIProviderId)}>{allowedProviders.map((item) => <option key={item.id} value={item.id}>{item.name}{item.id === 'codex-chatgpt' ? ' · 推荐' : ` · ${item.kind === 'local' ? '本地' : item.kind === 'cloud' ? '云端' : '自定义'}`}</option>)}</select></div>
+        <div className="settings-field"><span>AI 引擎</span><select aria-label="AI 引擎" value={settings.providerId} onChange={(event) => selectProvider(event.target.value as AIProviderId)}>{allowedProviders.map((item) => <option key={item.id} value={item.id}>{item.name}{item.id === 'codex-chatgpt' ? ' · 推荐' : ` · ${item.kind === 'local' ? '本地' : item.kind === 'cloud' ? '云端' : '自定义'}`}</option>)}</select></div>
 
         {isCodex && <div className="credential-panel codex-account-panel">
           <div className="credential-status">{store.codexAccount?.connected ? <><CheckCircle size={17} weight="fill" />Codex 已连接</> : <><Sparkle size={17} />Codex 未登录</>}</div>
@@ -68,20 +71,20 @@ export function AISettingsDialog(): React.JSX.Element | null {
 
         {!isCodex && (provider.kind !== 'cloud' || settings.providerId === 'openai-compatible') && <div className="settings-field"><span>服务地址</span><input value={config.baseUrl} spellCheck={false} onChange={(event) => updateConfig({ baseUrl: event.target.value })} /></div>}
         {settings.providerId === 'openai-compatible' && <div className="settings-field"><span>名称</span><input value={config.displayName ?? ''} placeholder="自定义视觉服务" onChange={(event) => updateConfig({ displayName: event.target.value })} /></div>}
-        {!isCodex && <div className="provider-status-row"><div className={`provider-health ${statusTone}`}><span />{health?.message ?? (provider.kind === 'local' ? '正在检测本地服务…' : '尚未测试连接')}</div><button disabled={store.loadingProvider} onClick={() => void store.testConnection(settings.providerId)}><PlugsConnected size={15} />测试连接</button></div>}
+        {!isCodex && <div className="provider-status-row"><div className={`provider-health ${statusTone}`}><span />{health?.message ?? (provider.kind === 'local' ? '正在检测本地服务…' : isCli ? '请在终端运行 ' + cliLogin + ' 登录' : '尚未测试连接')}</div><button disabled={store.loadingProvider} onClick={() => void store.testConnection(settings.providerId)}><PlugsConnected size={15} />测试连接</button></div>}
         {isCodex && <div className={`provider-health ${statusTone}`}><span />{store.codexAccount?.connected ? '官方 ChatGPT managed authentication' : '登录后可读取支持图片输入的 Codex 模型'}</div>}
 
-        <div className="settings-field"><span>图片识别模型</span><select value={config.modelId || 'auto'} onChange={(event) => updateConfig({ modelId: event.target.value })}><option value="auto">自动选择推荐模型</option>{models.map((model) => <option key={model.id} value={model.id}>{model.name}{model.isDefault ? ' · 推荐' : ''}</option>)}</select></div>
-        <div className="provider-actions"><button disabled={store.loadingProvider || (isCodex && !store.codexAccount?.connected)} onClick={() => void store.refreshModels(settings.providerId)}><ArrowClockwise size={14} className={store.loadingProvider ? 'spinning' : ''} />刷新模型</button><small>只显示确认支持图片输入的模型；批量识别使用 low reasoning。</small></div>
+        <div className="settings-field"><span>图片识别模型</span><select aria-label="图片识别模型" value={config.modelId || 'auto'} onChange={(event) => updateConfig({ modelId: event.target.value })}><option value="auto">自动选择推荐模型</option>{models.map((model) => <option key={model.id} value={model.id}>{model.name}{model.isDefault ? ' · 推荐' : ''}</option>)}</select></div>
+        <div className="provider-actions"><button disabled={store.loadingProvider || (isCodex && !store.codexAccount?.connected)} onClick={() => void store.refreshModels(settings.providerId)}><ArrowClockwise size={14} className={store.loadingProvider ? 'spinning' : ''} />刷新模型</button><small>{isCli ? '每批最多 4 张，列表包含视觉能力待验证的模型。' : isCodex ? '只显示支持图片输入的模型，批量识别使用低推理强度。' : '只显示支持图片输入的模型。'}</small></div>
 
         {needsSecret && <div className="credential-panel"><div className="credential-status">{settings.secretConfigured ? <><CheckCircle size={17} weight="fill" />凭据已安全保存</> : <><Key size={17} />{provider.requiresApiKey ? '需要 API Key' : 'API Key 可选'}</>}</div>{!settings.secretConfigured ? <div className="credential-input"><input type="password" autoComplete="off" value={secret} onChange={(event) => setSecret(event.target.value)} placeholder="输入此 Provider 的 Key" /><button disabled={!secret.trim()} onClick={() => void store.setProviderSecret(settings.providerId, secret)}>安全保存</button></div> : <button className="clear-key" onClick={() => void store.clearProviderSecret(settings.providerId)}>移除此 Provider 的 Key</button>}<small><LockKey size={13} />不同 Provider 的凭据独立加密保存，不会进入 Renderer 或 localStorage。</small></div>}
 
         <label className="settings-toggle"><span><strong>启用 AI 分析</strong><small>允许手动把素材加入现有分析队列</small></span><input type="checkbox" checked={settings.enabled} onChange={(event) => void store.updateSettings({ enabled: event.target.checked })} /></label>
-        <label className="settings-toggle"><span><strong>导入新素材后自动识别</strong><small>默认关闭，避免一次导入大量素材后自动消耗 Codex 使用额度</small></span><input type="checkbox" checked={settings.autoAnalyzeOnImport} onChange={(event) => void store.updateSettings({ autoAnalyzeOnImport: event.target.checked })} /></label>
+        <label className="settings-toggle"><span><strong>导入新素材后自动识别</strong><small>默认关闭，避免批量导入时自动消耗分析额度</small></span><input type="checkbox" checked={settings.autoAnalyzeOnImport} onChange={(event) => void store.updateSettings({ autoAnalyzeOnImport: event.target.checked })} /></label>
 
         {(activeQueue > 0 || store.queue.failed > 0) && <div className="codex-queue-panel">
           <div className="codex-queue-summary">
-            <strong>{store.queue.providerId === 'codex-chatgpt' ? 'Codex 图片识别' : 'AI 分析队列'}</strong>
+            <strong>{queueEngineName(store.queue.providerId) + ' 队列'}</strong>
             <span>完成 {store.queue.completed} · 分析中 {store.queue.analyzing} · 等待 {store.queue.queued} · 失败 {store.queue.failed}</span>
           </div>
           <div className="codex-queue-actions">
@@ -93,7 +96,7 @@ export function AISettingsDialog(): React.JSX.Element | null {
           {store.queue.paused && <p>{queuePauseCopy(store.queue.pauseReason)}</p>}
         </div>}
 
-        {provider.kind === 'cloud' ? <label className="privacy-consent"><input type="checkbox" checked={settings.cloudPrivacyAccepted} onChange={(event) => void store.updateSettings({ cloudPrivacyAccepted: event.target.checked })} /><span><strong>云端 AI</strong><br />分析时，Muse 会将用于分析的缩放版本发送给所选 AI 服务。Codex / ChatGPT 会使用当前账号的 Codex 使用额度；不会自动切换到付费 API。</span></label> : <div className="local-privacy"><Cpu size={16} /><span><strong>{provider.kind === 'local' ? '本地 AI' : '自定义 Endpoint'}</strong><br />{provider.kind === 'local' ? 'Muse 将分析图片发送到你配置的本机服务，不会自动回退到收费云端 Provider。' : '图片将发送到你填写的 Endpoint；请确认该服务由你信任。'}</span></div>}
+        {provider.kind === 'cloud' ? <label className="privacy-consent"><input type="checkbox" checked={settings.cloudPrivacyAccepted} onChange={(event) => void store.updateSettings({ cloudPrivacyAccepted: event.target.checked })} /><span><strong>云端 AI</strong><br />分析时，Muse 会将缩放后的图片发送给 {provider.name}，使用该账号的额度。不会自动切换到其他服务。</span></label> : <div className="local-privacy"><Cpu size={16} /><span><strong>{provider.kind === 'local' ? '本地 AI' : '自定义 Endpoint'}</strong><br />{provider.kind === 'local' ? 'Muse 将分析图片发送到你配置的本机服务，不会自动回退到收费云端 Provider。' : '图片将发送到你填写的 Endpoint；请确认该服务由你信任。'}</span></div>}
         <VisualIndexSettings />
         <WebCollectorSettings />
         {store.error && <p className="settings-error">{store.error}</p>}
@@ -167,7 +170,7 @@ function WebCollectorSettings(): React.JSX.Element {
     <div className="visual-index-model"><span>桥接</span><strong>127.0.0.1:{status?.port ?? 47831}</strong><span>协议</span><strong>v{status?.protocolVersion ?? 1}</strong><span>已配对</span><strong>{status?.pairedBrowsers.length ?? 0}</strong></div>
     {status?.pairedBrowsers.map((browser) => <div className="provider-status-row" key={browser.extensionId}><div className="provider-health connected"><span />{browser.browserName} · {browser.extensionId.slice(0, 8)}…</div><button onClick={async () => { await museApi.webCollector.revoke(browser.extensionId); refresh() }}>撤销</button></div>)}
     <div className="provider-actions"><button onClick={refresh}><ArrowClockwise size={14} />刷新连接</button></div>
-    <div className="local-privacy"><LockKey size={16} /><span>采集只在你右键选择图片后发生。Muse 不读取浏览历史或 Cookie；网页采集本身不消耗 Codex 额度。</span></div>
+    <div className="local-privacy"><LockKey size={16} /><span>手动保存视频或采集整组时，Muse 会直接入库，不消耗 AI 识别额度。指定找图任务时沿用任务设置。</span></div>
   </section>
 }
 
@@ -190,10 +193,8 @@ function VisualIndexSettings(): React.JSX.Element {
 
 function formatBytes(bytes: number): string { return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB` }
 
-function queuePauseCopy(reason: string | null | undefined): string {
-  if (reason === 'usage_limit') return 'Codex 当前使用额度已达到限制；额度恢复后可继续。'
-  if (reason === 'auth_required') return 'Codex 登录已失效；重新登录后可继续。'
-  if (reason === 'service_unavailable') return 'Codex App Server 暂时不可用；重新连接后可继续。'
-  if (reason === 'restart_checkpoint') return '上次 Codex 识别任务尚未完成。Muse 不会自动继续消耗额度。'
+function queuePauseCopy(reason: AIQueueStatus['pauseReason']): string {
+  if (reason === 'restart_checkpoint') return '上次识别尚未完成，请确认后继续使用额度。'
+  if (reason && reason !== 'manual') return PAUSE_REASON[reason] + '。'
   return '队列已暂停，当前批次完成后不会启动新批次。'
 }

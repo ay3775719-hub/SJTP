@@ -66,6 +66,10 @@ export class CodexToolBridge {
   }
 
   async runTurn(input: BridgeTurnInput): Promise<BridgeTurnOutput> {
+    return this.manager.scheduler.schedule('agent', signal => this.executeTurn({ ...input, signal }), input)
+  }
+
+  private async executeTurn(input: BridgeTurnInput): Promise<BridgeTurnOutput> {
     this.conversationsByThread.set(input.threadId, input.conversationId)
     const response = await this.manager.protocolRequest<{ turn: { id: string } }>('turn/start', {
       threadId: input.threadId,
@@ -78,11 +82,15 @@ export class CodexToolBridge {
       summary: 'none'
     }, 15_000)
     const turnId = response.turn.id
-    input.onStarted?.(turnId)
+    if (!input.signal?.aborted) input.onStarted?.(turnId)
     this.executions.set(turnId, { conversationId: input.conversationId, threadId: input.threadId, turnId, signal: input.signal })
-    const abort = (): void => { void this.manager.protocolRequest('turn/interrupt', { threadId: input.threadId, turnId }).catch(() => undefined) }
+    const abort = (): void => {
+      this.manager.ignoreCancelledTurn(turnId)
+      void this.manager.protocolRequest('turn/interrupt', { threadId: input.threadId, turnId }).catch(() => undefined)
+    }
     input.signal?.addEventListener('abort', abort, { once: true })
     try {
+      if (input.signal?.aborted) { abort(); input.signal.throwIfAborted() }
       const completion = await this.manager.waitForProtocolTurn(turnId, input.signal)
       return { turnId, text: this.manager.protocolAgentMessage(turnId), status: completion.status }
     } finally {

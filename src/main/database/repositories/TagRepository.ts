@@ -67,11 +67,15 @@ export class TagRepository {
   }
 
   attach(assetIds: string[], tagId: string): void {
+    runTransaction(this.db, () => this.attachInTransaction(assetIds, tagId))
+  }
+
+  attachInTransaction(assetIds: string[], tagId: string): void {
     const statement = this.db.prepare(`
       INSERT OR IGNORE INTO asset_tags (asset_id, tag_id, confidence, source, created_at) VALUES (?, ?, NULL, 'manual', ?)
     `)
     const now = new Date().toISOString()
-    runTransaction(this.db, () => assetIds.forEach((assetId) => statement.run(assetId, tagId, now)))
+    assetIds.forEach((assetId) => statement.run(assetId, tagId, now))
   }
 
   detach(assetIds: string[], tagId: string): void {

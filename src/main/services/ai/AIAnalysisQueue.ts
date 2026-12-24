@@ -11,6 +11,18 @@ import { AIAnalysisPreviewService } from './AIAnalysisPreviewService'
 import { normalizeAIAnalysis } from './normalizeAIAnalysis'
 import { logger, serializeError } from '../../logger'
 import { MuseError } from '../../errors'
+import { EngineError } from './engines/StructuredEngine'
+
+function pauseFor(error: unknown): AIQueueStatus['pauseReason'] {
+  if (error instanceof EngineError && error.code !== 'engine_invalid') return error.code
+  if (error instanceof MuseError) {
+    if (error.code === 'CODEX_USAGE_LIMIT') return 'usage_limit'
+    if (error.code === 'CODEX_AUTH_REQUIRED') return 'auth_required'
+    if (error.code === 'CODEX_RATE_LIMITED') return 'engine_rate_limit'
+    if (error.code === 'CODEX_APP_SERVER_CRASH') return 'service_unavailable'
+  }
+  return null
+}
 
 export class AIAnalysisQueue {
   private readonly events = new EventEmitter()
@@ -52,7 +64,7 @@ export class AIAnalysisQueue {
       active.cancelled = true
       controllers.add(active.controller)
     }
-    // A Codex request can still contain assets that were not cancelled.
+    // A batch request can still contain assets that were not cancelled.
     for (const active of this.active.values()) {
       if (!active.cancelled) controllers.delete(active.controller)
     }
@@ -99,7 +111,9 @@ export class AIAnalysisQueue {
       void this.runBatch(sameSnapshot, provider)
       return
     }
-    queued.slice(0, available).forEach((job) => void this.run(job))
+    // Keep batch-capable jobs on runBatch even when other providers have free slots.
+    queued.filter((job) => sameProvider(job.snapshot, first.snapshot))
+      .slice(0, available).forEach((job) => void this.run(job))
   }
 
   private async runBatch(jobs: QueuedAIJob[], provider: AIProvider & Required<Pick<AIProvider, 'analyzeImageBatch'>>): Promise<void> {
@@ -127,15 +141,16 @@ export class AIAnalysisQueue {
         completed.add(assetId)
       })
       const missing = pending.filter((id) => !completed.has(id))
-      missing.forEach((id) => this.repository.fail(id, 'Codex batch missing or invalid result for this asset', (attempts.get(id) ?? 1) < 3))
-      if (missing.length) logger.warn('Codex batch partial result', { completed: [...completed], missing, threadId: batch.threadId })
+      missing.forEach((id) => this.repository.fail(id, '本批次未返回该素材的有效分析结果', (attempts.get(id) ?? 1) < 3))
+      if (missing.length) logger.warn('AI batch partial result', { completed: [...completed], missing, threadId: batch.threadId })
     } catch (error) {
       if (controller.signal.aborted) return
       const pending = assetIds.filter((id) => !this.active.get(id)?.cancelled)
-      if (error instanceof MuseError && (error.code === 'CODEX_USAGE_LIMIT' || error.code === 'CODEX_AUTH_REQUIRED' || error.code === 'CODEX_APP_SERVER_CRASH')) {
+      const reason = pauseFor(error)
+      if (reason && pending.length && error instanceof Error) {
         this.repository.defer(pending, error.message)
         this.paused = true
-        this.pauseReason = error.code === 'CODEX_USAGE_LIMIT' ? 'usage_limit' : error.code === 'CODEX_AUTH_REQUIRED' ? 'auth_required' : 'service_unavailable'
+        this.pauseReason = reason
         this.repository.saveQueuePause(true, this.pauseReason, snapshot.providerId)
       } else {
         const message = error instanceof Error ? error.message : String(error)
