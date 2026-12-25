@@ -1,4 +1,4 @@
-import { ArrowCounterClockwise, ChatCircleText, Columns, Copy, DotsThree, Export, FolderSimplePlus, Sparkle, Star, Tag, Trash, X } from '@phosphor-icons/react'
+import { Aperture, ArrowCounterClockwise, ChatCircleText, Columns, Copy, DotsThree, Export, FolderSimplePlus, Sparkle, Star, Swatches, Tag, Trash, X } from '@phosphor-icons/react'
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { copyAssets, dragToChat } from './assetTransfer'
 import { museApi } from '../../api/client'
@@ -7,6 +7,8 @@ import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { showNotice, useNoticeStore } from '../../stores/useNoticeStore'
 import { flattenFolderTree } from '../sidebar/folderTree'
 import { useExportDialogStore } from '../export/useExportDialogStore'
+import { useHuntStore } from '../hunt/useHuntStore'
+import { usePromptStudioStore } from '../studio/usePromptStudioStore'
 
 type SelectionMenu = 'folder' | 'tag' | 'more'
 
@@ -44,7 +46,7 @@ export function GallerySelectionBar(): React.JSX.Element {
   if (!query.deleted) {
     const label = allFavorite ? '取消收藏' : '收藏'
     actions.push({
-      label, title: label, collapseAt: collapseExtrasAt,
+      label, title: label, collapseAt: canCompare && allFavorite ? 910 : collapseExtrasAt,
       icon: <Star size={18} weight={allFavorite ? 'fill' : 'duotone'} className="icon-favorite" />,
       run: () => void setSelectedFavorite(!allFavorite)
     })
@@ -55,6 +57,13 @@ export function GallerySelectionBar(): React.JSX.Element {
     { label: '拖到聊天', title: '打开原生文件托盘，再拖入 ChatGPT 等网页聊天框', collapseAt: collapseExtrasAt, icon: <ChatCircleText size={18} weight="duotone" className="icon-chat" />, run: () => dragToChat(ids) }
   )
   if (canCompare) {
+    if (!query.deleted && selectedAssets.length === ids.length && selectedAssets.every(a => a.mediaType === 'image')) {
+      actions.push({
+        label: '参考板', title: '提炼共同风格并生成参考板与提示词', collapseAt: 860,
+        icon: <Swatches size={18} weight="duotone" className="icon-board" />,
+        run: () => usePromptStudioStore.getState().open(ids)
+      })
+    }
     actions.push({ label: '并排对比', title: '并排对比 (C)', collapseAt: query.deleted ? 560 : 680, icon: <Columns size={18} weight="duotone" className="icon-compare" />, run: () => openCompare(ids) })
     if (!query.deleted) actions.push({
       label: '找相似', title: '按这组图的氛围找相似', collapseAt: 620,
@@ -62,6 +71,16 @@ export function GallerySelectionBar(): React.JSX.Element {
       run: () => void useVisualSimilarityStore.getState().findSimilarGroup(ids)
     })
   }
+  if (!query.deleted && ids.length >= 1 && ids.length <= 4) actions.push({
+    label: '按样图找图', title: '以所选图片为风格参考发起 AI 找图', collapseAt: 760,
+    icon: <Aperture size={18} weight="duotone" className="icon-hunt" />,
+    run: () => {
+      const references = selectedAssets.map(({ id, filename, thumbnailUrl, folderIds }) => ({ id, filename, thumbnailUrl, folderIds }))
+      const common = references[0]?.folderIds.filter((id) => references.every((item) => item.folderIds.includes(id))) ?? []
+      const folderId = query.folderId && common.includes(query.folderId) ? query.folderId : common[0]
+      void useHuntStore.getState().openCreateWithReferences(references, folderId ?? null)
+    }
+  })
   const overflow = actions.filter((action) => width <= action.collapseAt)
   const renderAction = ({ label, title, icon, run }: DockAction): React.JSX.Element => (
     <button key={label} type="button" title={title} aria-label={label} onClick={() => { setMenu(null); run() }}>{icon}{label}</button>

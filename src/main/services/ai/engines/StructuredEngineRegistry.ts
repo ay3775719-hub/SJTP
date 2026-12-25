@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import sharp from 'sharp'
 import { z } from 'zod'
 import type { BrainConfig, EngineCatalog, EngineStatus, EngineModel, EngineId, EngineSelection } from '@shared/types/domain'
-import { defaultBrain, engineIdSchema, engineSelectionSchema, modelIdSchema } from '@shared/schemas/hunt'
+import { defaultBrain, defaultPlan, engineIdSchema, engineSelectionSchema, modelIdSchema } from '@shared/schemas/hunt'
 import { SettingsRepository } from '../../../database/repositories/SettingsRepository'
 import { AITurnScheduler } from './AITurnScheduler'
 import { CodexStructuredEngine, type HuntCodex } from './CodexStructuredEngine'
@@ -74,6 +74,26 @@ export class StructuredEngineRegistry {
             })),
           // Deterministic Electron fixture. No CLI, account access or budget reservation.
           runBatchTurn: async (input) => {
+            if (process.env.MUSE_E2E_MODE === '1' && input.purpose === 'prompt-brief' && input.images.length) {
+              input.beforeTurn?.()
+              const group = input.images.length > 1
+              const brief = {
+                title: group ? '几何色彩变奏' : '极简色彩习作',
+                promptZh: group ? '融合多幅参考图的纯色块与几何构图，平视镜头，柔和漫射光，哑光纸面。' : '单幅极简纯色构图，色块铺满画面，平视镜头，柔和漫射光，哑光纸面。',
+                promptEn: group ? 'Blend the shared geometric shapes and flat colors, eye-level view, diffuse light, matte paper.' : 'Minimal single color field, edge-to-edge framing, eye-level view, diffuse light, matte paper.',
+                negativePrompt: '多余文字，水印，杂乱背景',
+                styleKeywords: ['极简', '几何构成', '漫射光', '哑光'],
+                breakdown: {
+                  subject: group ? '多图共通的几何色块' : '单一色块', outfitMaterial: '哑光纸面',
+                  compositionCamera: '平视满幅构图', lightingColor: '柔和均匀的色调', moodStyle: '克制、安静'
+                }
+              }
+              return { modelId: input.modelId, text: JSON.stringify(brief) }
+            }
+            if (process.env.MUSE_E2E_MODE === '1' && input.purpose === 'hunt-plan' && input.images.length) {
+              const plan = { ...defaultPlan('纯色构图'), styleBrief: '单色背景，色块铺满画面' }
+              return { modelId: input.modelId, text: JSON.stringify(plan) }
+            }
             if (process.env.MUSE_E2E_HUNT_THROTTLE !== '1' || input.purpose !== 'hunt-evaluate') return disabled()
             if (id === 'codex-chatgpt') throw new EngineError('engine_rate_limit')
             // Missing results exercise the normal manual-review fallback.

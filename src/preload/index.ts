@@ -51,6 +51,13 @@ const api: MuseAPI = {
     codexUsage: () => ipcRenderer.invoke(IPC.ai.codexUsage),
     onCodexChanged: (listener) => { const handler = (): void => listener(); ipcRenderer.on(IPC.ai.codexChanged, handler); return () => ipcRenderer.removeListener(IPC.ai.codexChanged, handler) }
   },
+  studio: {
+    getBoardData: input => ipcRenderer.invoke(IPC.studio.getBoardData, input),
+    generatePromptBrief: input => ipcRenderer.invoke(IPC.studio.generatePromptBrief, input),
+    copyBoardImage: input => ipcRenderer.invoke(IPC.studio.copyBoardImage, input),
+    exportBoardPng: input => ipcRenderer.invoke(IPC.studio.exportBoardPng, input),
+    saveBoardToLibrary: input => ipcRenderer.invoke(IPC.studio.saveBoardToLibrary, input)
+  },
   assets: {
     list: (query: AssetQuery = {}) => ipcRenderer.invoke(IPC.assets.list, query),
     get: (id) => ipcRenderer.invoke(IPC.assets.get, id),
@@ -62,6 +69,7 @@ const api: MuseAPI = {
     setFavorite: (assetIds, favorite) => ipcRenderer.invoke(IPC.assets.setFavorite, { assetIds, favorite }),
     setRating: (assetIds, rating) => ipcRenderer.invoke(IPC.assets.setRating, { assetIds, rating }),
     setNotes: (id, notes) => ipcRenderer.invoke(IPC.assets.setNotes, { id, notes }),
+    appendNotes: (id, text) => ipcRenderer.invoke(IPC.assets.appendNotes, { id, text }),
     export: (options) => ipcRenderer.invoke(IPC.assets.export, options),
     rename: (id, filename) => ipcRenderer.invoke(IPC.assets.rename, { id, filename }),
     remove: (ids) => ipcRenderer.invoke(IPC.assets.remove, ids),
@@ -72,6 +80,7 @@ const api: MuseAPI = {
     sources: (assetId) => ipcRenderer.invoke(IPC.assets.sources, assetId)
   },
   hunt: {
+    pickReferenceAssets: (input) => ipcRenderer.invoke(IPC.hunt.pickReferenceAssets, input),
     planPrompt: (input) => ipcRenderer.invoke(IPC.hunt.planPrompt, input),
     createAndStart: (input) => ipcRenderer.invoke(IPC.hunt.createAndStart, input),
     listTasks: () => ipcRenderer.invoke(IPC.hunt.listTasks),

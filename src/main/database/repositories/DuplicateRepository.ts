@@ -11,6 +11,8 @@ export interface DuplicateCandidateRow {
   manualTagCount: number; folderCount: number
 }
 
+export type IndexedImage = Pick<DuplicateCandidateRow, 'id' | 'hash' | 'width' | 'height'> & { pHash: string }
+
 export interface PersistedDuplicateGroup {
   kind: DuplicateGroupKind
   signature: string
@@ -22,6 +24,19 @@ export interface PersistedDuplicateGroup {
 
 export class DuplicateRepository {
   constructor(private readonly db: DatabaseSync, private readonly assets: AssetRepository, private readonly model: EmbeddingModelIdentity) {}
+
+  indexedImages(): IndexedImage[] {
+    return this.db.prepare(`
+      SELECT a.id,a.hash,a.width,a.height,p.hash_hex AS pHash
+      FROM asset_perceptual_hashes p JOIN assets a ON a.id=p.asset_id
+      WHERE a.deleted_at IS NULL AND a.mime_type LIKE 'image/%' AND a.mime_type <> 'image/gif'
+        AND a.width>0 AND a.height>0 AND length(a.hash)>0
+        AND p.algorithm='dct-phash-64' AND p.version='1' AND p.status='completed'
+        AND p.source_fingerprint=a.hash || ':' || a.size
+        AND length(p.hash_hex)=16 AND p.hash_hex NOT GLOB '*[^0-9A-Fa-f]*'
+      ORDER BY a.id
+    `).all() as unknown as IndexedImage[]
+  }
 
   candidates(): DuplicateCandidateRow[] {
     return this.db.prepare(`

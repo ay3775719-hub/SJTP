@@ -23,8 +23,9 @@ function fixture(message: string, info?: unknown) {
     request,
     waitForTurn: async () => ({ status: 'failed', error: { message, codexErrorInfo: info } })
   })
-  const run = (imageDetail?: 'auto' | 'low') =>
+  const run = (imageDetail?: 'auto' | 'low', purpose?: string) =>
     manager.runBatchTurn({
+      purpose,
       modelId: 'test',
       effort: 'high',
       workspacePath: tmpdir(),
@@ -38,6 +39,14 @@ function fixture(message: string, info?: unknown) {
     (request.mock.calls.find(([method]) => method === 'turn/start')![1] as { input: unknown[] }).input.at(-1)
   return { run, usage, localImage, manager, request }
 }
+
+it('instructs Codex to synthesize prompts instead of classifying the references', async () => {
+  const f = fixture('offline')
+  await expect(f.run(undefined, 'prompt-brief')).rejects.toThrow()
+  expect(f.request).toHaveBeenCalledWith('thread/start', expect.objectContaining({
+    developerInstructions: expect.stringContaining('Synthesize structured image-generation prompts and a five-dimension visual breakdown from the supplied reference images and optional user focus.')
+  }))
+})
 
 it.each(['429', 'rate_limit', 'too many requests', 'usage limit'])(
   'checks %s against fresh usage before classifying',

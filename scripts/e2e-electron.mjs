@@ -290,6 +290,15 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
         assert.equal(await dialog.getByRole('button',{name:platform,exact:true}).getAttribute('aria-pressed'),String(platform==='小红书'))
       }
       await dialog.getByText('沿用当前设置 · OpenCLI',{exact:true}).waitFor()
+      const prefilter = dialog.getByRole('switch', { name: '本地视觉预筛与近似去重', exact: true })
+      assert.equal(await prefilter.getAttribute('aria-checked'), 'true')
+      await dialog.getByText(/本地视觉模型尚未准备，开启后将在模型就绪时生效/).waitFor()
+      await prefilter.click()
+      await dialog.getByRole('button', { name: '去准备模型' }).click()
+      const setup = page.getByRole('dialog', { name: '准备视觉相似搜索' })
+      await setup.getByRole('button', { name: '取消' }).click()
+      await setup.waitFor({ state: 'hidden' })
+      assert.equal(await prefilter.getAttribute('aria-checked'), 'false')
       await capture('create')
       await dialog.getByRole('button',{name:'更改采集通道'}).click()
       await channels.getByRole('button',{name:'使用 ego-browser'}).click()
@@ -327,6 +336,8 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       assert.equal(draft.savePolicy, 'single_best')
       assert.equal(draft.config.savePolicy, 'single_best')
       assert.equal(draft.config.perGroupLimit, 1)
+      assert.equal(draft.config.localPrefilter, false)
+      assert.equal((await page.evaluate(() => window.muse.hunt.getCapabilities())).visualIndex.ready, false)
       assert.equal(draft.plan.perGroupLimit, 1)
       assert.equal(await dialog.locator('input[name="perGroupLimit"]').inputValue(), '1')
       assert.equal(await page.evaluate(async()=>(await window.muse.hunt.getCapabilities()).collector),'opencli')
@@ -721,7 +732,7 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
     await count.waitFor()
     try {
       // The window stays wide while the two resizable panes change the space available to the gallery.
-      for (const width of [null, 781, 720, 650, 561, 460]) {
+      for (const width of [null, 1001, 861, 781, 720, 650, 561, 460]) {
         if (width) await shell.evaluate((el, px) => {
           el.style.gridTemplateColumns = `var(--sidebar-width) 4px ${px}px 4px minmax(0, 1fr)`
         }, width)
@@ -729,8 +740,10 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
         if (width) assert.equal(area.width, width)
         const expected = ['文件夹', '标签', '回收站']
         if (area.width > 560) expected.push('复制', '导出')
-        if (area.width > 680) expected.push('并排对比', '找相似')
-        if (area.width > 860) expected.push('拖到聊天', '收藏')
+        if (area.width > 620) expected.push('找相似')
+        if (area.width > 680) expected.push('并排对比')
+        if (area.width > 760) expected.push('按样图找图')
+        if (area.width > 860) expected.push('拖到聊天', '收藏', '参考板')
         else expected.push('更多')
         for (const label of expected) await button(label).waitFor()
         const bounds = await bar.boundingBox()
@@ -751,7 +764,7 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
           if (label === '标签') await picker.getByPlaceholder('输入或新建标签').click()
           if (label === '文件夹') await picker.getByRole('menuitem', { name: '测试分组' }).click({ trial: true })
           if (label === '更多') {
-            for (const name of ['收藏', '复制', '导出', '拖到聊天', '并排对比', '找相似']) {
+            for (const name of ['收藏', '复制', '导出', '拖到聊天', '并排对比', '找相似', '参考板', '按样图找图']) {
               await picker.getByRole('button', { name, exact: true }).click({ trial: true })
             }
           }
@@ -784,6 +797,59 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
     await bar.waitFor({ state: 'detached' })
     assert.equal(await page.locator('.asset-card.selected').count(), 0)
     assertNoRendererErrors()
+  })
+
+  it('画廊多选两张按样图找图，带入缩略图并以空描述生成可编辑草案', async () => {
+    await cards.first().click()
+    await cards.nth(1).click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] })
+    const bar = page.locator('.selection-action-bar')
+    await bar.getByText('已选择 2 项', { exact: true }).waitFor()
+    const selected = await page.locator('.asset-card.selected').evaluateAll(nodes => nodes.map(el => el.getAttribute('aria-label')))
+    const find = bar.getByRole('button', { name: '按样图找图', exact: true })
+    if (!await find.isVisible()) await bar.getByRole('button', { name: '更多', exact: true }).click()
+    await find.click()
+    const root = page.locator('main[data-hunt-root]')
+    const dialog = page.getByRole('dialog')
+    let draftId
+    try {
+      await root.waitFor()
+      await dialog.getByRole('heading', { name: '新建找图任务' }).waitFor()
+      const thumbnails = dialog.locator('img')
+      await eventually(async () => {
+        assert.equal(await thumbnails.count(), 2)
+        assert.ok(await thumbnails.evaluateAll(images => images.every(img => img.complete && img.naturalWidth > 0 && img.width === 48)))
+      })
+      assert.deepEqual(await thumbnails.evaluateAll(images => images.map(img => img.alt)), selected)
+      const prompt = dialog.getByLabel('画面需求')
+      assert.equal(await prompt.inputValue(), '')
+      assert.ok(await prompt.evaluate(el => !el.required && el.form.checkValidity()))
+      assert.ok(await dialog.getByRole('button', { name: '一键规划并开跑' }).isEnabled())
+      assert.ok(await dialog.evaluate(el => el.scrollWidth <= el.clientWidth + 1))
+      await capture('hunt-references')
+      await dialog.getByRole('button', { name: '先生成方案草案' }).click()
+      await dialog.getByRole('heading', { name: '确认找图方案' }).waitFor()
+      const [draft] = await page.evaluate(() => window.muse.hunt.listTasks())
+      draftId = draft.id
+      assert.equal(draft.prompt, '')
+      assert.equal(draft.state, 'draft')
+      assert.equal(draft.config.referenceAssetIds.length, 2)
+      const picked = await page.evaluate(assetIds => window.muse.hunt.pickReferenceAssets({ assetIds }), draft.config.referenceAssetIds)
+      assert.deepEqual(picked.map(item => item.filename), selected)
+      assert.ok(draft.plan.styleBrief)
+      assert.equal(await dialog.locator('textarea[name="styleBrief"]').inputValue(), draft.plan.styleBrief)
+      await capture('hunt-reference-draft')
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({ state: 'hidden' })
+      await root.getByText(draft.plan.styleBrief, { exact: true }).waitFor()
+      assertNoRendererErrors()
+    } finally {
+      if (await dialog.isVisible()) await page.keyboard.press('Escape')
+      if (draftId) await page.evaluate(id => window.muse.hunt.deleteTask(id), draftId)
+      await page.locator('.sidebar-item').filter({ hasText: '全部素材' }).click()
+      await cards.first().waitFor()
+      await page.keyboard.press('Escape')
+      await bar.waitFor({ state: 'detached' })
+    }
   })
 
   it('多选两张素材并使用快捷键控制并排对比', async () => {
@@ -1150,6 +1216,162 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
     assertNoRendererErrors()
   })
 
+  const studio = () => page.locator('[data-studio]')
+  const studioButton = name => studio().getByRole('button', { name, exact: true })
+  const studioCanvas = () => studio().locator('canvas[data-ready="true"]')
+  const sample = color => cards.and(page.getByRole('button', { name: color + '-sample.png', exact: true }))
+
+  it('单图本地制板，确认隐私后临时换引擎反推并安全追加原备注', async () => {
+    await sample('red').click()
+    const note = page.getByRole('textbox', { name: '备注', exact: true })
+    const original = '手写备注  \n保留第二行'
+    await note.fill(original)
+    await page.locator('.asset-notes').getByRole('button', { name: 'AI 反推' }).click()
+    await studioCanvas().waitFor()
+    assert.deepEqual(await studioCanvas().evaluate(el => [el.width, el.height]), [2400, 1800])
+    assert.equal(await page.locator('.app-shell').evaluate(el => el.inert), true)
+    assert.equal(await studioButton('AI 提炼提示词').isDisabled(), true)
+    await studio().getByLabel('板面标题').fill('手动标题')
+    await capture('studio-offline')
+    await studioButton('前往 AI 设置确认').click()
+    const settings = page.getByRole('dialog', { name: 'Muse 设置' })
+    await settings.locator('.privacy-consent input').check()
+    await page.waitForFunction(() => window.muse.ai.getSettings().then(s => s.cloudPrivacyAccepted))
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    await studioCanvas().waitFor()
+    assert.equal(await studio().getByLabel('板面标题').inputValue(), '手动标题')
+    const defaults = () => page.evaluate(() => window.muse.hunt.getBrainConfig().then(c => [c.engineId, c.selections]))
+    const previous = await defaults()
+    await studioButton('更改').click()
+    const pop = page.locator('[data-engine-picker]')
+    await pop.getByRole('tab', { name: 'WorkBuddy' }).click()
+    await pop.getByRole('button', { name: 'GLM-5.3' }).click()
+    await pop.getByRole('button', { name: '仅本次使用' }).click()
+    await pop.waitFor({ state: 'hidden' })
+    await studio().getByLabel('侧重点').fill('柔和光线')
+    await studioButton('AI 提炼提示词').click()
+    await studioButton('重新提炼').waitFor()
+    assert.deepEqual(await defaults(), previous)
+    const zh = await studio().getByLabel('中文提示词', { exact: true }).inputValue()
+    const en = await studio().getByLabel('英文提示词', { exact: true }).inputValue()
+    assert.match(zh, /单幅/)
+    assert.match(en, /single color/)
+    assert.match(await studio().getByLabel('负向避雷词').inputValue(), /水印/)
+    await studioButton('五维视觉拆解').click()
+    assert.equal(await studio().locator('dt').count(), 5)
+    await capture('studio-single')
+    const chinese = studio().getByLabel('中文提示词', { exact: true })
+    await chinese.fill('长'.repeat(4000))
+    await studioButton('追加到备注').click()
+    await studio().getByRole('alert').filter({ hasText: '4000 字上限' }).waitFor()
+    await chinese.fill(zh)
+    await studioButton('追加到备注').click()
+    await page.locator('.notice-toast').filter({ hasText: '已安全追加到备注' }).waitFor()
+    await page.keyboard.press('Escape')
+    await studio().waitFor({ state: 'hidden' })
+    await eventually(async () => {
+      const saved = await note.inputValue()
+      assert.ok(saved.startsWith(original + '\n\n【中文提示词】\n' + zh))
+      assert.ok(saved.includes(en))
+    })
+    assertNoRendererErrors()
+  })
+
+  it('组图提炼，导出画布原尺寸 PNG 并保存到 Muse，跳过自动分析', async () => {
+    await sample('red').click()
+    for (const color of ['blue', 'green']) await sample(color).click({ modifiers: [process.platform === 'darwin' ? 'Meta' : 'Control'] })
+    const dock = page.locator('.selection-action-bar')
+    await dock.getByText('已选择 3 项').waitFor()
+    const trigger = dock.getByRole('button', { name: '参考板', exact: true })
+    if (!await trigger.isVisible()) await dock.getByRole('button', { name: '更多' }).click()
+    await trigger.click()
+    await studioCanvas().waitFor()
+    await studioButton('AI 提炼提示词').click()
+    await studioButton('重新提炼').waitFor()
+    assert.match(await studio().getByLabel('中文提示词', { exact: true }).inputValue(), /融合多幅/)
+    assert.equal(await studioButton('追加到备注').count(), 0)
+    await studio().getByLabel('板面标题').fill('三色研究')
+    await studio().getByLabel('风格关键词').fill('红色、蓝色,绿色，几何')
+    await capture('studio-group')
+    const filePath = join(tempRoot, 'board-export.png')
+    await electronApp.evaluate(({ dialog }, filePath) => {
+      const original = dialog.showSaveDialog
+      dialog.showSaveDialog = async () => {
+        dialog.showSaveDialog = original
+        return { canceled: false, filePath }
+      }
+    }, filePath)
+    await studioButton('导出 PNG').click()
+    await page.locator('.notice-toast').filter({ hasText: '已导出 PNG' }).waitFor()
+    const png = await readFile(filePath)
+    assert.equal(png.subarray(0,8).toString('hex'), '89504e470d0a1a0a')
+    const { format, width, height } = await sharp(png).metadata()
+    assert.deepEqual([format, width, height], ['png', 2400, 1800])
+    const { channels } = await sharp(png).stats()
+    assert.ok(channels.slice(0,3).every(c => c.stdev > 30), '参考板缺少有效画面')
+    const preview = await studioCanvas().evaluate(el => el.toDataURL('image/png').split(',')[1])
+    assert.ok(png.equals(Buffer.from(preview, 'base64')), '导出必须与当前画布完全一致')
+    const previous = await page.evaluate(() => window.muse.ai.getQueueStatus())
+    await page.evaluate(() => window.muse.ai.updateSettings({ autoAnalyzeOnImport: true }))
+    try {
+      await studioButton('保存到 Muse').click()
+      await page.locator('.notice-toast').filter({ hasText: '参考板已保存到 Muse' }).waitFor()
+      const board = await page.evaluate(async () => (await window.muse.assets.list({})).items.find(a => a.filename === '三色研究.png'))
+      assert.deepEqual([board.width, board.height], [2400, 1800])
+      assert.match(board.notes, /融合多幅/)
+      assert.equal(board.ai, null)
+      assert.deepEqual(await page.evaluate(() => window.muse.ai.getQueueStatus()), previous)
+    } finally {
+      await page.evaluate(() => window.muse.ai.updateSettings({ autoAnalyzeOnImport: false }))
+    }
+    await page.keyboard.press('Escape')
+    await studio().waitFor({ state: 'hidden' })
+    await page.keyboard.press('Escape')
+    await dock.waitFor({ state: 'hidden' })
+    assertNoRendererErrors()
+  })
+
+  it('仅本地模式可生成双图与四图参考板，快捷键和粘贴不会进入画廊', async () => {
+    await page.locator('.sidebar-settings').click()
+    const settings = page.getByRole('dialog', { name: 'Muse 设置' })
+    await settings.getByRole('button', { name: '本地', exact: true }).click()
+    await page.waitForFunction(() => window.muse.ai.getSettings().then(s => s.runMode === 'local-only'))
+    await settings.getByRole('button', { name: '关闭', exact: true }).click()
+    const mod = process.platform === 'darwin' ? 'Meta' : 'Control'
+    const dock = page.locator('.selection-action-bar')
+    const board = cards.and(page.getByRole('button', { name: '三色研究.png', exact: true }))
+    await board.click()
+    await sample('red').click({ modifiers: [mod] })
+    for (const count of [2, 4]) {
+      if (count === 4) {
+        await sample('blue').click({ modifiers: [mod] })
+        await sample('green').click({ modifiers: [mod] })
+      }
+      const selected = dock.getByText('已选择 ' + count + ' 项')
+      await selected.waitFor()
+      const trigger = dock.getByRole('button', { name: '参考板', exact: true })
+      if (!await trigger.isVisible()) await dock.getByRole('button', { name: '更多' }).click()
+      await trigger.click()
+      await studioCanvas().waitFor()
+      await studio().getByText(/当前为仅本地模式/).waitFor()
+      assert.equal(await studioButton('AI 提炼提示词').isDisabled(), true)
+      assert.equal(await studioButton('导出 PNG').isEnabled(), true)
+      assert.equal(await studioButton('复制图片').isEnabled(), true)
+      await studioCanvas().click()
+      await page.keyboard.press(mod + '+a')
+      await page.keyboard.press(mod + '+k')
+      assert.equal(await studio().evaluate(el =>
+        el.dispatchEvent(new ClipboardEvent('paste', { bubbles: true, cancelable: true }))), true)
+      await capture('studio-local-' + count)
+      await page.keyboard.press('Escape')
+      await studio().waitFor({ state: 'hidden' })
+      await selected.waitFor()
+    }
+    await page.keyboard.press('Escape')
+    await dock.waitFor({ state: 'hidden' })
+    assertNoRendererErrors()
+  })
+
   it('五项以上全选保留完整导出与聊天动作，末行可滚至操作坞上方', async () => {
     const shell = page.locator('.app-shell')
     const columns = await shell.evaluate(el => el.style.gridTemplateColumns)
@@ -1176,9 +1398,46 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       await eventually(async () => {
         const last = await cards.last().boundingBox()
         const dock = await bar.boundingBox()
-        assert.ok(last.y > 0 && last.y + last.height < dock.y, '滚到底部仍遮挡末行')
+        assert.ok(last && dock && last.y > 0 && last.y + last.height < dock.y, '滚到底部仍遮挡末行')
       })
       await capture('gallery-last-row')
+
+      // Exercise a three-digit selection with real assets, including the virtualized rows off screen.
+      await page.keyboard.press('Escape')
+      await bar.waitFor({ state: 'detached' })
+      await scroll.evaluate(el => { el.scrollTop = 0 })
+      const extra = await Promise.all(Array.from({ length: 155 - total }, async (_, index) => {
+        const file = join(tempRoot, 'fixtures', `dock-${index}.png`)
+        await sharp({ create: { width: 32, height: 24, channels: 3, background: { r: index, g: 86, b: 160 } } }).png().toFile(file)
+        return file
+      }))
+      const failures = await page.evaluate(async paths => (await window.muse.assets.importPaths(paths)).failures, extra)
+      assert.deepEqual(failures, [])
+      await page.locator('.gallery-title').getByText('155 项素材', { exact: true }).waitFor()
+      await cards.first().click()
+      await page.keyboard.press(process.platform === 'darwin' ? 'Meta+a' : 'Control+a')
+      await bar.getByText('已选择 155 项', { exact: true }).waitFor()
+      for (const width of [781, 650, 460]) {
+        await shell.evaluate((el, px) => {
+          el.style.gridTemplateColumns = `var(--sidebar-width) 4px ${px}px 4px minmax(0, 1fr)`
+        }, width)
+        const tag = bar.getByRole('button', { name: '标签', exact: true })
+        await tag.click()
+        await bar.getByPlaceholder('输入或新建标签').waitFor()
+        await page.keyboard.press('Escape')
+        await bar.locator('.selection-popover').waitFor({ state: 'detached' })
+        assert.equal(await bar.getByRole('button', { name: '按样图找图' }).count(), 0)
+        assert.ok(await bar.evaluate(el => el.scrollWidth <= el.clientWidth + 1 &&
+          [...el.querySelectorAll(':scope > button')].every(b => b.scrollWidth <= b.clientWidth + 1)),
+        `155 项选择在 ${width}px 下溢出`)
+      }
+      await scroll.evaluate(el => { el.scrollTop = el.scrollHeight })
+      await eventually(async () => {
+        const last = await cards.last().boundingBox()
+        const dock = await bar.boundingBox()
+        assert.ok(last && last.y > 0 && last.y + last.height < dock.y, '155 项末行被操作坞遮挡')
+      })
+      await capture('gallery-155')
     } finally {
       await toolbar.locator('button[title="适合窗口"]').click()
       await shell.evaluate((el, value) => { el.style.gridTemplateColumns = value }, columns)

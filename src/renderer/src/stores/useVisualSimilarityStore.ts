@@ -14,6 +14,7 @@ interface VisualSimilarityState {
   findSimilar(assetId: string): Promise<void>
   findSimilarGroup(assetIds: string[]): Promise<void>
   prepare(): Promise<void>
+  openSetup(): void
   closeSetup(): void
   pause(): Promise<void>
   resume(): Promise<void>
@@ -78,6 +79,7 @@ export const useVisualSimilarityStore = create<VisualSimilarityState>((set, get)
       }
       if (assetIds.length) await search(assetIds)
     },
+    openSetup: () => set({ setupOpen: true, pendingAssetId: null, pendingAssetIds: [], error: null }),
     closeSetup: () => set({ setupOpen: false, pendingAssetId: null, pendingAssetIds: [], error: null }),
     pause: async () => set({ status: await museApi.visualSimilarity.pause() }),
     resume: async () => set({ status: await museApi.visualSimilarity.resume() }),

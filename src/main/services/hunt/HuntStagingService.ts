@@ -1,7 +1,7 @@
 import { MuseError } from '../../errors'
 import { createHash } from 'node:crypto'
 import { createWriteStream } from 'node:fs'
-import { lstat, mkdir, open, realpath, rename, rm, unlink } from 'node:fs/promises'
+import { lstat, mkdir, open, readFile, realpath, rename, rm, unlink } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import { Readable, Transform } from 'node:stream'
 import { pipeline } from 'node:stream/promises'
@@ -254,10 +254,11 @@ export class HuntStagingService {
         hash = prepared.hash
         size = prepared.size
         if (size > 35 * 1024 * 1024) throw Error('图片超过大小限制')
-        const meta = await sharp(file).metadata()
+        // libvips may retain an open GIF handle on Windows and block cache cleanup.
+        image = file.endsWith('.gif') ? await readFile(file) : file
+        const meta = await sharp(image).metadata()
         width = meta.autoOrient.width
         height = meta.autoOrient.height
-        image = file
       }
       if (!(width > 0 && height > 0)) throw Error('无法读取媒体尺寸')
       deadline.throwIfAborted()

@@ -1,4 +1,7 @@
+import type { PromptStudioService } from '../services/studio/PromptStudioService'
+import { appendNotesSchema, boardDataSchema, copyBoardSchema, exportBoardSchema, generateBriefSchema, saveBoardSchema } from '@shared/schemas/studio'
 import type { HuntService } from '../services/hunt/HuntService'
+import { huntPickReferenceAssetsSchema } from '@shared/schemas/hunt'
 import { collectorIdSchema, engineSelectionSchema, engineListSchema, huntInputSchema, huntStartSchema, huntUpdateSchema, huntItemIds, huntDeleteGroupSchema, huntGroupFolderSchema, huntGroupSchema } from '@shared/schemas/hunt'
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
@@ -63,6 +66,7 @@ interface IpcDependencies {
   agent: MuseAgentService
   assetSources: AssetSourceRepository
   hunt: HuntService
+  studio: PromptStudioService
   webCollector: WebCollectorBridge
   webCollectorPairing: WebCollectorPairingService
   libraryTransfer: LibraryTransferService
@@ -101,11 +105,18 @@ export function registerIpc(dependencies: IpcDependencies): void {
     ipcMain.handle(channel, async (event, payload) => {
       try { return await handler(schema.parse(payload), event) }
       catch (error) {
+        if (error instanceof z.ZodError && (channel.startsWith('studio:') || channel === IPC.assets.appendNotes)) {
+          const message = error.issues.some(issue => issue.path[0] === 'pngBytes')
+            ? '参考板必须是有效的 PNG 图片，大小不能超过 24 MB。'
+            : '请检查样图数量、标题、备注长度及引擎设置。'
+          throw toPublicError(new MuseError('INVALID_STUDIO_INPUT', message))
+        }
         logger.error(`IPC handler failed: ${channel}`, serializeError(error))
         throw toPublicError(error)
       }
     })
   }
+  handle(IPC.hunt.pickReferenceAssets, huntPickReferenceAssetsSchema, (input) => dependencies.hunt.pickReferenceAssets(input))
   handle(IPC.hunt.planPrompt, huntInputSchema, (input) => dependencies.hunt.planPrompt(input))
   handle(IPC.hunt.createAndStart, huntStartSchema, (input) => dependencies.hunt.createAndStart(input))
   handle(IPC.hunt.listTasks, z.undefined(), () => dependencies.hunt.listTasks())
@@ -221,6 +232,20 @@ export function registerIpc(dependencies: IpcDependencies): void {
     const affectedCount = dependencies.assets.setRating(assetIds, rating)
     emitChange('asset:updated', assetIds)
     return affectedCount
+  })
+  handle(IPC.studio.getBoardData, boardDataSchema, input => dependencies.studio.getBoardData(input))
+  handle(IPC.studio.generatePromptBrief, generateBriefSchema, input => dependencies.studio.generatePromptBrief(input))
+  handle(IPC.studio.copyBoardImage, copyBoardSchema, input => dependencies.studio.copyBoardImage(input))
+  handle(IPC.studio.exportBoardPng, exportBoardSchema, input => dependencies.studio.exportBoardPng(input))
+  handle(IPC.studio.saveBoardToLibrary, saveBoardSchema, async input => {
+    const asset = await dependencies.studio.saveBoardToLibrary(input)
+    emitChange('asset:created', [asset.id])
+    return asset
+  })
+  handle(IPC.assets.appendNotes, appendNotesSchema, ({ id, text }) => {
+    const asset = dependencies.assets.appendNotes(id, text)
+    emitChange('asset:updated', [id])
+    return asset
   })
   handle(IPC.assets.setNotes, setNotesSchema, ({ id, notes }) => {
     const asset = dependencies.assets.setNotes(id, notes)

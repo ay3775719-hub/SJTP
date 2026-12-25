@@ -21,11 +21,13 @@ import { showNotice } from './stores/useNoticeStore'
 import { copyAssets } from './features/gallery/assetTransfer'
 import { registerClipboardPaste } from './features/gallery/registerClipboardPaste'
 import { useExportDialogStore } from './features/export/useExportDialogStore'
+import { usePromptStudioStore } from './features/studio/usePromptStudioStore'
 
 const PreviewOverlay = lazy(() => import('./features/preview/PreviewOverlay').then(({ PreviewOverlay }) => ({ default: PreviewOverlay })))
 const CompareOverlay = lazy(() => import('./features/compare/CompareOverlay'))
 const QuickActionModal = lazy(() => import('./features/command/QuickActionModal'))
 const ExportDialog = lazy(() => import('./features/export/ExportDialog'))
+const PromptStudioDialog = lazy(() => import('./features/studio/PromptStudioDialog'))
 const SmartCollectionEditor = lazy(() => import('./features/smartCollections/SmartCollectionEditor').then(({ SmartCollectionEditor }) => ({ default: SmartCollectionEditor })))
 const CollectionSuggestionPanel = lazy(() => import('./features/smartCollections/CollectionSuggestionPanel').then(({ CollectionSuggestionPanel }) => ({ default: CollectionSuggestionPanel })))
 const AISettingsDialog = lazy(() => import('./features/settings/AISettingsDialog').then(({ AISettingsDialog }) => ({ default: AISettingsDialog })))
@@ -53,6 +55,8 @@ export function App(): React.JSX.Element {
   const [pairing, setPairing] = useState<WebCollectorPairingRequest | null>(null)
   const [quickActionOpen, setQuickActionOpen] = useState(false)
   const exportAssetIds = useExportDialogStore((state) => state.assetIds)
+  const studioIds = usePromptStudioStore(state => state.assetIds)
+  const studioOpen = Boolean(studioIds)
   const quickActionTrigger = useRef<HTMLElement | null>(null)
   const [subscribeAgentContext] = useState(() => createAgentContextSync(museApi.agent.updateContext))
 
@@ -208,7 +212,7 @@ export function App(): React.JSX.Element {
     if (action.type === 'web-asset-collected') showNotice(action.status === 'saved' ? `已从 ${action.domain} 保存到 Muse` : action.status === 'already_collected' ? '图片已存在，来源信息无需更新' : '图片已存在，已添加新的网页来源', 'success')
   }), [])
   useEffect(subscribeAgentContext, [subscribeAgentContext])
-  useEffect(() => huntOpen ? undefined : registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [huntOpen])
+  useEffect(() => huntOpen || studioOpen ? undefined : registerClipboardPaste(() => useAssetStore.getState().importFromClipboard()), [huntOpen, studioOpen])
   useEffect(() => {
     const openQuickAction = (): void => {
       if (quickActionOpen) return
@@ -216,7 +220,7 @@ export function App(): React.JSX.Element {
       setQuickActionOpen(true)
     }
     const onCommandKey = (event: KeyboardEvent): void => {
-      if (huntDialogOpen() || event.isComposing || useExportDialogStore.getState().assetIds) return
+      if (studioOpen || huntDialogOpen() || event.isComposing || useExportDialogStore.getState().assetIds) return
       const store = useAssetStore.getState()
       if (store.previewOpen || store.compareAssetIds.length || useDuplicateStore.getState().comparison) return
       if ((event.metaKey || event.ctrlKey) && !event.altKey && event.key.toLowerCase() === 'k') {
@@ -225,7 +229,7 @@ export function App(): React.JSX.Element {
       }
     }
     const onKeyDown = (event: KeyboardEvent): void => {
-      if (useExportDialogStore.getState().assetIds) return
+      if (studioOpen || useExportDialogStore.getState().assetIds) return
       const target = event.target
       const editing = target instanceof Element && Boolean(target.closest('input, textarea, select, [contenteditable]:not([contenteditable="false"])'))
       const store = useAssetStore.getState()
@@ -251,7 +255,7 @@ export function App(): React.JSX.Element {
       const plainKey = !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat
       const key = event.key.toLowerCase()
       if (plainKey && (key === 'g' || key === 'f' || /^[0-5]$/.test(key))) {
-        const hasOverlay = editorOpen || suggestionsOpen || settingsOpen || setupOpen || assistantOpen || pairing || Boolean(document.querySelector(
+        const hasOverlay = studioOpen || editorOpen || suggestionsOpen || settingsOpen || setupOpen || assistantOpen || pairing || Boolean(document.querySelector(
           '[aria-modal="true"], [role="menu"], .input-dialog-backdrop, .filter-popover, .sort-popover, .selection-popover, .search-history-popover, .inspector-more-menu'
         ))
         if (!hasOverlay && key === 'g') { event.preventDefault(); openQuickAction(); return }
@@ -293,7 +297,7 @@ export function App(): React.JSX.Element {
       window.removeEventListener('keydown', onCommandKey, true)
       window.removeEventListener('keydown', onKeyDown)
     }
-  }, [quickActionOpen, editorOpen, suggestionsOpen, settingsOpen, setupOpen, assistantOpen, pairing])
+  }, [studioOpen, quickActionOpen, editorOpen, suggestionsOpen, settingsOpen, setupOpen, assistantOpen, pairing])
 
   const startResize = (pane: Pane, event: React.PointerEvent): void => {
     event.currentTarget.setPointerCapture(event.pointerId)
@@ -318,7 +322,7 @@ export function App(): React.JSX.Element {
 
   return (
     <ErrorBoundary>
-      <div className="app-shell" inert={compareOpen || quickActionOpen || Boolean(exportAssetIds)} style={{ gridTemplateColumns: huntOpen ? 'var(--sidebar-width) 4px minmax(0, 1fr)' : undefined, '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
+      <div className="app-shell" inert={studioOpen || compareOpen || quickActionOpen || Boolean(exportAssetIds)} style={{ gridTemplateColumns: huntOpen ? 'var(--sidebar-width) 4px minmax(0, 1fr)' : undefined, '--sidebar-width': `${sidebarWidth}px`, '--inspector-width': `${inspectorWidth}px` } as React.CSSProperties}>
         <Sidebar />
         <div className="pane-resizer sidebar-resizer" onPointerDown={(event) => startResize('sidebar', event)} />
         <Gallery />
@@ -330,6 +334,7 @@ export function App(): React.JSX.Element {
       {previewOpen && <Suspense fallback={null}><PreviewOverlay /></Suspense>}
       {compareOpen && <Suspense fallback={null}><CompareOverlay /></Suspense>}
       {quickActionOpen && <Suspense fallback={null}><QuickActionModal onClose={() => setQuickActionOpen(false)} /></Suspense>}
+      {studioIds && <Suspense fallback={null}><PromptStudioDialog assetIds={studioIds} /></Suspense>}
       {exportAssetIds && <Suspense fallback={null}><ExportDialog assetIds={exportAssetIds} onClose={() => useExportDialogStore.getState().close()} /></Suspense>}
       {editorOpen && <Suspense fallback={null}><SmartCollectionEditor /></Suspense>}
       {suggestionsOpen && <Suspense fallback={null}><CollectionSuggestionPanel /></Suspense>}

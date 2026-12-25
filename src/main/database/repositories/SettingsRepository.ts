@@ -52,7 +52,7 @@ export class SettingsRepository {
     try { value = row ? JSON.parse(row.value) as Record<string, unknown> : {} } catch { value = {} }
     const storedConfigs = typeof value.providerConfigs === 'object' && value.providerConfigs ? value.providerConfigs as Partial<Record<AIProviderId, Partial<AIProviderConfig>>> : {}
     const storedProviderId = isProviderId(value.providerId) ? value.providerId : null
-    const legacyUnusedLocalDefault = storedProviderId === 'ollama' && !storedConfigs.ollama?.modelId?.trim() && value.runMode === 'local-only'
+    const legacyUnusedLocalDefault = value.explicitSettings === undefined && storedProviderId === 'ollama' && !storedConfigs.ollama?.modelId?.trim() && value.runMode === 'local-only'
     const providerId = legacyUnusedLocalDefault ? 'codex-chatgpt' : (storedProviderId ?? AI_DEFAULTS.providerId)
     if (typeof value.model === 'string' && value.model.trim()) storedConfigs.openai = { ...(storedConfigs.openai ?? {}), modelId: value.model.trim() }
     const providerConfigs = Object.fromEntries(Object.entries(DEFAULT_PROVIDER_CONFIGS).map(([id, defaults]) => {
@@ -80,7 +80,7 @@ export class SettingsRepository {
       providerConfigs[id] = { ...(providerConfigs[id] ?? DEFAULT_PROVIDER_CONFIGS[id]), ...config, baseUrl: cleanUrl(config.baseUrl), modelId: config.modelId.trim() }
     }
     const next = { ...current, ...patch, providerConfigs, configured: undefined, secretConfigured: undefined }
-    this.save('ai.settings', next)
+    this.save('ai.settings', { ...next, explicitSettings: true })
     return this.getAISettings(secretConfigured)
   }
 

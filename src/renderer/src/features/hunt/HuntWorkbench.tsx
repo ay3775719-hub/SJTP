@@ -26,6 +26,7 @@ import { ScrollArea } from '../../components/ui/scroll-area'
 import { Progress } from '../../components/ui/progress'
 import { museApi } from '../../api/client'
 import { showNotice } from '../../stores/useNoticeStore'
+import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { taskTab, useHuntStore, type HuntTab } from './useHuntStore'
 import { platforms, policies } from './huntPresentation'
 import { PerformanceFields, SavePolicyField, type Tuning } from './HuntFields'
@@ -292,6 +293,8 @@ function TaskActions({ task }: { task: HuntDetail }) {
 }
 function Detail({ task }: { task: HuntDetail }) {
   const folders = useHuntFolders()
+  const visualReady = useHuntStore((state) => state.capabilities?.visualIndex?.ready)
+  const savedCount = Object.keys(task.checkpoint?.localPrefilter?.skipped ?? {}).length
   const activeAssetSet = new Set(task.activeAssetIds)
   const a = task.stats
   const metrics = [
@@ -324,6 +327,18 @@ function Detail({ task }: { task: HuntDetail }) {
           <TaskActions task={task} />
         </div>
         <h2>{task.title}</h2>
+        {!!task.config.referenceAssetIds?.length && (
+          <div className={s.referenceStrip}>
+            <span className={s.muted}>参考样图</span>
+            {task.config.referenceAssetIds.map((id, index) => (
+              <img key={id} src={`muse://local/thumbnail/${encodeURIComponent(id)}`} alt={`参考样图 ${index + 1}`}
+                width={36} height={36} onError={(e) => { e.currentTarget.hidden = true }} />
+            ))}
+            {task.plan?.styleBrief && (
+              <span className={s.brief} title={task.plan.styleBrief}>{task.plan.styleBrief}</span>
+            )}
+          </div>
+        )}
         <span className={s.snapshot} title={taskEngine(task)}>
           {taskEngine(task)}
         </span>
@@ -353,6 +368,15 @@ function Detail({ task }: { task: HuntDetail }) {
             {policies[task.savePolicy]} · 每批 {task.config.batchSize} 项 · 并发 {task.config.concurrency}
           </span>
         </div>
+        {savedCount > 0 && (
+          <div className={s.row}><Badge variant="secondary">本地预筛已省去 {savedCount} 项 AI 精筛</Badge></div>
+        )}
+        {task.config.localPrefilter !== false && !visualReady && (
+          <span className={s.muted}>
+            本地视觉模型未准备，当前使用常规筛选 · <button type="button" className={s.setupLink}
+              onClick={() => useVisualSimilarityStore.getState().openSetup()}>去准备模型</button>
+          </span>
+        )}
         <HuntBatchActions task={task} folders={folders} />
         {['draft', 'planning', 'running', 'paused', 'failed'].includes(task.state) && (
           <Collapsible className={s.settings}>
@@ -424,6 +448,7 @@ function Empty({ tab }: { tab: HuntTab }) {
   )
 }
 export function HuntWorkbench() {
+  const modelReady = useVisualSimilarityStore((state) => state.status?.modelState === 'ready')
   const {
     tab,
     setTab,
@@ -442,6 +467,9 @@ export function HuntWorkbench() {
     reviewItemId,
     queueIds
   } = useHuntStore()
+  useEffect(() => {
+    if (modelReady && !capabilities?.visualIndex?.ready) void refreshCapabilities()
+  }, [modelReady, capabilities?.visualIndex?.ready, refreshCapabilities])
   useEffect(() => {
     const timer = window.setInterval(() => {
       if (!document.hidden) void refreshCapabilities()

@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite'
 import type { AIAnalysisStatus, AIMetadata, AITermType, AIValue, Asset, AssetPage, AssetQuery, ColorAnalysis, ColorSwatch, LibraryStats, Tag } from '@shared/types/domain'
 import { buildColorBucketPredicate } from '../colorBucketSql'
 import { runTransaction } from '../transaction'
+import { MuseError } from '../../errors'
 import type { SqlPredicate } from '../../services/smartCollections/SmartCollectionQueryBuilder'
 import { rgbToLab } from '../../services/thumbnails/PaletteService'
 import type { PaletteResult } from '../../services/thumbnails/PaletteService'
@@ -390,6 +391,18 @@ export class AssetRepository {
     return affected
   }
 
+  appendNotes(id: string, text: string): Asset {
+    return runTransaction(this.db, () => {
+      const current = this.db.prepare('SELECT notes FROM assets WHERE id = ? AND deleted_at IS NULL').get(id)
+      if (!current) throw new MuseError('ASSET_NOT_FOUND', '素材不存在或已在回收站中。')
+      const notes = current.notes ? current.notes + '\n\n' + text : text
+      if (notes.length > 4000) {
+        throw new MuseError('NOTES_TOO_LONG', '追加后备注将超过 4000 字上限，请先精简原备注或提示词后再保存。')
+      }
+      return this.setNotes(id, notes)
+    })
+  }
+
   setNotes(id: string, notes: string): Asset {
     const result = this.db.prepare(
       "UPDATE assets SET notes = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ? AND deleted_at IS NULL"
@@ -464,6 +477,10 @@ export class AssetRepository {
       "SELECT CASE WHEN mime_type LIKE 'video/%' THEN thumbnail_path ELSE path END AS path FROM assets WHERE id = ?"
     ).get(id) as unknown as { path: string | null } | undefined
     return row?.path ?? null
+  }
+
+  isActive(id: string, hash: string): boolean {
+    return Boolean(this.db.prepare('SELECT 1 FROM assets WHERE id=? AND hash=? AND deleted_at IS NULL').get(id, hash))
   }
 
   isTrashed(id: string): boolean {

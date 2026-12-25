@@ -166,6 +166,14 @@ Exact groups are an indexed `assets.hash` (SHA-256) aggregation. Historical and 
 
 Near groups use strict clique admission instead of unrestricted connected components, preventing chaining drift. Results are rebuildable derived data tied to the embedding model and threshold version. Stable member signatures persist ignores across rescans. Recommendation ranking protects Favorite and manual-tagged assets before comparing pixel count and folder assignment. SQLite remains the source of truth.
 
+## Hunt local visual prefilter
+
+After staging, explicit Hunt tasks can prefilter undecided media before reserving an AI turn. A single in-memory LSH index of active library images supplies at most 20 neighbors per still. The `near-duplicate-v1` policy requires a qualifying pair, cosine similarity ≥ 0.98, pHash distance ≤ 2, aspect agreement ≥ 0.99 and at least as many pixels in the library copy. Disabling cross-task deduplication leaves reference ranking available. Direct saves bypass this step.
+
+Reference ranking uses the maximum similarity across available samples. Every unmatched candidate remains eligible for evaluation, including video posters, animations and missing vectors. Single-best posts stay together in dispatch order. Foreground similarity searches take priority on the shared worker. Reference waits stop on pause, cancellation or a five-second deadline.
+
+SQLite stores the switch in task configuration and the policy version and skipped item IDs in the task checkpoint. A skip preserves the staged files for manual rescue within the existing cache lifetime. It never attaches a source or changes the matched asset. Count skipped items separately from turns. Before changing the model or thresholds, rerun the compression, watermark, resolution and different-pose cases in `HuntLocalPrefilter.test.ts` and compare real-model scores with the duplicate quality report.
+
 ## Muse AI Assistant / Codex Agent
 
 > Codex is Muse's reasoning and orchestration layer, not the source of truth.

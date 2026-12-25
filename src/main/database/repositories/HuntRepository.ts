@@ -44,6 +44,11 @@ function hydrate<T>(row: Record<string, unknown>): T {
   if (record.savePolicy === 'stage_all' && record.config?.savePolicy === 'single_best') {
     record.savePolicy = 'single_best'
   }
+  if (record.config) {
+    record.config.referenceAssetIds ??= []
+    record.config.referenceFolderId ??= null
+    record.config.localPrefilter ??= true
+  }
   return record as T
 }
 
@@ -75,13 +80,35 @@ export class HuntRepository {
       throw Error('找图记录不存在或已删除')
   }
 
+  referenceCandidates(folderId: string, offset: number, limit: number): string[] {
+    return this.db.prepare(`
+      WITH RECURSIVE subtree(id) AS (
+        SELECT id FROM folders WHERE id=?
+        UNION
+        SELECT f.id FROM folders f JOIN subtree s ON f.parent_id=s.id
+      )
+      SELECT a.id FROM assets a
+      WHERE a.deleted_at IS NULL
+        AND (a.mime_type LIKE 'image/%' OR (a.mime_type LIKE 'video/%' AND a.thumbnail_path IS NOT NULL))
+        AND a.id IN (SELECT af.asset_id FROM asset_folders af JOIN subtree s ON s.id=af.folder_id)
+      ORDER BY a.favorite DESC, a.rating DESC, a.imported_at DESC, a.id
+      LIMIT ? OFFSET ?
+    `).all(folderId, limit, offset).map((row) => String(row.id))
+  }
+
   createTask(input: HuntInput, modelName?: string): HuntTask {
     const config = huntCreateSchema.parse(input)
     const { prompt, platforms, mediaFilter, savePolicy, folderId, createGroupSubfolders, turnCap } = config
+    let title = config.title || prompt.slice(0, 80)
+    if (!title && config.referenceFolderId) {
+      const folder = this.db.prepare('SELECT name FROM folders WHERE id=?').get(config.referenceFolderId)
+      if (folder) title = `按「${folder.name}」风格找图`
+    }
+    if (!title && config.referenceAssetIds.length) title = `按参考样图找图（${config.referenceAssetIds.length} 张）`
     return this.getTask(
       this.insert('hunt_tasks', {
         requestKey: config.requestKey ?? nanoid(),
-        title: config.title || prompt.slice(0, 80) || '网页采集',
+        title: title || '网页采集',
         prompt,
         mode: config.mode ?? (config.links.length ? 'links' : 'keyword'),
         platforms,

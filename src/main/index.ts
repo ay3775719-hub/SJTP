@@ -1,5 +1,7 @@
+import { PromptStudioService } from './services/studio/PromptStudioService'
 import { StructuredEngineRegistry } from './services/ai/engines/StructuredEngineRegistry'
 import { HuntService } from './services/hunt/HuntService'
+import { HuntLocalPrefilterService } from './services/hunt/HuntLocalPrefilter'
 import { app, BrowserWindow, Menu, net, protocol, session } from 'electron'
 import { existsSync } from 'node:fs'
 import { realpath } from 'node:fs/promises'
@@ -221,7 +223,8 @@ app.whenReady().then(async () => {
   })
   visualEmbedding = new VisualEmbeddingService(embeddingRepository, assets, settings, embeddingModelManager, embeddingWorker)
   await visualEmbedding.initialize()
-  const duplicates = new DuplicateDetectionService(new DuplicateRepository(database.db, assets, embeddingRepository.model), assets, embeddingRepository)
+  const duplicateRepository = new DuplicateRepository(database.db, assets, embeddingRepository.model)
+  const duplicates = new DuplicateDetectionService(duplicateRepository, assets, embeddingRepository)
   const agentRepository = new MuseAgentRepository(database.db)
   const agentContext = new MuseAgentContextService()
   const agentApproval = new MuseAgentApprovalService()
@@ -271,6 +274,7 @@ app.whenReady().then(async () => {
   }, extractVideo)
   const fixtureOrigin = isE2eMode ? process.env.MUSE_E2E_HUNT_ORIGIN : undefined
   const hunt = new HuntService({
+    localPrefilter: new HuntLocalPrefilterService(visualEmbedding, embeddingRepository, duplicateRepository, assets),
     engines,
     offline: isE2eMode,
     db: database.db, library, assets, importer, extractVideo,
@@ -358,7 +362,8 @@ app.whenReady().then(async () => {
     }
   })
 
-  registerIpc({ hunt, assets, assetExport, pinWindows, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation, libraryHealth })
+  const studio = new PromptStudioService({ assets, folders, importer, engines, settings, library })
+  registerIpc({ studio, hunt, assets, assetExport, pinWindows, trash, importer, folders, tags, settings, smartCollections, collectionSuggestions, library, ai, search, visualSimilarity: visualEmbedding, duplicates, agent, assetSources, webCollector: webCollectorBridge, webCollectorPairing, libraryTransfer, libraryLocation, libraryHealth })
   ai.queue.start()
   localColors.startBackfill()
   if (!isE2eMode) {

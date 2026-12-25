@@ -249,6 +249,7 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(76, 116, 255
 .icon-chat { color: #c4b5fd; }
 .icon-compare { color: #a5b4fc; }
 .icon-similar { color: #d8b4fe; }
+.icon-hunt { color: #9fb5ff; }
 .icon-pin { color: #67e8f9; }
 
 .has-selection-dock { anchor-name: --gallery; }
@@ -718,6 +719,12 @@ button:focus-visible, input:focus-visible { outline: 2px solid rgba(76, 116, 255
 ::-webkit-scrollbar-thumb { background: rgba(255,255,255,.13); border-radius: 8px; border: 2px solid transparent; background-clip: padding-box; }
 ::-webkit-scrollbar-thumb:hover { background: rgba(255,255,255,.22); background-clip: padding-box; }
 
+.selection-action-bar .icon-board { color: #90d7c6; }
+@container gallery-workspace (min-width: 761px) and (max-width: 1140px) {
+  .selection-action-bar:has(> button .icon-hunt) { gap: 1px; padding-inline: 6px; }
+  .selection-action-bar:has(> button .icon-hunt) > button:not(.selection-clear) { padding-inline: 5px; gap: 4px; font-size: 12px; }
+  .selection-action-bar:has(> button .icon-hunt) > strong { padding-inline: 7px; }
+}
 @container gallery-workspace (max-width: 860px) {
   .selection-action-bar > button:not(.selection-clear) { padding-inline: 8px; font-size: 12.5px; }
 }

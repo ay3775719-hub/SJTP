@@ -40,7 +40,7 @@ export class AssetImporter {
     this.thumbnails = new ThumbnailService(library.thumbnails)
   }
 
-  async import(inputs: string[], source: AssetSource = 'local', folderId?: string, options: {
+  async import(inputs: string[], source: AssetSource = 'local', folderId?: string | null, options: {
     skipAutoAiAnalyze?: boolean
     expectedHash?: string
     reuseExisting?: boolean
@@ -91,7 +91,7 @@ export class AssetImporter {
             mimeType, extension: normalizedExtension.slice(1), width, height, durationMs: video?.durationMs,
             size: file.size, hash, importSource: source, createdAt: file.birthtime.toISOString(),
             importedAt: new Date().toISOString(), colors: palette.swatches, colorAnalysis: palette.analysis,
-            thumbnails, folderId, additionalFolderIds: options.additionalFolderIds, notes: options.notes
+            thumbnails, folderId: folderId ?? undefined, additionalFolderIds: options.additionalFolderIds, notes: options.notes
           }, (assetId) => options.beforeCommit?.(input, assetId), options.reuseExisting)
         })
         if (options.reuseExisting && committedId !== id) {

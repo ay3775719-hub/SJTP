@@ -727,8 +727,63 @@ button[data-state='open'] .caret {
 }
 .mode:not([hidden]) {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 10px;
   padding-top: 13px;
+}
+.referenceSource {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: 12px;
+}
+.referenceStrip, .avoidRow {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.referenceStrip img {
+  object-fit: cover;
+  border-radius: 7px;
+  background: var(--background);
+}
+.referenceTile {
+  display: flex;
+  position: relative;
+  margin: 4px 2px 0 0;
+}
+.referenceTile button {
+  position: absolute;
+  top: -6px;
+  right: -6px;
+  width: 19px;
+  height: 19px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--raised);
+  border: 1px solid var(--line-strong);
+}
+.referenceTile button:hover {
+  background: var(--bg-control-hover);
+  color: var(--ring);
+}
+.brief {
+  flex: 1 1 150px;
+  min-width: 0;
+  font-size: 12px;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+}
+.avoidRow {
+  gap: 6px;
+}
+.avoidRow .chip {
+  padding: 3px 7px;
+  min-height: 26px;
 }
 .fields {
   display: grid;
@@ -1135,6 +1190,15 @@ button[data-state='open'] .caret {
   margin-top: 3px;
   color: var(--text-soft);
   font-weight: 400;
+}
+.setupLink {
+  color: var(--ring);
+  font: inherit;
+  padding: 0;
+  white-space: nowrap;
+}
+.setupLink:hover {
+  text-decoration: underline;
 }
 .collectorWarning {
   overflow-wrap: anywhere;

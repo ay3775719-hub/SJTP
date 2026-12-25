@@ -1,4 +1,5 @@
 import { create } from 'zustand'
+import type { HuntReferenceAsset } from '@shared/types/domain'
 import type { HuntSummary, HuntDetail, HuntTask, HuntInput, HuntPatch, HuntDeleteGroupResult, HuntGroupFolderInput, HuntCapabilities } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
@@ -22,10 +23,12 @@ interface HuntState {
   loading: boolean
   error: string | null
   createDialogOpen: boolean
+  createPreset: { referenceAssets?: HuntReferenceAsset[]; referenceFolderId?: string | null; folderId?: string | null } | null
   draftId: string | null
   reviewItemId: string | null
   queueIds: string[]
   openWorkbench(id?: string): Promise<void>
+  openCreateWithReferences(assets: HuntReferenceAsset[], defaultFolderId?: string | null): Promise<void>
   closeWorkbench(): void
   refreshTasks(changed?: Set<string>): Promise<void>
   refreshCapabilities(): Promise<void>
@@ -92,16 +95,25 @@ export const useHuntStore = create<HuntState>((set, get) => {
     loading: false,
     error: null,
     createDialogOpen: false,
+    createPreset: null,
     draftId: null,
     reviewItemId: null,
     queueIds: [],
+    openCreateWithReferences(assets, defaultFolderId) {
+      set({
+        createPreset: { referenceAssets: assets.slice(0, 4), folderId: defaultFolderId ?? null },
+        draftId: null,
+        createDialogOpen: true
+      })
+      return get().openWorkbench()
+    },
     async openWorkbench(id) {
       useDuplicateStore.getState().closePage()
       const first = !get().open
       set({
         open: true,
         error: null,
-        ...(id ? { activeTaskId: id, activeDetail: null, reviewItemId: null, createDialogOpen: false } : {})
+        ...(id ? { activeTaskId: id, activeDetail: null, reviewItemId: null, createDialogOpen: false, draftId: null, createPreset: null } : {})
       })
       void get().refreshCapabilities()
       await get().refreshTasks()
@@ -114,7 +126,7 @@ export const useHuntStore = create<HuntState>((set, get) => {
     closeWorkbench() {
       if (!get().open) return
       ++detailVersion
-      set({ open: false, createDialogOpen: false, draftId: null, reviewItemId: null, error: null })
+      set({ open: false, createDialogOpen: false, createPreset: null, draftId: null, reviewItemId: null, error: null })
     },
     async refreshCapabilities() {
       const version = ++capabilityVersion
@@ -169,7 +181,7 @@ export const useHuntStore = create<HuntState>((set, get) => {
       void get().selectTask(get().tasks.find((t) => taskTab(t) === tab)?.id ?? null)
     },
     setCreateDialog(createDialogOpen, draftId) {
-      set({ createDialogOpen, draftId: draftId ?? null, error: null })
+      set({ createDialogOpen, draftId: draftId ?? null, createPreset: null, error: null })
     },
     review(reviewItemId, queueIds = []) {
       set({ reviewItemId, queueIds, error: null })

@@ -1,11 +1,237 @@
 import { CodexAppServerManager } from '../ai/codex/CodexAppServerManager'
 import { tmpdir } from 'node:os'
 import { expect, it, vi } from 'vitest'
-import { readdir, stat, unlink } from 'node:fs/promises'
+import { readdir, stat, unlink, writeFile } from 'node:fs/promises'
 import { join } from 'node:path'
+import sharp from 'sharp'
 import { CodexTurnScheduler } from '../ai/codex/CodexTurnScheduler'
-import { evaluation, groupPayload, huntFixture } from './huntFixture'
-import { defaultPlan, huntCreateSchema, huntDeleteGroupSchema, huntGroupFolderSchema } from '@shared/schemas/hunt'
+import { evaluation, groupPayload, huntFixture, visualHuntFixture } from './huntFixture'
+import { HuntRepository } from '../../database/repositories/HuntRepository'
+import { HuntStagingService } from './HuntStagingService'
+import { defaultPlan, huntCreateSchema, huntDeleteGroupSchema, huntGroupFolderSchema, huntPickReferenceAssetsSchema, huntPlanSchema } from '@shared/schemas/hunt'
+
+async function references(f: Awaited<ReturnType<typeof huntFixture>>, count: number, folderId?: string) {
+  const path = join(f.library.root, '山景.png')
+  await sharp({ create: { width: 80, height: 80, channels: 3, background: '#303030' } }).png().toFile(path)
+  const result = await f.importer.import(Array<string>(count).fill(path), 'local', folderId)
+  expect(result.failures).toEqual([])
+  return result.imported.map((a) => a.id)
+}
+
+it('hydrates historical prefilter settings and exposes only the visual index summary', async (t) => {
+  const f = await visualHuntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page' })
+  expect(task.config.localPrefilter).toBe(true)
+  f.db.prepare("UPDATE hunt_tasks SET config_json=json_remove(config_json, '$.localPrefilter') WHERE id=?").run(task.id)
+  expect(f.service.updateTaskConfig(task.id, { batchSize: 5 }).config.localPrefilter).toBe(true)
+  f.service.updateTaskConfig(task.id, { localPrefilter: false })
+  expect(f.service.updateTaskConfig(task.id, { localPrefilter: undefined }).config.localPrefilter).toBe(false)
+  expect(huntCreateSchema.safeParse({ mode: 'current_page', localPrefilter: 'no' }).success).toBe(false)
+  await f.seed()
+  expect((await f.service.getCapabilities()).visualIndex).toEqual({
+    ready: true, modelName: 'fixture', completed: 1, totalEligible: 1
+  })
+})
+
+it.for(['ego-browser', 'opencli'] as const)('prefilters downloaded and pre-staged files from %s', async (collector, t) => {
+  const f = await visualHuntFixture(t)
+  await f.seed()
+  f.media.set('/post/0.jpg', f.jpeg)
+  const staging = new HuntStagingService(new HuntRepository(f.db), f.library, f.extractVideo, {})
+  const provider = collector === 'opencli' ? f.opencli : f.provider
+  provider.fetchGroupByUrl = async ({ pageUrl, taskId, signal }) => {
+    const group = { ...groupPayload('post'), provider: 'xiaohongshu' as const, pageUrl }
+    if (collector === 'ego-browser') return group
+    return staging.withOpenCliDirectory(async (dir) => {
+      const source = join(dir, 'sample.jpg')
+      await writeFile(source, f.jpeg)
+      return { ...group, staged: [await staging.stageLocalFile(taskId, group.items[0]!, source, signal)] }
+    })
+  }
+  const task = await f.service.createAndStart({ collector, links: ['https://www.xiaohongshu.com/explore/post'] })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({ state: 'completed', turnsUsed: 0,
+    items: [{ decision: 'reject', reason: expect.stringContaining('本地视觉去重') }] })
+  expect(f.batch).not.toHaveBeenCalled()
+  expect(f.visual.embed).toHaveBeenCalledTimes(1)
+  expect(f.requests).toHaveLength(collector === 'opencli' ? 0 : 1)
+})
+
+it('bypasses the whole prefilter for a silent extension save', async (t) => {
+  const f = await visualHuntFixture(t)
+  await f.seed()
+  f.media.set('/silent/0.jpg', f.jpeg)
+  const receipt = f.service.submitExtensionGroup('silent', groupPayload('silent'))
+  await f.service.idle(receipt.taskId)
+  expect(f.service.getTaskDetail(receipt.taskId)).toMatchObject({ state: 'completed', stats: { imported: 1 } })
+  expect(f.visual.ready).not.toHaveBeenCalled()
+  expect(f.visual.embed).not.toHaveBeenCalled()
+  expect(f.batch).not.toHaveBeenCalled()
+  expect(f.emit).not.toHaveBeenCalled()
+})
+
+it('discards cancelled inference and rechecks the task switch before recording a match', async (t) => {
+  const f = await visualHuntFixture(t)
+  await f.seed()
+  f.media.set('/late/0.jpg', f.jpeg)
+  const task = await f.service.createAndStart({ mode: 'current_page' })
+  let release!: () => void
+  f.visual.embed.mockImplementationOnce(async () => {
+    await new Promise<void>((resolve) => { release = resolve })
+    return Float32Array.of(1, 0, 0, 0)
+  })
+  f.service.submitExtensionGroup('late', { ...groupPayload('late'), taskId: task.id })
+  await vi.waitFor(() => expect(release).toBeDefined())
+  f.service.pauseTask(task.id)
+  expect(f.visual.embed.mock.calls[0]![1].aborted).toBe(true)
+  release()
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({ state: 'paused', turnsUsed: 0, items: [{ decision: null }] })
+  f.visual.embed.mockImplementationOnce(async () => {
+    f.service.updateTaskConfig(task.id, { localPrefilter: false })
+    return Float32Array.of(1, 0, 0, 0)
+  })
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail).toMatchObject({ state: 'completed', turnsUsed: 1, stats: { imported: 1 } })
+  expect(detail.checkpoint?.localPrefilter).toBeUndefined()
+  expect(f.batch).toHaveBeenCalledTimes(1)
+  expect(f.requests).toHaveLength(1)
+})
+
+it('settles a paid single-best winner as soon as the last staged item becomes a local skip on resume', async (t) => {
+  const f = await visualHuntFixture(t)
+  for (const n of [0, 1, 2]) f.media.set('/best/' + n + '.jpg', f.jpeg)
+  const task = await f.service.createAndStart({ mode: 'current_page', savePolicy: 'single_best',
+    batchSize: 1, concurrency: 1, turnCap: 1 })
+  const { id } = await f.seed()
+  f.visual.embed.mockResolvedValueOnce(Float32Array.of(0, 1, 0, 0))
+    .mockResolvedValueOnce(Float32Array.of(1, 0, 0, 0))
+    .mockRejectedValueOnce(Error('temporary outage'))
+  f.service.submitExtensionGroup('best', { ...groupPayload('best', 3), taskId: task.id })
+  await f.service.idle(task.id)
+  const paused = f.service.getTaskDetail(task.id)
+  expect(paused).toMatchObject({ state: 'paused', pauseReason: 'turn_cap', turnsUsed: 1,
+    items: [{ state: 'staged', decision: 'accept' }, { state: 'rejected' }, { state: 'staged', decision: null }] })
+  expect(Object.keys(paused.checkpoint!.localPrefilter!.skipped)).toEqual([paused.items[1]!.id])
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail).toMatchObject({ state: 'completed', turnsUsed: 1, groups: [{ state: 'imported' }],
+    items: [{ state: 'imported' }, { state: 'rejected' }, { state: 'rejected' }] })
+  expect(detail.checkpoint!.localPrefilter!.skipped).toEqual(Object.fromEntries(
+    detail.items.slice(1).map((item) => [item.id, { kind: 'near_duplicate', matchedAssetId: id }])))
+  expect(f.visual.embed).toHaveBeenCalledTimes(4)
+  expect(f.batch).toHaveBeenCalledTimes(1)
+})
+
+it('validates reference inputs and reads plans saved before style briefs', () => {
+  expect(huntPlanSchema.parse({ ...defaultPlan('山'), styleBrief: undefined }).styleBrief).toBe('')
+  expect(huntCreateSchema.parse({ prompt: '山' })).toMatchObject({ referenceAssetIds: [], referenceFolderId: null })
+  expect(huntCreateSchema.safeParse({ mode: 'links', referenceAssetIds: ['a'] }).success).toBe(false)
+  expect(huntCreateSchema.safeParse({ referenceAssetIds: ['a','b','c','d','e'] }).success).toBe(false)
+  for (const input of [{}, { assetIds: [] }, { folderId: 'a', path: 'x' }, { folderId: 'a', limit: 5 }])
+    expect(huntPickReferenceAssetsSchema.safeParse(input).success).toBe(false)
+})
+
+it('picks active descendants by favorite, rating and recency, skips missing files and preserves explicit order', async (t) => {
+  const f = await huntFixture(t)
+  const parent = f.folders.create('山').id
+  const child = f.folders.create('冬季', parent).id
+  const ids = await references(f, 8, child)
+  const [low, old, recent, favorite, trashed, missing, video, noPoster] = ids as [string,string,string,string,string,string,string,string]
+  ids.forEach((id, i) => f.db.prepare('UPDATE assets SET imported_at=? WHERE id=?').run('2026-01-0' + (i + 1), id))
+  f.assets.setFavorite([favorite, trashed, missing, noPoster], true)
+  f.assets.setRating([recent, old], 5)
+  f.assets.setRating([video], 3)
+  f.assets.softDelete([trashed])
+  await unlink(f.assets.getAnalysisImagePath(missing)!)
+  f.db.prepare("UPDATE assets SET mime_type='video/mp4' WHERE id IN (?,?)").run(video, noPoster)
+  f.db.prepare('UPDATE assets SET thumbnail_path=NULL WHERE id=?').run(noPoster)
+  const picked = await f.service.pickReferenceAssets({ folderId: parent })
+  expect(picked.map((a) => a.id)).toEqual([favorite, recent, old, video])
+  expect(picked[0]).toEqual({ id: favorite, filename: '山景.png', folderIds: [child], thumbnailUrl: 'muse://local/thumbnail/' + favorite })
+  expect(await f.service.pickReferenceAssets({ folderId: child, limit: 1 })).toEqual(picked.slice(0, 1))
+  const ordered = await f.service.pickReferenceAssets({ assetIds: [low, trashed, missing, favorite] })
+  expect(ordered.map((a) => a.id)).toEqual([low, favorite])
+})
+
+it('plans once from isolated reference JPEGs and passes the style through covers, evaluation and import', async (t) => {
+  const f = await huntFixture(t)
+  const ids = await references(f, 2)
+  const task = await f.service.createAndStart({
+    prompt: '', referenceAssetIds: ids, platforms: ['xiaohongshu'], negativeCriteria: ['多图拼接'], turnCap: 3
+  })
+  expect(task).toMatchObject({ state: 'planning', title: '按参考样图找图（2 张）' })
+  await f.service.idle(task.id)
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail).toMatchObject({
+    state: 'completed', turnsUsed: 3, title: '雪山晨光', stats: { imported: 1 },
+    plan: { searchKeywords: ['雪山晨光'], styleBrief: '冷调远景，山脊暖光', publishTime: 'anytime', minLikes: 0,
+      negativeCriteria: ['多图拼接', '室内'] }
+  })
+  expect(f.codex.runStructuredTextTurn).not.toHaveBeenCalled()
+  const calls = f.batch.mock.calls.map(([input]) => input)
+  expect(calls.map((c) => c.purpose)).toEqual(['hunt-plan', 'hunt-cover', 'hunt-evaluate'])
+  const first = calls[0]!
+  expect(first.images.map((i) => i.assetId)).toEqual(ids)
+  expect(first.images[0]!.path).toBe(join(first.workspacePath, '1.jpg'))
+  expect(first.images[0]!.path).not.toBe(f.assets.getAnalysisImagePath(ids[0]!))
+  await expect(stat(first.workspacePath)).rejects.toMatchObject({ code: 'ENOENT' })
+  expect(JSON.stringify(first.outputSchema)).not.toContain('"default":')
+  expect(JSON.parse(first.prompt)).toMatchObject({ request: '', negativeCriteria: ['多图拼接'] })
+  for (const call of calls.slice(1)) {
+    expect(JSON.parse(call.prompt).plan.styleBrief).toBe(detail.plan!.styleBrief)
+    expect(call.baseInstructions).toContain('styleBrief')
+  }
+})
+
+it('snapshots folder references before planning and reuses the edited plan after trash on resume and continuation', async (t) => {
+  const f = await huntFixture(t)
+  const folderId = f.folders.create('冬日').id
+  const ids = await references(f, 1, folderId)
+  const planTurn = f.batch.getMockImplementation()!
+  let snapshot: string[] | undefined
+  f.batch.mockImplementationOnce(async (input) => {
+    snapshot = f.service.listTasks()[0]?.config.referenceAssetIds
+    return planTurn(input)
+  })
+  const discover = vi.spyOn(f.provider, 'discoverByKeyword').mockImplementation(async ({ provider }) =>
+    ['one', 'two'].map((key) => ({ ...groupPayload(key), provider })))
+  const task = await f.service.createAndStart({ referenceFolderId: folderId, platforms: ['xiaohongshu'], targetGroups: 1, turnCap: 1 })
+  expect(task.title).toBe('按「冬日」风格找图')
+  await f.service.idle(task.id)
+  expect(snapshot).toEqual(ids)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    config: { referenceAssetIds: ids }, state: 'paused', pauseReason: 'turn_cap', turnsUsed: 1
+  })
+  f.assets.softDelete(ids)
+  f.service.updateTaskConfig(task.id, { turnCap: 5, styleBrief: '低饱和雪景' })
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id).state).toBe('completed')
+  const next = f.service.continueMoreGroups(task.id)
+  await f.service.idle(next.id)
+  expect(f.service.getTaskDetail(next.id)).toMatchObject({
+    state: 'completed', config: { referenceFolderId: folderId, referenceAssetIds: ids }, plan: { styleBrief: '低饱和雪景' }
+  })
+  expect(discover).toHaveBeenCalledTimes(2)
+  expect(f.batch.mock.calls.filter(([c]) => c.purpose === 'hunt-plan')).toHaveLength(1)
+})
+
+it('fails before spending a turn for unavailable samples, falling back to text only when provided', async (t) => {
+  const f = await huntFixture(t)
+  const ids = await references(f, 1)
+  f.assets.softDelete(ids)
+  const failed = await f.service.planPrompt({ referenceAssetIds: ids })
+  expect(failed).toMatchObject({ state: 'failed', turnsUsed: 0,
+    errorMessage: '所选参考图已移入回收站或不存在，请重新选择参考图或填写找图描述' })
+  const draft = await f.service.planPrompt({ prompt: '山', referenceAssetIds: ids })
+  expect(draft).toMatchObject({ state: 'draft', turnsUsed: 1 })
+  expect(f.codex.runStructuredTextTurn).toHaveBeenCalledTimes(1)
+  expect(f.batch).not.toHaveBeenCalled()
+})
 
 it('bounds defaults and rejects untrusted links and excessive limits', () => {
   expect(huntCreateSchema.parse({ prompt: '山' })).toMatchObject({

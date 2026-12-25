@@ -1,3 +1,6 @@
+import { writeFile } from 'node:fs/promises'
+import { join } from 'node:path'
+import { isolated, jpegBatch } from './CliProcessRunner'
 import type { CodexAppServerManager } from '../codex/CodexAppServerManager'
 import type { StructuredEngine, BatchTurn, TextTurn, EngineModel } from './StructuredEngine'
 import { modelIdSchema, effortSchema } from '@shared/schemas/hunt'
@@ -32,7 +35,20 @@ export class CodexStructuredEngine implements StructuredEngine {
       }))
   }
   runBatchTurn(input: BatchTurn) {
-    return this.codex.runBatchTurn(input)
+    // Library references must never reach the app server as original files.
+    if (input.purpose !== 'hunt-plan' && input.purpose !== 'prompt-brief') return this.codex.runBatchTurn(input)
+    return isolated(async (workspacePath) => {
+      input.signal?.throwIfAborted()
+      const previews = await jpegBatch(input)
+      const images = []
+      for (const [index, bytes] of previews.entries()) {
+        input.signal?.throwIfAborted()
+        const path = join(workspacePath, `${index + 1}.jpg`)
+        await writeFile(path, bytes)
+        images.push({ assetId: input.images[index]!.assetId, path })
+      }
+      return this.codex.runBatchTurn({ ...input, workspacePath, images })
+    })
   }
   runStructuredTextTurn(input: TextTurn) {
     return this.codex.runStructuredTextTurn(input)

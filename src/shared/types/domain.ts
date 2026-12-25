@@ -57,6 +57,14 @@ export interface WebCollectorPairingRequest {
   requestedAt: string
 }
 
+export type { PromptBrief } from '../schemas/studio'
+export interface BoardData {
+  items: Array<{ assetId: string; filename: string; width: number; height: number; pngBytes: Uint8Array<ArrayBuffer> }>
+  palette: Array<{ hex: string; ratio: number }>
+  defaultTitle: string
+  defaultFolderId: string | null
+}
+
 export interface ColorSwatch {
   hex: string
   population?: number
@@ -775,6 +783,7 @@ export type MuseAgentEvent =
 import type { CollectorId, HuntConfig, HuntPlan, HuntSubmission } from '../schemas/hunt'
 import type { RawAIAnalysisResult } from '../schemas/ai'
 export type { CollectorId, HuntConfig, HuntPlan, HuntSubmission, HuntInput, HuntPatch, HuntGroupFolderInput, HuntMedia } from '../schemas/hunt'
+export type { HuntReferenceAsset, HuntPickReferenceAssetsInput } from '../schemas/hunt'
 export type HuntPlatform = HuntSubmission['provider']
 export type HuntDecision = 'accept' | 'review' | 'reject'
 export type HuntFlags = { watermark:boolean; advertisement:boolean; collage:boolean; textPoster:boolean }
@@ -796,7 +805,20 @@ export interface HuntTask extends HuntRecord {
   turnCap:number
   turnsUsed:number
   bytesUsed:number
-  checkpoint:{ spaceName?:string; pageUrl?:string; discoveryIndex?:number; modelId?:string; modelName?:string; requests?:Record<string,string>; groupFolders?:Record<string,string|null>; excludedPostKeys?:string[] }|null
+  checkpoint:{
+    spaceName?:string
+    pageUrl?:string
+    discoveryIndex?:number
+    modelId?:string
+    modelName?:string
+    requests?:Record<string,string>
+    groupFolders?:Record<string,string|null>
+    excludedPostKeys?:string[]
+    localPrefilter?: {
+      skipped: Record<string, { kind: 'near_duplicate'; matchedAssetId?: string }>
+      policyVersion: string
+    }
+  }|null
 }
 export type HuntDeleteGroupResult = { taskId: string; trashedAssetIds: string[] }
 export interface HuntGroup extends HuntRecord {
@@ -882,6 +904,12 @@ export interface CollectorStatus {
   supportedPlatforms: HuntPlatform[]
 }
 export interface HuntCapabilities {
+  visualIndex?: {
+    ready: boolean
+    modelName: string
+    completed: number
+    totalEligible: number
+  }
   collector: CollectorId
   collectors: Record<CollectorId, CollectorStatus>
   brain: BrainConfig

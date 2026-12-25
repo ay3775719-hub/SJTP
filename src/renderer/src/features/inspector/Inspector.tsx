@@ -1,4 +1,4 @@
-import { ArrowCounterClockwise, ArrowLeft, ArrowRight, ChatCircleText, ClockCounterClockwise, Copy, DotsThree, Export, Info, MagnifyingGlass, Palette, PencilSimple, Play, PushPin, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
+import { Aperture, ArrowCounterClockwise, ArrowLeft, ArrowRight, ChatCircleText, ClockCounterClockwise, Copy, DotsThree, Export, Info, MagnifyingGlass, Palette, PencilSimple, Play, PushPin, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
 import { renameAssetSchema } from '@shared/schemas/ipc'
 import { formatMediaTime } from '@shared/formatMediaTime'
@@ -11,6 +11,8 @@ import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { showNotice } from '../../stores/useNoticeStore'
 import { InspectorOrganization } from './InspectorOrganization'
 import { useExportDialogStore } from '../export/useExportDialogStore'
+import { useHuntStore } from '../hunt/useHuntStore'
+import { usePromptStudioStore } from '../studio/usePromptStudioStore'
 import { copyAssets, dragToChat } from '../gallery/assetTransfer'
 import { pinAsset } from '../pin/pinAsset'
 
@@ -64,11 +66,11 @@ function AssetFilename({ asset }: { asset: Asset }): React.JSX.Element {
   </div>
 }
 
-function AssetNotes({ asset, inTrash }: { asset: Asset; inTrash: boolean }): React.JSX.Element {
+function AssetNotes({ asset, inTrash, singleSelection }: { asset: Asset; inTrash: boolean; singleSelection: boolean }): React.JSX.Element {
   const setNotes = useAssetStore((state) => state.setNotes)
   const [draft, setDraft] = useState<string | null>(null)
   const [savedCount, setSavedCount] = useState(0)
-  const pending = useRef<{ value: string; promise: Promise<void> } | null>(null)
+  const pending = useRef<{ value: string; promise: Promise<boolean> } | null>(null)
   const cancelBlur = useRef(false)
   const saved = asset.notes ?? ''
 
@@ -78,21 +80,39 @@ function AssetNotes({ asset, inTrash }: { asset: Asset; inTrash: boolean }): Rea
     return () => window.clearTimeout(timer)
   }, [savedCount])
 
-  const save = (value: string): void => {
+  const save = (value: string): Promise<boolean> => {
     const previous = pending.current
-    if (inTrash || value === (previous?.value ?? saved)) return
+    if (inTrash) return Promise.resolve(false)
+    if (value === (previous?.value ?? saved)) return previous?.promise ?? Promise.resolve(true)
     const promise = (previous?.promise ?? Promise.resolve()).then(async () => {
       const updated = await setNotes(asset.id, value)
       if (pending.current?.promise === promise) pending.current = null
-      if (!updated) return
+      if (!updated) return false
       setDraft((current) => current === value ? null : current)
       setSavedCount((count) => count + 1)
+      return true
     })
     pending.current = { value, promise }
+    return promise
+  }
+
+  const openStudio = async () => {
+    if (!await save(draft ?? pending.current?.value ?? saved)) return
+    const { selectedIds, query } = useAssetStore.getState()
+    if (!pending.current && !query.deleted && selectedIds.size === 1 && selectedIds.has(asset.id)) {
+      usePromptStudioStore.getState().open([asset.id])
+    }
   }
 
   return <section className="inspector-section asset-notes">
-    <div className="section-heading"><h3>备注 / 提示词</h3>{savedCount > 0 && <span role="status">已保存</span>}</div>
+    <div className="section-heading">
+      <h3>备注 / 提示词</h3>{savedCount > 0 && <span role="status">已保存</span>}
+      {!inTrash && singleSelection && asset.mediaType === 'image' && (
+        <button type="button" className="palette-find" onClick={() => void openStudio()}>
+          <Sparkle size={14} weight="duotone" />AI 反推
+        </button>
+      )}
+    </div>
     <textarea aria-label="备注" placeholder="记录生图提示词、机位或参考要点…" maxLength={4000} rows={3}
       value={draft ?? saved} disabled={inTrash} onChange={(event) => setDraft(event.currentTarget.value)}
       onBlur={(event) => { if (!cancelBlur.current) save(event.currentTarget.value) }}
@@ -237,6 +257,14 @@ export function Inspector(): React.JSX.Element {
               <button title="导出" aria-label="导出" onClick={() => useExportDialogStore.getState().open([asset.id])}><Export size={17} weight="duotone" className="icon-export" /></button>
               <button title="拖到聊天" aria-label="拖到聊天" onClick={() => dragToChat([asset.id])}><ChatCircleText size={17} weight="duotone" className="icon-chat" /></button>
               <button title="置顶参考小窗" aria-label="置顶参考小窗" onClick={() => void pinAsset(asset.id)}><PushPin size={17} weight="duotone" className="icon-pin" /></button>
+              {!inTrash && singleSelection && (
+                <button type="button" title="按此图风格发起 AI 找图" aria-label="按此图找图" onClick={() => {
+                  const { id, filename, thumbnailUrl, folderIds } = asset
+                  const current = useAssetStore.getState().query.folderId
+                  const folder = current && folderIds.includes(current) ? current : folderIds[0]
+                  void useHuntStore.getState().openCreateWithReferences([{ id, filename, thumbnailUrl, folderIds }], folder ?? null)
+                }}><Aperture size={17} weight="duotone" className="icon-hunt" /></button>
+              )}
               <button title="更多" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>
               {moreOpen && <div className="inspector-more-menu"><button onClick={() => { setPreviewOpen(true); setMoreOpen(false) }}>打开预览</button><button onClick={() => { void museApi.desktop.showItemInFolder(asset.id); setMoreOpen(false) }}>在文件夹中显示</button>{inTrash ? <button onClick={() => { void restoreSelected(); setMoreOpen(false) }}><ClockCounterClockwise size={14} />恢复所选</button> : <button className="danger" onClick={() => { void removeSelected(); setMoreOpen(false) }}><Trash size={14} />移到回收站</button>}</div>}
             </div>
@@ -267,7 +295,7 @@ export function Inspector(): React.JSX.Element {
             ><Star size={16} weight={rating <= asset.rating ? 'fill' : 'regular'} /></button>)}
           </div>
           <section className="inspector-section"><h3>文件信息</h3><p>创建：{formatDate(asset.createdAt)}<br />导入：{formatDate(asset.importedAt)}{asset.lastOpenedAt ? <><br />最近使用：{formatDate(asset.lastOpenedAt)}</> : null}</p></section>
-          <AssetNotes key={asset.id} asset={asset} inTrash={inTrash} />
+          <AssetNotes key={asset.id} asset={asset} inTrash={inTrash} singleSelection={singleSelection} />
           {asset.colors.length > 0 && <AssetPalette colors={asset.colors} />}
           <AIAnalysis assetId={asset.id} metadata={asset.ai} />
           <section className="inspector-section source-section"><div className="source-heading"><h3>来源</h3>{sources.length > 1 && <span>{sources.length}</span>}</div>

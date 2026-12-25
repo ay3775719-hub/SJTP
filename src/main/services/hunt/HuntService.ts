@@ -5,6 +5,7 @@ import type { HuntCodex } from '../ai/engines/CodexStructuredEngine'
 import { StructuredEngineRegistry } from '../ai/engines/StructuredEngineRegistry'
 import { EngineError } from '../ai/engines/StructuredEngine'
 import type { DatabaseSync } from 'node:sqlite'
+import { realpath, stat } from 'node:fs/promises'
 import { join } from 'node:path'
 import { setTimeout as delay } from 'node:timers/promises'
 import type {
@@ -17,21 +18,24 @@ import type {
   HuntItem,
   HuntPatch,
   HuntPlan,
+  HuntPickReferenceAssetsInput,
+  HuntReferenceAsset,
   HuntReceipt,
   HuntSubmission,
   HuntTask
 } from '@shared/types/domain'
-import { defaultPlan, huntConfigPatch, huntGroupFolderSchema, huntGroupSchema, huntPlanSchema, huntStartSchema } from '@shared/schemas/hunt'
+import { defaultPlan, huntConfigPatch, huntGroupFolderSchema, huntGroupSchema, huntPickReferenceAssetsSchema, huntPlanSchema, huntStartSchema } from '@shared/schemas/hunt'
 import { MuseError } from '../../errors'
 import { FolderRepository } from '../../database/repositories/FolderRepository'
 import { HuntRepository } from '../../database/repositories/HuntRepository'
 import type { AssetRepository } from '../../database/repositories/AssetRepository'
 import { runTransaction } from '../../database/transaction'
-import type { LibraryDirectories } from '../filesystem/LibraryPaths'
+import { isWithin, type LibraryDirectories } from '../filesystem/LibraryPaths'
 import type { AssetImporter } from '../assets/AssetImporter'
 import type { VideoMetadataExtractor } from '../assets/videoMetadata'
 import { HuntIntentPlanner, type HuntTurn } from './HuntIntentPlanner'
 import { HuntImageEvaluator } from './HuntImageEvaluator'
+import { needsEvaluation, prioritize, type HuntLocalPrefilter, type PrefilterResult } from './HuntLocalPrefilter'
 import { HuntCoverClassifier } from './HuntCoverClassifier'
 import { directImport, effectiveGroupFolderId, HuntImportService, policyDecision, singleBest, taskAttribution } from './HuntImportService'
 import { HuntStagingService, AuthRequired, localRejection, type DownloadOptions } from './HuntStagingService'
@@ -50,6 +54,7 @@ import {
 } from './providers/HuntProvider'
 
 interface Dependencies extends DownloadOptions {
+  localPrefilter?: HuntLocalPrefilter
   engines?: StructuredEngineRegistry
   db: DatabaseSync
   library: LibraryDirectories
@@ -240,6 +245,7 @@ export class HuntService {
       activeEngine: { ...brain.selections[brain.engineId], ...brain.statuses[brain.engineId] },
       collector: this.getDefaultCollector(),
       collectors: { 'ego-browser': ego, opencli },
+      visualIndex: this.deps.localPrefilter?.status(),
       egoBrowserAvailable: ego.available,
       codexConnected: codex.connected,
       codexUsage: codex.usage ?? null,
@@ -414,6 +420,38 @@ export class HuntService {
     return this.repo.createTask({ ...input, brain, collector }, this.engines.modelName(brain.engineId, brain.modelId))
   }
 
+  private async resolveReferences(input: HuntPickReferenceAssetsInput, signal?: AbortSignal) {
+    const { assetIds, folderId, limit } = huntPickReferenceAssetsSchema.parse(input)
+    const images: Array<{ assetId: string; path: string }> = []
+    const { assets, library } = this.deps
+    const root = await realpath(library.root).catch(() => null)
+    if (!root) return images
+    // Page past missing files without holding a SQLite cursor across filesystem awaits.
+    const pageSize = 32
+    for (let offset = 0; images.length < limit; offset += pageSize) {
+      const ids = assetIds?.length ? assetIds : this.repo.referenceCandidates(folderId!, offset, pageSize)
+      for (const assetId of ids) {
+        signal?.throwIfAborted()
+        const source = assets.getAnalysisImagePath(assetId)
+        if (!source || assets.isTrashed(assetId) || !isWithin(library.root, source)) continue
+        const path = await realpath(source).catch(() => null)
+        if (!path || !isWithin(root, path)) continue
+        const file = await stat(path).catch(() => null)
+        if (file?.isFile() && file.size > 0) images.push({ assetId, path })
+        if (images.length === limit) break
+      }
+      if (ids.length < pageSize) break
+    }
+    return images.filter(({ assetId }) => !assets.isTrashed(assetId) && assets.getAnalysisImagePath(assetId))
+  }
+
+  async pickReferenceAssets(input: HuntPickReferenceAssetsInput): Promise<HuntReferenceAsset[]> {
+    const images = await this.resolveReferences(input)
+    return this.deps.assets.getMany(images.map((image) => image.assetId)).map(({ id, filename, folderIds }) => ({
+      id, filename, folderIds, thumbnailUrl: `muse://local/thumbnail/${encodeURIComponent(id)}`
+    }))
+  }
+
   planPrompt(input: HuntInput) {
     return this.createAndStart({ ...input, autoRun: false })
   }
@@ -428,7 +466,8 @@ export class HuntService {
     const existing = input.requestKey && this.repo.findTask(input.requestKey)
     if (existing) return existing
     const task = this.createTask(input)
-    if (!input.prompt) {
+    const hasReferences = Boolean(task.config.referenceAssetIds?.length || task.config.referenceFolderId)
+    if (!input.prompt && !hasReferences) {
       this.savePlan(task, defaultPlan(''))
       if (!input.autoRun || task.mode === 'current_page') return this.repo.getTask(task.id)
     }
@@ -494,6 +533,7 @@ export class HuntService {
       task = this.repo.getTask(id)
     const { turnCap, savePolicy, folderId, createGroupSubfolders, mediaFilter, brain } = patch
     if (!brain) delete patch.brain // Explicit undefined over IPC must preserve the task snapshot.
+    if (patch.localPrefilter === undefined) delete patch.localPrefilter
     if (brain && !['draft', 'paused', 'failed'].includes(task.state)) {
       throw new MuseError('HUNT_ENGINE_LOCKED', '请先暂停任务再切换 AI 引擎')
     }
@@ -602,6 +642,9 @@ export class HuntService {
     const { platforms: _, ...settings } = c
     const plan = applyPlan(raw, {
       ...settings,
+      ...(c.negativeCriteria?.length && {
+        negativeCriteria: [...new Set([...c.negativeCriteria, ...raw.negativeCriteria])].slice(0, 40)
+      }),
       mediaFilter: c.mediaFilter === 'all' ? raw.mediaFilter : c.mediaFilter,
       targetGroups: c.targetGroups === 10 ? raw.targetGroups : c.targetGroups,
       perGroupLimit: c.perGroupLimit === 12 ? raw.perGroupLimit : c.perGroupLimit
@@ -610,8 +653,12 @@ export class HuntService {
       plan.targetGroups = Math.min(30, Math.max(plan.targetGroups, c.links.length))
     if (c.platforms.join(',') !== defaultPlan('').platforms.join(',') || task.mode !== 'keyword')
       plan.platforms = c.platforms
-    if (task.mode === 'keyword' && !plan.searchKeywords.length) plan.searchKeywords = [task.prompt.slice(0, 120)]
+    const suggestedName = plan.suggestedFolderName.trim()
+    if (task.mode === 'keyword' && !plan.searchKeywords.length)
+      plan.searchKeywords = [(task.prompt.slice(0, 120) || suggestedName || task.title).slice(0, 120)]
     this.repo.updateTask(task.id, {
+      title: !task.prompt && !c.title && (c.referenceAssetIds.length || c.referenceFolderId) && suggestedName
+        ? suggestedName.slice(0, 80) : undefined,
       plan,
       platforms: plan.platforms,
       mediaFilter: plan.mediaFilter,
@@ -685,9 +732,20 @@ export class HuntService {
     try {
       let task = this.repo.getTask(id)
       if (!['planning', 'running'].includes(task.state)) return
-      if (!directImport(task)) this.engines.assertCloud()
       if (!task.plan) {
-        const plan = await this.planner.plan(task, await this.turn(id, signal))
+        const { referenceAssetIds, referenceFolderId } = task.config
+        const references = referenceAssetIds.length || referenceFolderId
+          ? await this.resolveReferences({ assetIds: referenceAssetIds, folderId: referenceFolderId ?? undefined }, signal)
+          : []
+        signal.throwIfAborted()
+        if (!references.length && !task.prompt)
+          throw Error('所选参考图已移入回收站或不存在，请重新选择参考图或填写找图描述')
+        if (references.length && references.length !== referenceAssetIds.length) {
+          task = this.repo.getTask(id)
+          task.config.referenceAssetIds = references.map((image) => image.assetId)
+          this.repo.updateTask(id, { config: task.config })
+        }
+        const plan = await this.planner.plan(task, await this.turn(id, signal), references)
         signal.throwIfAborted()
         this.savePlan(this.repo.getTask(id), plan)
         if (!this.repo.getTask(id).config.autoRun || task.mode === 'current_page') {
@@ -696,6 +754,7 @@ export class HuntService {
         }
         task = this.transition(id, 'running')
       }
+      if (!directImport(task)) this.engines.assertCloud()
       // Resume publication before any new network request can pause this task again.
       await this.publishEvaluated(id, signal)
       signal.throwIfAborted()
@@ -1041,6 +1100,57 @@ export class HuntService {
     }
   }
 
+  private commitPrefilter(id: string, result: PrefilterResult, signal: AbortSignal) {
+    return runTransaction(this.deps.db, () => {
+      signal.throwIfAborted()
+      const task = this.repo.getTask(id)
+      const changed: HuntItem[] = []
+      if (task.state !== 'running' || directImport(task) || isSilentExtensionTask(task) ||
+          task.config.localPrefilter === false || task.config.dedupeAcrossTasks === false) return changed
+      const skipped = { ...task.checkpoint?.localPrefilter?.skipped }
+      const review = task.savePolicy === 'stage_all'
+      for (const [itemId, match] of result.matches) {
+        const item = this.repo.getItem(itemId)
+        if (item.taskId !== id || !needsEvaluation(item) || item.mediaType !== 'image' ||
+            !this.deps.assets.isActive(match.id, match.hash)) continue
+        this.repo.updateItem(itemId, {
+          state: review ? 'review' : 'rejected',
+          decision: review ? 'review' : 'reject',
+          reason: '本地视觉去重：与库中已有素材高度相似，已省去 AI 识别'
+        })
+        skipped[itemId] = { kind: 'near_duplicate', matchedAssetId: match.id }
+        changed.push(item)
+      }
+      if (changed.length) this.checkpoint(id, { localPrefilter: { skipped, policyVersion: result.policyVersion } })
+      return changed
+    })
+  }
+
+  private async prefilter(task: HuntTask, signal: AbortSignal) {
+    const { id } = task
+    const pending = () => this.repo.listItems(id).filter(needsEvaluation)
+    const items = pending()
+    const local = this.deps.localPrefilter
+    if (!local || !items.length || task.config.localPrefilter === false || isSilentExtensionTask(task)) return items
+    let result: PrefilterResult
+    try {
+      result = await local.inspect(task, items, this.staging, signal)
+    } catch {
+      signal.throwIfAborted()
+      return pending()
+    }
+    signal.throwIfAborted()
+    const changed = result.matches.size ? this.commitPrefilter(id, result, signal) : []
+    if (changed.length) {
+      for (const item of changed) this.emitItem(item)
+      for (const groupId of new Set(changed.map((item) => item.groupId))) this.refreshGroup(groupId)
+      if (this.repo.getTask(id).savePolicy === 'single_best') await this.publishEvaluated(id, signal)
+    }
+    signal.throwIfAborted()
+    const current = this.repo.getTask(id)
+    return current.config.localPrefilter === false ? pending() : prioritize(pending(), result.scores, current.savePolicy)
+  }
+
   private async processMedia(id: string, signal: AbortSignal) {
     await this.stageItems(id, this.repo.listItems(id).filter(mediaOnly), signal)
     signal.throwIfAborted()
@@ -1052,7 +1162,7 @@ export class HuntService {
       for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
       return
     }
-    const staged = this.repo.listItems(id).filter((i) => mediaOnly(i) && i.state === 'staged' && !i.decision)
+    const staged = await this.prefilter(task, signal)
     await inBatches(
       staged,
       () => this.limits(id),

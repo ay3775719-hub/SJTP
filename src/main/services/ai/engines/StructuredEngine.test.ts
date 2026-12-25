@@ -1,4 +1,5 @@
-import { readdir, readFile, access } from 'node:fs/promises'
+import { readdir, readFile, access, mkdir } from 'node:fs/promises'
+import { CodexStructuredEngine, type HuntCodex } from './CodexStructuredEngine'
 import { join } from 'node:path'
 import sharp from 'sharp'
 import { isolated, type CliProcessRunner } from './CliProcessRunner'
@@ -8,6 +9,32 @@ import { parseStructured, protocolResult, EngineError, engineFailure } from './S
 import { AITurnScheduler } from './AITurnScheduler'
 import { DoubaoCliEngine, DoubaoSession, parseDoubaoModels } from './DoubaoCliEngine'
 import { WorkBuddyCliEngine, workBuddyRequest, workBuddyModels } from './WorkBuddyCliEngine'
+
+it('isolates prompt-brief JPEGs from library originals and removes the workspace', async () => {
+  await isolated(async (root) => {
+    const originals = join(root, 'originals')
+    await mkdir(originals)
+    const path = join(originals, 'secret.png')
+    await sharp({ create: { width: 1500, height: 100, channels: 3, background: 'red' } }).png().toFile(path)
+    let workspace = ''
+    const codex: HuntCodex = {
+      listModels: vi.fn(), runStructuredTextTurn: vi.fn(),
+      async runBatchTurn(input) {
+        workspace = input.workspacePath
+        expect(JSON.stringify(input)).not.toContain('originals')
+        expect(input.images).toEqual([{ assetId: 'a', path: join(workspace, '1.jpg') }])
+        expect(await sharp(input.images[0]!.path).metadata()).toMatchObject({ format: 'jpeg', width: 1280 })
+        return { threadId: '', turnId: '', durationMs: 0, modelId: 'mock', text: '{}' }
+      }
+    }
+    await new CodexStructuredEngine(codex).runBatchTurn({
+      purpose: 'prompt-brief', images: [{ assetId: 'a', path }], workspacePath: root,
+      modelId: 'mock', effort: 'low', prompt: '', baseInstructions: '', outputSchema: {}
+    })
+    await expect(access(workspace)).rejects.toThrow()
+    await access(path)
+  })
+})
 
 it('only accepts one complete JSON document and validates envelopes before extracting the result', () => {
   const schema = z.strictObject({ n: z.number() })

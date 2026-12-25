@@ -8,6 +8,8 @@ import { useAssetStore } from '../../stores/useAssetStore'
 import { useNoticeStore } from '../../stores/useNoticeStore'
 import { useExportDialogStore } from '../export/useExportDialogStore'
 import { Inspector } from './Inspector'
+import { usePromptStudioStore } from '../studio/usePromptStudioStore'
+import { useHuntStore } from '../hunt/useHuntStore'
 
 const api = vi.hoisted(() => ({
   app: { onLibraryChanged: vi.fn() },
@@ -93,6 +95,18 @@ function press(target: EventTarget, key: string): void {
 }
 
 describe('Inspector shortcuts', () => {
+  it('starts a reference search from the focused asset outside Trash', () => {
+    const open = vi.spyOn(useHuntStore.getState(), 'openCreateWithReferences').mockResolvedValue()
+    try {
+      act(() => labeledButton('按此图找图').click())
+      const { id, filename, thumbnailUrl, folderIds } = asset
+      expect(open).toHaveBeenCalledExactlyOnceWith([{ id, filename, thumbnailUrl, folderIds }], 'inbox')
+      act(() => useAssetStore.setState({ query: { deleted: true } }))
+      expect(labeledButton('按此图找图')).toBeNull()
+    } finally {
+      open.mockRestore()
+    }
+  })
   it('exports the focused asset and prepares its native drag tray', () => {
     act(() => labeledButton('导出').click())
     expect(useExportDialogStore.getState().assetIds).toEqual([asset.id])
@@ -120,6 +134,26 @@ describe('Inspector shortcuts', () => {
 })
 
 describe('Inspector editing', () => {
+  it('opens the studio only after a pending hand-written note is committed', async () => {
+    const photo = { ...asset, mediaType: 'image' } as const
+    act(() => useAssetStore.setState({ assets: [photo] }))
+    const trigger = () => namedButton('AI 反推')
+    let finish!: (value: Asset) => void
+    api.assets.setNotes.mockImplementationOnce(() => new Promise<Asset>(resolve => { finish = resolve }))
+    act(() => { noteInput().focus(); type(noteInput(), '手写备注') })
+    await act(async () => { noteInput().blur(); trigger().click() })
+    expect(usePromptStudioStore.getState().assetIds).toBeNull()
+    await act(async () => finish({ ...photo, notes: '手写备注' }))
+    expect(api.assets.setNotes).toHaveBeenCalledTimes(1)
+    expect(usePromptStudioStore.getState().assetIds).toEqual([asset.id])
+    usePromptStudioStore.getState().close()
+    act(() => useAssetStore.setState({ assets: [{ ...photo, mediaType: 'video' }] }))
+    expect(trigger()).toBeUndefined()
+    act(() => useAssetStore.setState({ assets: [photo], selectedIds: new Set([asset.id, 'other']) }))
+    expect(trigger()).toBeUndefined()
+    act(() => useAssetStore.setState({ selectedIds: new Set([asset.id]), query: { deleted: true } }))
+    expect(trigger()).toBeUndefined()
+  })
   it('sets a rating and clears it when the same star is selected again', async () => {
     const thirdStar = labeledButton('评分 3 星')
     await act(async () => thirdStar.click())

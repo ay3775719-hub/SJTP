@@ -6,10 +6,14 @@ import sharp from 'sharp'
 import { vi, type TestContext } from 'vitest'
 import { DatabaseService } from '../../database/DatabaseService'
 import { AssetRepository } from '../../database/repositories/AssetRepository'
+import { DuplicateRepository } from '../../database/repositories/DuplicateRepository'
+import { EmbeddingRepository } from '../../database/repositories/EmbeddingRepository'
 import { FolderRepository } from '../../database/repositories/FolderRepository'
 import { ensureLibrary } from '../filesystem/LibraryPaths'
 import { AssetImporter } from '../assets/AssetImporter'
 import { HuntService } from './HuntService'
+import { HuntLocalPrefilterService, type VisualEmbeddingPort } from './HuntLocalPrefilter'
+import { computePerceptualHash } from '../duplicates/PerceptualHashService'
 import type { HuntProvider } from './providers/HuntProvider'
 import type { CodexBatchTurnInput, CodexStructuredTextTurnInput } from '../ai/codex/CodexAppServerManager'
 import { defaultPlan } from '@shared/schemas/hunt'
@@ -43,7 +47,7 @@ export const evaluation = {
   }
 }
 
-export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
+export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10, visual?: VisualEmbeddingPort) {
   const library = ensureLibrary(await mkdtemp(join(tmpdir(), 'muse-hunt-')))
   const database = new DatabaseService(library.database),
     db = database.db
@@ -53,8 +57,11 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
     .png()
     .toBuffer()
   const requests: import('node:http').IncomingHttpHeaders[] = []
+  const media = new Map<string, Buffer>()
   const server = createServer((req, res) => {
     requests.push(req.headers)
+    const image = media.get(req.url ?? '')
+    if (image) return res.writeHead(200, { 'Content-Type': req.url?.endsWith('.gif') ? 'image/gif' : 'image/jpeg' }).end(image)
     const hop = /^\/hop\/(\d+)$/.exec(req.url ?? '')
     if (hop) {
       const left = Number(hop[1]) - 1
@@ -121,6 +128,10 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
     input.beforeTurn?.()
     for (const image of input.images)
       if (!(await readFile(image.path)).subarray(0, 2).equals(Buffer.from([255, 216]))) throw Error('expected JPEG preview')
+    if (input.purpose === 'hunt-plan') return result({
+      ...defaultPlan(''), suggestedFolderName: '雪山晨光', styleBrief: '冷调远景，山脊暖光',
+      negativeCriteria: ['室内'], minLikes: 900, publishTime: 'week'
+    })
     return result({
       results: input.images.map((i) =>
         input.purpose === 'hunt-cover'
@@ -141,7 +152,10 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
   const emit = vi.fn()
   const onImported = vi.fn()
   const onExtensionCollected = vi.fn()
+  const embeddings = new EmbeddingRepository(db, { providerId: 'fixture', modelId: 'vision', modelVersion: '1', dimension: 4 })
+  const duplicates = new DuplicateRepository(db, assets, embeddings.model)
   const service = new HuntService({
+    localPrefilter: visual && new HuntLocalPrefilterService(visual, embeddings, duplicates, assets),
     emit,
     onImported,
     onExtensionCollected,
@@ -166,6 +180,9 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
   })
   return {
     service,
+    embeddings,
+    duplicates,
+    media,
     emit,
     onImported,
     onExtensionCollected,
@@ -185,4 +202,32 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
     requests,
     importer
   }
+}
+
+export async function visualHuntFixture(t: TestContext) {
+  const visual = {
+    ready: vi.fn(() => true),
+    status: () => ({ modelName: 'fixture', ...f.embeddings.counts() }),
+    ensure: vi.fn(async (_id: string, _signal: AbortSignal) => {}),
+    embed: vi.fn(async (_path: string, _signal: AbortSignal) => Float32Array.of(1, 0, 0, 0))
+  } satisfies VisualEmbeddingPort
+  const f: Awaited<ReturnType<typeof huntFixture>> = await huntFixture(t, 10, visual)
+  const original = await sharp(Buffer.from(`<svg width="400" height="300" xmlns="http://www.w3.org/2000/svg">
+    <rect width="400" height="300" fill="#333"/><circle cx="117" cy="73" r="41" fill="#eee"/>
+    <path d="M0 262 L193 113 L228 136 L330 57 L400 249 L400 300 L0 300Z" fill="#77aabb"/>
+    <path d="M0 213 L97 120 L226 261 L377 221 L400 300 L0 300Z" fill="#aaccee"/>
+  </svg>`)).png().toBuffer()
+  const jpeg = await sharp(original).jpeg({ quality: 45 }).toBuffer()
+  let index = 0
+  async function seed(vector = [1, 0, 0, 0], image = original) {
+    const path = join(f.library.root, 'sample-' + (++index) + '.png')
+    await sharp(image).png().toFile(path)
+    const asset = (await f.importer.import([path], 'local')).imported[0]!
+    const row = f.embeddings.getCandidate(asset.id)!
+    const pHash = await computePerceptualHash(row.path)
+    f.duplicates.savePerceptualHash(asset.id, row.hash + ':' + row.size, pHash)
+    if (vector.length) f.embeddings.save(asset.id, 'fixture', Float32Array.from(vector))
+    return { id: asset.id, pHash, path: row.path }
+  }
+  return { ...f, visual, seed, original, jpeg }
 }

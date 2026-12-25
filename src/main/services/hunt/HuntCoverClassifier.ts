@@ -18,6 +18,7 @@ export class HuntCoverClassifier {
       purpose: 'hunt-cover',
       baseInstructions:
         isolation +
+        ' 若 plan.styleBrief 非空，必须以其中描述的参考样图视觉调性为核心审美标尺评分和筛选。' +
         ' 按主题筛选帖子封面。每个 assetId 原样作为 groupId，疑似或看不清时 review，明确不相关才 reject。分数 0–1，理由用中文。',
       prompt: JSON.stringify({ plan }),
       outputSchema: z.toJSONSchema(z.strictObject({ results: z.array(coverResultSchema) }), { target: 'draft-7' })

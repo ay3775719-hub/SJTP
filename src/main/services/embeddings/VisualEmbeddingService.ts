@@ -45,6 +45,17 @@ export class VisualEmbeddingService {
 
   onStatus(listener: (status: VisualIndexStatus) => void): () => void { this.listeners.add(listener); return () => this.listeners.delete(listener) }
 
+  ready(): boolean { return this.modelState === 'ready' }
+
+  async ensure(assetId: string, signal: AbortSignal): Promise<void> {
+    if (this.ready()) await this.queue.ensure(assetId, signal)
+  }
+
+  async embed(previewPath: string, signal: AbortSignal): Promise<Float32Array> {
+    if (!this.ready()) throw new MuseError('MODEL_NOT_INSTALLED', '本地视觉模型尚未准备')
+    return (await this.worker.embed(previewPath, signal)).vector
+  }
+
   async prepare(): Promise<VisualIndexStatus> {
     if (this.modelState === 'ready') return this.status()
     this.modelState = 'preparing'; this.preparingProgress = 0; this.lastError = null; this.emit()

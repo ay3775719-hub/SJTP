@@ -40,6 +40,21 @@ const mediaFilter = z.enum(['all', 'image', 'video'])
 const savePolicy = z.enum(['keep_group', 'single_best', 'smart_pick', 'stage_all'])
 const limit = (max: number) => z.number().int().min(1).max(max)
 const criteria = z.array(z.string().trim().min(1).max(300)).max(40)
+const referenceAssetIds = z.array(idSchema).max(4)
+const styleBrief = z.string().trim().max(500)
+export const huntReferenceAssetSchema = z.strictObject({
+  id: idSchema,
+  filename: z.string(),
+  thumbnailUrl: z.string(),
+  folderIds: z.array(idSchema)
+})
+export const huntPickReferenceAssetsSchema = z.strictObject({
+  folderId: idSchema.optional(),
+  assetIds: referenceAssetIds.optional(),
+  limit: limit(4).default(4)
+}).refine((v) => Boolean(v.folderId || v.assetIds?.length), '请选择参考文件夹或参考图')
+export type HuntReferenceAsset = z.infer<typeof huntReferenceAssetSchema>
+export type HuntPickReferenceAssetsInput = z.input<typeof huntPickReferenceAssetsSchema>
 const filters = {
   minLongEdge: z.number().int().min(0).max(100000),
   orientation: z.enum(['any', 'portrait', 'landscape', 'square']),
@@ -54,6 +69,7 @@ const searchFilters = {
   minLikes: z.number().int().min(0).max(100_000_000)
 }
 export const huntPlanSchema = z.strictObject({
+  styleBrief: styleBrief.default(''),
   publishTime: searchFilters.publishTime.default('anytime'),
   sort: searchFilters.sort.default('comprehensive'),
   minLikes: searchFilters.minLikes.default(0),
@@ -71,6 +87,7 @@ export const huntPlanSchema = z.strictObject({
 export type HuntPlan = z.infer<typeof huntPlanSchema>
 export function defaultPlan(prompt: string): HuntPlan {
   return {
+    styleBrief: '',
     publishTime: 'anytime',
     sort: 'comprehensive',
     minLikes: 0,
@@ -93,11 +110,15 @@ export function defaultPlan(prompt: string): HuntPlan {
 }
 export const huntConfigPatch = z
   .strictObject({
+    styleBrief,
+    referenceAssetIds,
+    referenceFolderId: idSchema.nullable(),
     ...searchFilters,
     brain: engineSelectionSchema,
     skipEvaluation: z.boolean(),
     writeAiTags: z.boolean(),
     dedupeAcrossTasks: z.boolean(),
+    localPrefilter: z.boolean(),
     batchSize: limit(8),
     concurrency: limit(3),
     targetGroups: limit(30),
@@ -119,9 +140,12 @@ export const huntConfigPatch = z
 const defaults = defaultPlan('')
 export const huntInputSchema = huntConfigPatch
   .extend({
+    referenceAssetIds: referenceAssetIds.default([]),
+    referenceFolderId: idSchema.nullable().default(null),
     skipEvaluation: z.boolean().default(false),
     writeAiTags: z.boolean().default(false),
     dedupeAcrossTasks: z.boolean().default(true),
+    localPrefilter: z.boolean().default(true),
     collector: collectorIdSchema.optional(),
     requestKey: idSchema.optional(),
     title: z.string().trim().max(500).optional(),
@@ -141,8 +165,9 @@ export const huntInputSchema = huntConfigPatch
     createGroupSubfolders: z.boolean().default(false)
   })
   .refine(
-    (v) => v.mode === 'current_page' || (v.mode === 'links' ? v.links.length : v.prompt || v.links.length),
-    '请输入找图要求或作品链接'
+    (v) => v.mode === 'current_page' || (v.mode === 'links' ? v.links.length > 0 :
+      Boolean(v.prompt || v.links.length || v.referenceAssetIds.length || v.referenceFolderId)),
+    '请输入找图要求、参考图或作品链接'
   )
 // IPC must preserve an omitted platform list until the task's collector is known.
 export const huntCreateSchema = huntInputSchema.safeExtend({ platforms: platforms.default(defaults.platforms) })

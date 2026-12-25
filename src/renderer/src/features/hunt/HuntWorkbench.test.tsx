@@ -6,9 +6,11 @@ import { defaultPlan, huntCreateSchema } from '@shared/schemas/hunt'
 import type { HuntDetail, HuntEvent } from '@shared/types/domain'
 import { useHuntStore, subscribeHunt } from './useHuntStore'
 import { useAssetStore } from '../../stores/useAssetStore'
+import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { HuntWorkbench } from './HuntWorkbench'
 
 const hunt = vi.hoisted(() => ({
+  pickReferenceAssets: vi.fn(),
   listTasks: vi.fn(),
   getTaskDetail: vi.fn(),
   getCapabilities: vi.fn(),
@@ -35,6 +37,7 @@ const createFolder = vi.hoisted(() => vi.fn())
 vi.mock('../../api/client', () => ({ museApi: { hunt, folders: { create: createFolder } } }))
 let root: Root
 let detail: HuntDetail
+let initialAssets: ReturnType<typeof useAssetStore.getState>
 const click = async (el: Element | null) => {
   expect(el).toBeTruthy()
   await act(async () => {
@@ -64,6 +67,7 @@ const type = async (field: HTMLTextAreaElement | HTMLInputElement, value: string
     field.dispatchEvent(new Event('input', { bubbles: true }))
   })
 beforeEach(() => {
+  initialAssets = useAssetStore.getState()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
   vi.stubGlobal(
     'ResizeObserver',
@@ -147,6 +151,9 @@ beforeEach(() => {
 })
 afterEach(async () => {
   await act(async () => root.unmount())
+  useVisualSimilarityStore.getState().closeSetup()
+  useAssetStore.setState(initialAssets, true)
+  localStorage.removeItem('muse:hunt-avoid-presets')
   document.body.replaceChildren()
   vi.useRealTimers()
   vi.unstubAllGlobals()
@@ -190,6 +197,44 @@ it.each(['budget_reached', 'turn_cap'])('raises the budget before resuming %s', 
   expect(hunt.resumeTask).toHaveBeenCalledWith('task1')
   expect(hunt.updateTaskConfig.mock.invocationCallOrder[0]!).toBeLessThan(hunt.resumeTask.mock.invocationCallOrder[0]!)
 })
+it('opens local model setup without submitting and persists a disabled prefilter', async () => {
+  await mount()
+  expect(document.body.textContent).toContain('本地视觉模型未准备，当前使用常规筛选')
+  await click(button('去准备模型'))
+  expect(useVisualSimilarityStore.getState().setupOpen).toBe(true)
+  useVisualSimilarityStore.getState().closeSetup()
+  await click(button('新建找图任务'))
+  const dialog = document.querySelector('[role="dialog"]')!
+  const toggle = dialog.querySelector('#hunt-prefilter')!
+  expect(toggle.getAttribute('aria-checked')).toBe('true')
+  expect(dialog.textContent).toContain('本地视觉预筛与近似去重')
+  expect(dialog.textContent).toContain('本地视觉模型尚未准备，开启后将在模型就绪时生效')
+  await click(dialog.querySelector('#hunt-prefilter-hint button'))
+  expect(useVisualSimilarityStore.getState()).toMatchObject({ setupOpen: true, pendingAssetIds: [] })
+  expect(hunt.createAndStart).not.toHaveBeenCalled()
+  useVisualSimilarityStore.getState().closeSetup()
+  await click(toggle)
+  await type(document.querySelector('textarea')!, '雪山')
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({ localPrefilter: false }))
+})
+
+it('shows index coverage and separates locally skipped items from paid turns', async () => {
+  detail.checkpoint = { localPrefilter: { policyVersion: 'v1', skipped: {
+    first: { kind: 'near_duplicate', matchedAssetId: 'one' }, second: { kind: 'near_duplicate', matchedAssetId: 'one' }
+  } } }
+  hunt.getCapabilities.mockResolvedValue({ ...await hunt.getCapabilities(),
+    visualIndex: { ready: true, modelName: 'test', completed: 8, totalEligible: 11 } })
+  await mount()
+  expect(document.body.textContent).toContain('本地预筛已省去 2 项 AI 精筛')
+  expect(document.body.textContent).toContain('AI 轮次 7 / 40')
+  expect(document.body.textContent).not.toContain('去准备模型')
+  await click(button('新建找图任务'))
+  expect(document.body.textContent).toContain('本地模型已就绪（已索引 8 / 11），自动跳过高度雷同图并优先评贴合样图的候选')
+  await click(document.querySelector('#hunt-dedupe'))
+  expect(document.body.textContent).toContain('仅优先评贴合样图的候选')
+})
+
 it('defaults to full auto, supports Escape and starts directly with explicit high performance settings', async () => {
   await mount()
   await click(button('新建找图任务'))
@@ -222,6 +267,105 @@ it('defaults to full auto, supports Escape and starts directly with explicit hig
     })
   )
 })
+const samples = ['a', 'b', 'c', 'd', 'e'].map((id) => ({
+  id, filename: id + '.png', thumbnailUrl: 'muse://local/thumbnail/' + id, folderIds: ['source']
+}))
+const changeSelect = async (label: string, value: string) => act(async () => {
+  const el = input(label)
+  el.value = value
+  el.dispatchEvent(new Event('change', { bubbles: true }))
+})
+function setupFolders() {
+  useAssetStore.setState({
+    bootstrap: { folders: ['source', 'target', 'third'].map((id) => ({ id, name: id, parentId: null })) } as
+      unknown as NonNullable<typeof initialAssets.bootstrap>
+  })
+}
+
+it('opens from the gallery, limits samples to four, removes one and starts without text with remembered exclusions', async () => {
+  setupFolders()
+  await act(async () => {
+    await useHuntStore.getState().openCreateWithReferences(samples, 'source')
+    root.render(<HuntWorkbench />)
+  })
+  expect(useHuntStore.getState()).toMatchObject({ open: true, draftId: null, createDialogOpen: true })
+  expect(document.querySelectorAll('[role="dialog"] img')).toHaveLength(4)
+  expect(input('目标文件夹').value).toBe('source')
+  expect(input('画面需求').required).toBe(false)
+  await click(button('移除参考图 b.png'))
+  expect(document.querySelectorAll('[role="dialog"] img')).toHaveLength(3)
+  await click(button('纯白底商品图'))
+  await click(button('纯白底商品图'))
+  await click(button('多图拼接'))
+  await click(button('大字封面海报'))
+  expect(JSON.parse(localStorage.getItem('muse:hunt-avoid-presets')!)).toEqual(['多图拼接', '大字封面海报'])
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({
+    referenceAssetIds: ['a', 'c', 'd'], prompt: '', folderId: 'source', negativeCriteria: ['多图拼接', '大字封面海报'],
+    rejectCollage: true, rejectTextPoster: true
+  }))
+  expect(useHuntStore.getState().createPreset).toBeNull()
+  await click(button('新建找图任务'))
+  expect(input('画面需求').required).toBe(true)
+  expect(button('多图拼接').getAttribute('aria-pressed')).toBe('true')
+  expect(button('纯白底商品图').getAttribute('aria-pressed')).toBe('false')
+})
+
+it('ignores stale folder picks, respects manual destinations and saves the edited visual brief', async () => {
+  setupFolders()
+  let finish!: (assets: typeof samples) => void
+  hunt.pickReferenceAssets.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+    .mockResolvedValueOnce(samples.slice(0, 2))
+  detail.plan!.styleBrief = '冷调雪山'
+  await mount()
+  await click(button('新建找图任务'))
+  await changeSelect('按文件夹参考风格', 'source')
+  expect(input('目标文件夹').value).toBe('source')
+  expect(button('一键规划并开跑').disabled).toBe(true)
+  await changeSelect('目标文件夹', 'target')
+  await changeSelect('按文件夹参考风格', 'third')
+  await act(async () => finish(samples.slice(2)))
+  expect(hunt.pickReferenceAssets).toHaveBeenCalledWith({ folderId: 'third', limit: 4 })
+  expect(input('目标文件夹').value).toBe('target')
+  expect(document.querySelectorAll('[role="dialog"] img')).toHaveLength(2)
+  await click(button('移除参考图 a.png'))
+  await click(button('先生成方案草案'))
+  expect(hunt.planPrompt).toHaveBeenCalledWith(expect.objectContaining({
+    referenceFolderId: 'third', folderId: 'target', prompt: '', referenceAssetIds: ['b']
+  }))
+  const brief = document.querySelector<HTMLTextAreaElement>('textarea[name="styleBrief"]')!
+  expect(brief.value).toBe('冷调雪山')
+  await type(brief, '清晨的山脊逆光')
+  await click(button('确认并启动'))
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith(detail.id, expect.objectContaining({ styleBrief: '清晨的山脊逆光' }))
+  expect(hunt.createAndStart).toHaveBeenCalledWith({ taskId: detail.id })
+})
+
+it('clears the reference folder after removing its last sample and does not reselect it on submit', async () => {
+  setupFolders()
+  hunt.pickReferenceAssets.mockResolvedValueOnce(samples.slice(0, 1))
+  await mount()
+  await click(button('新建找图任务'))
+  await changeSelect('按文件夹参考风格', 'source')
+  await click(button('移除参考图 a.png'))
+  expect(input('按文件夹参考风格').value).toBe('')
+  expect(input('画面需求').required).toBe(true)
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).not.toHaveBeenCalled()
+})
+
+it('shows the historical reference strip and brief and hides a missing image', async () => {
+  detail.config.referenceAssetIds = ['a', 'b']
+  detail.plan!.styleBrief = '暖光，横构图的山脊'
+  await mount()
+  expect(document.body.textContent).toContain(detail.plan!.styleBrief)
+  const first = document.querySelector<HTMLImageElement>('img[alt="参考样图 1"]')!
+  expect(first.src).toBe('muse://local/thumbnail/a')
+  act(() => { first.dispatchEvent(new Event('error')) })
+  expect(first.hidden).toBe(true)
+  expect(document.querySelector<HTMLImageElement>('img[alt="参考样图 2"]')!.hidden).toBe(false)
+})
+
 it('edits keywords in the generated draft then starts that same task', async () => {
   await mount()
   await click(button('新建找图任务'))

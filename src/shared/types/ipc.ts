@@ -1,3 +1,6 @@
+import type { BoardData, PromptBrief } from './domain'
+import type { BoardDataInput, CopyBoardInput, ExportBoardInput, GenerateBriefInput, SaveBoardInput } from '../schemas/studio'
+import type { HuntReferenceAsset, HuntPickReferenceAssetsInput } from './domain'
 import type { HuntTask, HuntInput, HuntPatch, HuntDeleteGroupResult, HuntGroupFolderInput, HuntSummary, HuntDetail, HuntCapabilities, HuntSubmission, HuntReceipt, HuntEvent } from './domain'
 import type { AIModelInfo, AIProviderId, AIProviderInfo, AIQueueStatus, AISettings, AISmartCollectionSuggestion, AITermType, AppPreferences, Asset, AssetPage, AssetQuery, AssetWebSource, BootstrapPayload, CodexAccountState, CodexLoginStartResult, CodexUsageState, CollectionSuggestionResult, DesktopAction, DuplicateGroup, DuplicateGroupKind, DuplicateScanStatus, Folder, IgnoredCollectionSuggestion, ImportResult, LibraryBackupResult, LibraryChangeEvent, LibraryMergeResult, LibraryTransferStatus, MuseAgentContextSnapshot, MuseAgentConversation, MuseAgentEvent, MuseAgentMessage, MuseAgentState, NaturalSearchChip, NaturalSearchHistoryItem, NaturalSearchIntent, NaturalSearchParseResult, ProviderConnectionResult, SmartCollection, SmartCollectionInput, Tag, TrashPurgeResult, VisualIndexStatus, VisualSimilarityResult, WebCollectorPairingRequest, WebCollectorStatus } from './domain'
 
@@ -10,6 +13,13 @@ export interface SaveCapturedFrameInput {
 }
 
 export interface MuseAPI {
+  studio: {
+    getBoardData(input: BoardDataInput): Promise<BoardData>
+    generatePromptBrief(input: GenerateBriefInput): Promise<PromptBrief>
+    copyBoardImage(input: CopyBoardInput): Promise<void>
+    exportBoardPng(input: ExportBoardInput): Promise<{ canceled: boolean; filePath?: string }>
+    saveBoardToLibrary(input: SaveBoardInput): Promise<Asset>
+  }
   app: {
     getBootstrap(): Promise<BootstrapPayload>
     updatePreferences(patch: Partial<AppPreferences>): Promise<AppPreferences>
@@ -60,6 +70,7 @@ export interface MuseAPI {
     setFavorite(assetIds: string[], favorite: boolean): Promise<number>
     setRating(assetIds: string[], rating: number): Promise<number>
     setNotes(id: string, notes: string): Promise<Asset>
+    appendNotes(id: string, text: string): Promise<Asset>
     export(options: AssetExportOptions): Promise<AssetExportResult>
     rename(id: string, filename: string): Promise<Asset>
     remove(ids: string[]): Promise<void>
@@ -70,6 +81,7 @@ export interface MuseAPI {
     sources(assetId: string): Promise<AssetWebSource[]>
   }
   hunt: {
+    pickReferenceAssets(input: HuntPickReferenceAssetsInput): Promise<HuntReferenceAsset[]>
     planPrompt(input: HuntInput): Promise<HuntTask>
     createAndStart(input: HuntInput | { taskId: string }): Promise<HuntTask>
     listTasks(): Promise<HuntSummary[]>

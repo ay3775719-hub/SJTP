@@ -6,6 +6,7 @@ import { COLOR_BUCKETS } from '@shared/constants/colorBuckets'
 import type { Asset, AssetQuery, BootstrapPayload } from '@shared/types/domain'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { GalleryToolbar } from './GalleryToolbar'
+import { useHuntStore } from '../hunt/useHuntStore'
 
 vi.mock('../../api/client', () => ({ museApi: { window: { toggleMaximize: vi.fn() } } }))
 
@@ -180,6 +181,35 @@ describe('Gallery toolbar popovers', () => {
 })
 
 describe('Gallery selection dock', () => {
+  it.each([2, 3, 4, 5])('offers a board for 2–4 active images only (%i)', count => {
+    const assets = Array.from({ length: count }, (_, i) => ({ id: String(i), mediaType: 'image' } as Asset))
+    const trigger = () => container.querySelector('[aria-label="参考板"]')
+    act(() => useAssetStore.setState({ assets, selectedIds: new Set(assets.map(item => item.id)) }))
+    expect(Boolean(trigger())).toBe(count <= 4)
+    act(() => useAssetStore.setState({ assets: [{ ...assets[0]!, mediaType: 'video' }, ...assets.slice(1)] }))
+    expect(trigger()).toBeNull()
+    act(() => useAssetStore.setState({ assets, query: { deleted: true } }))
+    expect(trigger()).toBeNull()
+  })
+  it.each([2, 3, 4])('starts a style search with %i selected references and their shared folder', (count) => {
+    const references = Array.from({ length: count }, (_, i) => ({
+      id: 'pic-' + i, filename: i + '.jpg', thumbnailUrl: 'muse://local/thumbnail/pic-' + i, folderIds: [String(i), 'shared']
+    }))
+    const open = vi.spyOn(useHuntStore.getState(), 'openCreateWithReferences').mockResolvedValue()
+    try {
+      act(() => useAssetStore.setState({
+        assets: references.map((item) => ({ ...item, rating: 5 }) as Asset),
+        selectedIds: new Set(references.map((item) => item.id))
+      }))
+      const find = () => container.querySelector<HTMLButtonElement>('button[aria-label="按样图找图"]')
+      act(() => find()!.click())
+      expect(open).toHaveBeenCalledExactlyOnceWith(references, 'shared')
+      act(() => useAssetStore.setState({ query: { deleted: true } }))
+      expect(find()).toBeNull()
+    } finally {
+      open.mockRestore()
+    }
+  })
   it('retains the toolbar and opens filters and sorting for single and multiple selections', () => {
     const toolbar = container.querySelector('.gallery-toolbar')!
     expect(container.querySelector('.selection-action-bar')).toBeNull()
@@ -235,6 +265,7 @@ describe('Gallery selection dock', () => {
     const dock = container.querySelector('.selection-action-bar')
     expect(dock?.querySelector('strong')?.textContent).toBe(count >= 2 ? `已选择 ${count} 项` : undefined)
     expect(Boolean(dock?.querySelector('[aria-label="找相似"]'))).toBe(count >= 2 && count <= 4)
+    expect(Boolean(dock?.querySelector('[aria-label="按样图找图"]'))).toBe(count >= 2 && count <= 4)
     const button = container.querySelector<HTMLButtonElement>('button[title="并排对比 (C)"]')
     if (count === 1 || count === 5) {
       expect(button).toBeNull()

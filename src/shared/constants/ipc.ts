@@ -13,6 +13,13 @@ export const IPC = {
     minimize: 'window:minimize', toggleMaximize: 'window:toggle-maximize', close: 'window:close', toggleFullscreen: 'window:toggle-fullscreen',
     setOpacity: 'window:set-opacity', setAlwaysOnTop: 'window:set-always-on-top'
   },
+  studio: {
+    getBoardData: 'studio:get-board-data',
+    generatePromptBrief: 'studio:generate-prompt-brief',
+    copyBoardImage: 'studio:copy-board-image',
+    exportBoardPng: 'studio:export-board-png',
+    saveBoardToLibrary: 'studio:save-board-to-library'
+  },
   assets: {
     list: 'assets:list',
     get: 'assets:get',
@@ -24,6 +31,7 @@ export const IPC = {
     setFavorite: 'assets:set-favorite',
     setRating: 'assets:set-rating',
     setNotes: 'assets:set-notes',
+    appendNotes: 'assets:append-notes',
     export: 'assets:export',
     rename: 'assets:rename',
     remove: 'assets:remove',
@@ -34,6 +42,7 @@ export const IPC = {
     sources: 'assets:sources'
   },
   hunt: {
+    pickReferenceAssets: 'hunt:pick-reference-assets',
     planPrompt: 'hunt:plan-prompt',
     createAndStart: 'hunt:create-and-start',
     listTasks: 'hunt:list-tasks',

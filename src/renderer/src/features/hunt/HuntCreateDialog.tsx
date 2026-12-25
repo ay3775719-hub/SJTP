@@ -3,12 +3,14 @@ import { collectorNames, defaultCollector } from '@shared/schemas/hunt'
 import type { CollectorId, EngineSelection } from '@shared/types/domain'
 import { HuntEnginePicker, taskEngine, useDefaultEngine, labelFor } from './HuntEnginePicker'
 import { useMemo, useRef, useState, type FormEvent } from 'react'
-import { Check, Lightning, LinkSimple, Play, Sparkle } from '@phosphor-icons/react'
+import { Check, Lightning, LinkSimple, Play, Sparkle, X } from '@phosphor-icons/react'
+import { museApi } from '../../api/client'
 import type { HuntConfig, HuntInput, HuntPlan, HuntPlatform, HuntTask, HuntPatch } from '@shared/types/domain'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../../components/ui/dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '../../components/ui/tabs'
 import { Switch } from '../../components/ui/switch'
 import { useAssetStore } from '../../stores/useAssetStore'
+import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { flattenFolderTree } from '../sidebar/folderTree'
 import { useHuntStore } from './useHuntStore'
 import { PerformanceFields, SavePolicyField, type Tuning } from './HuntFields'
@@ -16,6 +18,16 @@ import { platforms } from './huntPresentation'
 import s from './hunt.module.css'
 
 const choices: HuntPlatform[] = ['xiaohongshu', 'douyin', 'instagram']
+const avoidPresets = ['纯白底商品图', '多图拼接', '大字封面海报', '过度磨皮失真', '纯平铺静物']
+const avoidKey = 'muse:hunt-avoid-presets'
+function readAvoidPresets(): string[] {
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(avoidKey) ?? '[]')
+    return Array.isArray(stored) ? avoidPresets.filter((item) => stored.includes(item)) : []
+  } catch {
+    return []
+  }
+}
 const presets: Record<string, Tuning> = {
   高性能全自动: { batchSize: 8, concurrency: 2, targetGroups: 10, turnCap: 40 },
   极速拉满: { batchSize: 8, concurrency: 3, targetGroups: 10, turnCap: 40 },
@@ -53,6 +65,12 @@ function DraftFields({ plan, keyword, limit, onLimit }: {
 }) {
   return (
     <div className={s.section}>
+      {plan.styleBrief && (
+        <label>
+          参考风格标尺（AI 提炼）
+          <textarea name="styleBrief" rows={3} maxLength={500} defaultValue={plan.styleBrief} />
+        </label>
+      )}
       {keyword && (
         <label>
           搜索关键词
@@ -143,7 +161,7 @@ function DraftFields({ plan, keyword, limit, onLimit }: {
 }
 
 export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
-  const { setCreateDialog, loading, error, planPrompt, createAndStart, updateTaskConfig } = useHuntStore()
+  const { createPreset, setCreateDialog, loading, error, planPrompt, createAndStart, updateTaskConfig } = useHuntStore()
   const folders = useAssetStore((state) => state.bootstrap?.folders)
   const paths = useMemo(() => flattenFolderTree(folders ?? []), [folders])
   const [draft, setDraft] = useState(initial)
@@ -160,7 +178,15 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
   const [selected, setSelected] = useState<HuntPlatform[]>(['xiaohongshu'])
   const [policy, setPolicy] = useState<HuntConfig['savePolicy']>(initial?.savePolicy ?? 'keep_group')
   const [media, setMedia] = useState<HuntConfig['mediaFilter']>(initial?.mediaFilter ?? 'all')
-  const [folder, setFolder] = useState(initial?.folderId ?? '')
+  const [folder, setFolder] = useState(initial?.folderId ?? createPreset?.folderId ?? '')
+  const folderChanged = useRef(false)
+  const [references, setReferences] = useState(createPreset?.referenceAssets ?? [])
+  const [referenceFolderId, setReferenceFolderId] = useState(createPreset?.referenceFolderId ?? '')
+  const [picking, setPicking] = useState(false)
+  const [pickError, setPickError] = useState('')
+  const pickVersion = useRef(0)
+  const [avoid, setAvoid] = useState(readAvoidPresets)
+  const submittingDisabled = loading || (mode === 'keyword' && picking)
   const [subfolders, setSubfolders] = useState(initial?.createGroupSubfolders ?? false)
   const [perGroupLimit, setPerGroupLimit] = useState(initial?.plan?.perGroupLimit ?? initial?.config.perGroupLimit ?? 12)
   const previousLimit = useRef(perGroupLimit > 1 ? perGroupLimit : 12)
@@ -170,10 +196,44 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
     setPerGroupLimit(value)
   }
   const [dedupeAcrossTasks, setDedupe] = useState(initial?.config.dedupeAcrossTasks !== false)
+  const [localPrefilter, setLocalPrefilter] = useState(initial?.config.localPrefilter !== false)
+  const visualIndex = useHuntStore((state) => state.capabilities?.visualIndex)
   const [writeAiTags, setWriteAiTags] = useState(initial?.config.writeAiTags === true)
   const [tags, setTags] = useState(initial?.config.presetTags?.join('，') ?? '')
   const [tuning, tune] = useState<Tuning>(() => (initial ? settings(initial) : presets['高性能全自动']!))
   const [warning, warn] = useState('')
+  function toggleAvoid(item: string) {
+    const next = avoid.includes(item) ? avoid.filter((value) => value !== item) : [...avoid, item]
+    setAvoid(next)
+    try {
+      localStorage.setItem(avoidKey, JSON.stringify(next))
+    } catch {
+      warn('无法保存避雷偏好，本次选择仍然有效。')
+    }
+  }
+  async function chooseReferenceFolder(id: string) {
+    const version = ++pickVersion.current
+    setReferenceFolderId(id)
+    setReferences([])
+    setPickError('')
+    setPicking(Boolean(id))
+    if (!folderChanged.current) setFolder(id)
+    if (!id) return
+    try {
+      const items = await museApi.hunt.pickReferenceAssets({ folderId: id, limit: 4 })
+      if (version !== pickVersion.current) return
+      setReferences(items)
+      if (!items.length) setPickError('该文件夹及子文件夹暂无可用样图，请换一个文件夹或填写画面需求。')
+    } catch {
+      if (version === pickVersion.current) {
+        setReferenceFolderId('')
+        if (!folderChanged.current) setFolder('')
+        setPickError('读取参考图失败，请重新选择文件夹。')
+      }
+    } finally {
+      if (version === pickVersion.current) setPicking(false)
+    }
+  }
   function settings(task: HuntTask) {
     const { batchSize, concurrency, targetGroups, turnCap } = task.config
     return { batchSize, concurrency, targetGroups, turnCap }
@@ -194,6 +254,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
   const close = () => setCreateDialog(false)
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
+    if (submittingDisabled) return
     const element = e.currentTarget
     const form = new FormData(element)
     warn('')
@@ -201,6 +262,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
       ...tuning,
       perGroupLimit,
       dedupeAcrossTasks,
+      localPrefilter,
       writeAiTags,
       savePolicy: policy,
       mediaFilter: media,
@@ -223,6 +285,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
         return warn('优先保留与排除条件各最多 40 条，每条不超过 300 个字。')
       const patch: HuntPatch = {
         ...options,
+        ...(form.has('styleBrief') && { styleBrief: String(form.get('styleBrief')).trim() }),
         ...(mode === 'keyword'
           ? {
               searchKeywords: keywords,
@@ -253,12 +316,21 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
         ))
     )
       return warn('请填写 1 至 30 个有效的 HTTP(S) 作品链接，每行一个。')
-    if (mode === 'keyword' && (!selected.length || !prompt.trim())) return warn('请描述想找的画面，并至少选择一个平台。')
+    if (mode === 'keyword' && !selected.length) return warn('请至少选择一个搜索平台。')
+    if (mode === 'keyword' && !prompt.trim() && !references.length && (!referenceFolderId || pickError))
+      return warn('请填写画面需求或选择参考图。')
     const input: HuntInput = {
       // Let the main process resolve the current default even when account status is still loading.
       collector,
       brain: override?.brain,
       ...options,
+      ...(mode === 'keyword' && {
+        referenceAssetIds: references.map((item) => item.id),
+        referenceFolderId: pickError ? null : referenceFolderId || null,
+        ...(avoid.length && { negativeCriteria: avoid }),
+        ...(avoid.includes('多图拼接') && { rejectCollage: true }),
+        ...(avoid.includes('大字封面海报') && { rejectTextPoster: true })
+      }),
       prompt: prompt.trim(),
       mode,
       links,
@@ -296,7 +368,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
               ? mode === 'keyword'
                 ? '调整关键词和筛选条件，确认后沿用这份草案。'
                 : '调整筛选条件，确认后按链接顺序采集。'
-              : '描述想找的画面，或粘贴作品链接，按原帖收集图片和视频。'}
+              : '描述想找的画面、选择参考样图，或粘贴作品链接，按原帖收集图片和视频。'}
           </DialogDescription>
         </header>
         <form className={s.form} onSubmit={(e) => void submit(e)}>
@@ -326,10 +398,44 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                     rows={3}
                     aria-label="画面需求"
                     maxLength={5000}
-                    placeholder="例如，找 10 组雪山日照金山的横构图，保留环境细节，排除广告和水印"
+                    required={!references.length && !referenceFolderId}
+                    placeholder="例如，找 10 组雪山日照金山的横构图，或直接选参考样图，这里补一句“近半年 1000 赞以上”"
                     value={prompt}
                     onChange={(e) => setPrompt(e.target.value)}
                   />
+                  <label className={s.referenceSource}>
+                    <span className={s.muted}>参考风格（可选）</span>
+                    <select aria-label="按文件夹参考风格" value={referenceFolderId}
+                      onChange={(e) => void chooseReferenceFolder(e.target.value)}>
+                      <option value="">按文件夹选择样图</option>
+                      {paths.map(({ folder, pathLabel }) => (
+                        <option key={folder.id} value={folder.id}>{pathLabel}</option>
+                      ))}
+                    </select>
+                  </label>
+                  {(picking || pickError || references.length > 0) && (
+                    <div className={s.referenceStrip} aria-live="polite">
+                      {references.map((item) => (
+                        <span className={s.referenceTile} key={item.id}>
+                          <img src={item.thumbnailUrl} alt={item.filename} width={48} height={48} />
+                          <button type="button" aria-label={'移除参考图 ' + item.filename} onClick={() => {
+                            if (references.length === 1) void chooseReferenceFolder('')
+                            else setReferences(references.filter((ref) => ref.id !== item.id))
+                          }}><X size={12} weight="bold" /></button>
+                        </span>
+                      ))}
+                      <span className={s.muted}>
+                        {picking ? '正在挑选样图…' : pickError || `已选 ${references.length} 张样图 · 可不写描述直接按样图风格开跑`}
+                      </span>
+                    </div>
+                  )}
+                  <div className={s.avoidRow} role="group" aria-label="常用避雷">
+                    <span className={s.muted}>常用避雷（点击选用）</span>
+                    {avoidPresets.map((item) => (
+                      <button key={item} type="button" className={s.chip} aria-pressed={avoid.includes(item)}
+                        onClick={() => toggleAvoid(item)}>{item}</button>
+                    ))}
+                  </div>
                   <div className={s.row}>
                     <span className={s.muted}>搜索平台</span>
                     {choices.map((id) => (
@@ -385,7 +491,10 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
               <div className={s.fields}>
                 <label>
                   目标文件夹
-                  <select value={folder} onChange={(e) => setFolder(e.target.value)}>
+                  <select aria-label="目标文件夹" value={folder} onChange={(e) => {
+                    folderChanged.current = true
+                    setFolder(e.target.value)
+                  }}>
                     <option value="">不指定文件夹</option>
                     {paths.map(({ folder, pathLabel }) => (
                       <option key={folder.id} value={folder.id}>
@@ -444,6 +553,22 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                 <Switch id="hunt-dedupe" checked={dedupeAcrossTasks} onCheckedChange={setDedupe} />
                 <label htmlFor="hunt-dedupe">跳过历史已抓过的帖子与库中已有图</label>
               </div>
+              <div className={s.toggle}>
+                <Switch id="hunt-prefilter" aria-describedby="hunt-prefilter-hint"
+                  checked={localPrefilter} onCheckedChange={setLocalPrefilter} />
+                <div>
+                  <label htmlFor="hunt-prefilter">本地视觉预筛与近似去重</label>
+                  <small id="hunt-prefilter-hint" className={s.tagHint}>
+                    {visualIndex?.ready ? (
+                      <>本地模型已就绪（已索引 {visualIndex.completed} / {visualIndex.totalEligible}），
+                        {dedupeAcrossTasks ? '自动跳过高度雷同图并优先评贴合样图的候选' : '仅优先评贴合样图的候选'}</>
+                    ) : (
+                      <>本地视觉模型尚未准备，开启后将在模型就绪时生效 · <button type="button" className={s.setupLink}
+                        onClick={() => useVisualSimilarityStore.getState().openSetup()}>去准备模型</button></>
+                    )}
+                  </small>
+                </div>
+              </div>
             </div>
             <div className={s.section}>
               <div className={s.between}>
@@ -500,11 +625,11 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
           )}
           <footer className={s.footer}>
             {!draft && (
-              <button type="submit" value="plan" disabled={loading} className={s.button}>
+              <button type="submit" value="plan" disabled={submittingDisabled} className={s.button}>
                 先生成方案草案
               </button>
             )}
-            <button type="submit" value="start" className={s.primary} disabled={loading}>
+            <button type="submit" value="start" className={s.primary} disabled={submittingDisabled}>
               {draft ? <Play /> : <Lightning weight="fill" />}
               {loading ? '正在提交…' : draft ? '确认并启动' : '一键规划并开跑'}
             </button>

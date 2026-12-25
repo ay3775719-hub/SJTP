@@ -30,6 +30,7 @@ export class HuntImageEvaluator {
       purpose: 'hunt-evaluate',
       baseInstructions:
         isolation +
+        ' 若 plan.styleBrief 非空，必须以其中描述的参考样图视觉调性为核心审美标尺评分和筛选。' +
         ' 每张图或视频封面按主题精筛，原样复制 assetId 至 itemId。分数 0–1，小红书、抖音、Instagram 等平台自带的边角水印或作者 ID 水印一律不算水印，不要标记 watermark；仅覆盖主体的满屏斜纹水印或大面积遮挡水印才标记 watermark。明显商业促销广告、多图拼接和纯文字海报分别标记 advertisement、collage、textPoster。不确定用 review。同步生成 Muse 索引，主对象、场景、风格各一个，中文短描述。视频只判断可见封面。',
       prompt: JSON.stringify({ plan }),
       outputSchema: {
