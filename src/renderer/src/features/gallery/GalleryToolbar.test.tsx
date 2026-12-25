@@ -91,6 +91,7 @@ describe('Gallery toolbar popovers', () => {
     expect(container.querySelector('.gallery-title strong')?.textContent).toBe('未分类')
     const filter = container.querySelector<HTMLButtonElement>('.has-active-filters')!
     expect(filter.title).toBe('筛选（4 项已启用）')
+    expect(filter.querySelector('.filter-count')?.textContent).toBe('4')
     act(() => filter.click())
     act(() => container.querySelector<HTMLButtonElement>('.filter-reset')!.click())
     expect(setQuery).toHaveBeenCalledExactlyOnceWith({ favorite: undefined, formats: undefined, minRating: undefined, colorBuckets: undefined, orientation: undefined, minLongEdge: undefined, similarColorHex: undefined })
@@ -178,11 +179,62 @@ describe('Gallery toolbar popovers', () => {
   })
 })
 
-describe('Gallery selection comparison entry', () => {
+describe('Gallery selection dock', () => {
+  it('retains the toolbar and opens filters and sorting for single and multiple selections', () => {
+    const toolbar = container.querySelector('.gallery-toolbar')!
+    expect(container.querySelector('.selection-action-bar')).toBeNull()
+    for (const ids of [['a'], ['a', 'b']]) {
+      act(() => useAssetStore.setState({ selectedIds: new Set(ids) }))
+      expect(Boolean(container.querySelector('.selection-action-bar'))).toBe(ids.length >= 2)
+      expect(toolbar.querySelector('.selection-action-bar')).toBeNull()
+      expect(toolbar.querySelector('.gallery-title strong')?.textContent).toBe('全部素材')
+      expect(toolbar.querySelector('.gallery-zoom-slider')).not.toBeNull()
+      act(() => toolbar.querySelector<HTMLButtonElement>('button[title="筛选"]')!.click())
+      expect(toolbar.querySelector('.filter-popover')).not.toBeNull()
+      const sort = toolbar.querySelector<HTMLButtonElement>('button[title="排序方式"]')!
+      act(() => sort.click())
+      expect(toolbar.querySelector('.sort-popover')).not.toBeNull()
+      act(() => sort.click())
+    }
+  })
+
+  it('focuses the remaining selection after toggling off the last addition', () => {
+    const { select } = useAssetStore.getState()
+    act(() => { select('a', 'replace'); select('b', 'toggle') })
+    expect(useAssetStore.getState().focusedId).toBe('b')
+    act(() => select('b', 'toggle'))
+    expect(useAssetStore.getState().focusedId).toBe('a')
+    expect(container.querySelector('.selection-action-bar')).toBeNull()
+    act(() => select('a', 'toggle'))
+    expect(useAssetStore.getState().focusedId).toBeNull()
+  })
+
+  it.each(['文件夹', '标签'])('closes %s on Escape before letting the app clear selection', (label) => {
+    act(() => useAssetStore.setState({ selectedIds: new Set(['a', 'b']) }))
+    const trigger = [...container.querySelectorAll<HTMLButtonElement>('.selection-action-bar > button')].find((button) => button.textContent === label)!
+    act(() => trigger.click())
+    expect(container.querySelector('.selection-popover')).not.toBeNull()
+    const escape = (): void => act(() => {
+      document.activeElement!.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true, cancelable: true }))
+    })
+    escape()
+    expect(container.querySelector('.selection-popover')).toBeNull()
+    expect(document.activeElement).toBe(trigger)
+    expect(onGlobalKeyDown).not.toHaveBeenCalled()
+    expect(useAssetStore.getState().selectedIds.size).toBe(2)
+    onGlobalKeyDown.mockImplementationOnce(() => useAssetStore.getState().clearSelection())
+    escape()
+    expect(onGlobalKeyDown).toHaveBeenCalledTimes(1)
+    expect(container.querySelector('.selection-action-bar')).toBeNull()
+  })
+
   it.each([1, 2, 3, 4, 5])('shows the button only for a 2–4 item selection (%i)', (count) => {
     const ids = Array.from({ length: count }, (_, index) => `asset-${index}`)
     const openCompare = vi.fn()
     act(() => useAssetStore.setState({ selectedIds: new Set(ids), openCompare }))
+    const dock = container.querySelector('.selection-action-bar')
+    expect(dock?.querySelector('strong')?.textContent).toBe(count >= 2 ? `已选择 ${count} 项` : undefined)
+    expect(Boolean(dock?.querySelector('[aria-label="找相似"]'))).toBe(count >= 2 && count <= 4)
     const button = container.querySelector<HTMLButtonElement>('button[title="并排对比 (C)"]')
     if (count === 1 || count === 5) {
       expect(button).toBeNull()

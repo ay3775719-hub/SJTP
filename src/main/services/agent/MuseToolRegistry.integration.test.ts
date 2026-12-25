@@ -1,4 +1,4 @@
-import { huntFixture } from '../hunt/huntFixture'
+import { groupPayload, huntFixture } from '../hunt/huntFixture'
 import { afterEach, describe, expect, it } from 'vitest'
 import { mkdtemp, rm } from 'node:fs/promises'
 import { join } from 'node:path'
@@ -121,7 +121,7 @@ it('shows the proposed hunt, creates nothing before approval and opens the appro
   })
   const execution={conversationId:repository.createConversation().id,threadId:'thread',turnId:'turn'}
   expect(registry.specs().find(s=>s.name==='get_hunt_status')?.permission).toBe('read')
-  const proposed={prompt:'寻找山景',platforms:['douyin'],turnCap:5}
+  const proposed={prompt:'寻找山景',platforms:['douyin'],turnCap:5,savePolicy:'single_best'}
   let requestId=''
   let preview = ''
   const off = approval.onRequested(request => {
@@ -132,6 +132,7 @@ it('shows the proposed hunt, creates nothing before approval and opens the appro
   const denied=registry.execute('prepare_hunt',proposed,execution)
   expect(preview).toContain('豆包 · 5')
   expect(preview).toContain('5 轮 AI')
+  expect(preview).toContain('单张精选，每帖最佳 1 张自动入库')
   expect(requestId).toBeTruthy()
   expect(f.service.listTasks()).toHaveLength(0)
   approval.resolve(requestId,false)
@@ -161,9 +162,12 @@ it('shows the proposed hunt, creates nothing before approval and opens the appro
   const id=f.service.listTasks()[0]!.id
   expect(actions).toEqual([{type:'open-hunt-workbench',taskId:id}])
   await f.service.idle(id)
+  const hidden = f.service.submitExtensionGroup('silent', groupPayload('private'))
+  await f.service.idle(hidden.taskId)
+  expect((await registry.execute('get_hunt_status',{taskId:hidden.taskId},execution)).code).toBe('HUNT_TASK_NOT_FOUND')
   expect((await registry.execute('get_hunt_status',{},execution)).data).toMatchObject({tasks:[{id}]})
   const status=await registry.execute('get_hunt_status',{taskId:id},execution)
-  expect(status.data).toMatchObject({id,turnCap:5,stats:{imported:1}})
+  expect(status.data).toMatchObject({id,turnCap:5,savePolicy:'single_best',stats:{imported:1}})
   expect(JSON.stringify(status.data)).not.toMatch(/cacheKey|mediaUrl|pageUrl|https?:/)
   expect((await registry.execute('prepare_hunt',{...proposed,turnCap:101},execution)).code).toBe('INVALID_TOOL_INPUT')
 })

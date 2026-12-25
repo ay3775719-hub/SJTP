@@ -84,6 +84,8 @@ const api: MuseAPI = {
     updateTaskConfig: (taskId, patch) => ipcRenderer.invoke(IPC.hunt.updateTaskConfig, { taskId, patch }),
     rescueItems: (itemIds) => ipcRenderer.invoke(IPC.hunt.rescueItems, itemIds),
     rejectItems: (itemIds) => ipcRenderer.invoke(IPC.hunt.rejectItems, itemIds),
+    deleteGroup: (groupId, trashAssets = false) => ipcRenderer.invoke(IPC.hunt.deleteGroup, { groupId, trashAssets }),
+    assignGroupFolder: (groupId, input) => ipcRenderer.invoke(IPC.hunt.assignGroupFolder, { ...input, groupId }),
     assignTaskFolder: (taskId, folderId) => ipcRenderer.invoke(IPC.hunt.assignTaskFolder, { taskId, folderId }),
     continueMoreGroups: taskId => ipcRenderer.invoke(IPC.hunt.continueMoreGroups, taskId),
     trashTaskAssets: (taskId, assetIds) => ipcRenderer.invoke(IPC.hunt.trashTaskAssets, { taskId, assetIds }),

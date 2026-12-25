@@ -391,7 +391,7 @@ export const useAssetStore = create<AssetState>((set, get) => ({
       selected.clear()
       state.assets.slice(Math.min(start, end), Math.max(start, end) + 1).forEach((asset) => selected.add(asset.id))
     }
-    return { selectedIds: selected, focusedId: id, anchorId: mode === 'range' ? state.anchorId : id }
+    return { selectedIds: selected, focusedId: selected.has(id) ? id : ([...selected].at(-1) ?? null), anchorId: mode === 'range' ? state.anchorId : id }
   }),
 
   selectAll: () => set((state) => ({ selectedIds: new Set(state.assets.map((asset) => asset.id)), focusedId: state.focusedId ?? state.assets[0]?.id ?? null })),

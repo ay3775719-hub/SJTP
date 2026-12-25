@@ -13,16 +13,17 @@ const DuplicatePage = lazy(() => import('../duplicates/DuplicatePage').then(({ D
 
 export function Gallery(): React.JSX.Element {
   const similarity = useAssetStore((state) => state.similarity)
+  const hasDock = useAssetStore((state) => state.selectedIds.size >= 2)
   const duplicatesOpen = useDuplicateStore((state) => state.open)
   const huntOpen = useHuntStore(state => state.open)
   if (huntOpen) return <Suspense fallback={<main className="asset-workspace" aria-busy="true" />}><HuntWorkbench /></Suspense>
   const workspace = (
-    <main className="asset-workspace">
+    <main className={hasDock ? 'asset-workspace has-selection-dock' : 'asset-workspace'}>
       <GalleryToolbar />
       {!similarity && <NaturalSearchSummary />}
       <ActiveFilterBar />
       <VirtualizedMasonry />
-      <GalleryZoomControl placement="bottom" />
+      {!hasDock && <GalleryZoomControl placement="bottom" />}
     </main>
   )
   return duplicatesOpen ? <Suspense fallback={workspace}><DuplicatePage /></Suspense> : workspace

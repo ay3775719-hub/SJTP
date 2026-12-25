@@ -1,5 +1,6 @@
 import {defaultBrain,engineNames} from '@shared/schemas/hunt'
 import type { HuntService } from '../hunt/HuntService'
+import { isSilentExtensionTask } from '../hunt/HuntStateMachine'
 import { collectorNames, defaultCollector, huntCreateSchema } from '@shared/schemas/hunt'
 import type { HuntSummary } from '@shared/types/domain'
 import { nanoid } from 'nanoid'
@@ -182,6 +183,7 @@ export class MuseToolRegistry {
         if (!hunt) return fail('HUNT_UNAVAILABLE', '当前无法使用 AI 找图')
         if (!taskId) return ok({tasks:hunt.listTasks().map(huntStatus)}, 'HUNT_TASKS')
         const detail = hunt.getTaskDetail(taskId)
+        if (isSilentExtensionTask(detail)) return fail('HUNT_TASK_NOT_FOUND', '找图任务不存在')
         return ok({...huntStatus(detail), groups:detail.groups.map(({ordinal,title,provider,state,coverage,mediaKind})=>
           ({ordinal,title,provider,state,coverage,mediaKind}))}, 'HUNT_STATUS')
       })
@@ -258,7 +260,7 @@ export class MuseToolRegistry {
           {label:'采集通道',value:collectorNames[this.dependencies.hunt?.getDefaultCollector()??defaultCollector]},
           {label:'AI 引擎与模型',value:this.huntEngineLabel()},
           {label:'采集上限',value:input.targetGroups+' 组，最多 '+input.turnCap+' 轮 AI'},
-          {label:'保存方式',value:({keep_group:'整组保留，自动入库',smart_pick:'智能精选，自动入库',stage_all:'全部暂存，人工审核'})[input.savePolicy]}
+          {label:'保存方式',value:({keep_group:'整组保留，自动入库',single_best:'单张精选，每帖最佳 1 张自动入库',smart_pick:'智能精选，自动入库',stage_all:'全部暂存，人工审核'})[input.savePolicy]}
         ]
       }), input => ({...input,collector:this.dependencies.hunt?.getDefaultCollector(),brain:this.dependencies.hunt?.getDefaultBrain()}))
     this.add('create_smart_collection', 'Create a saved dynamic query through the existing SmartCollectionService. Requires user approval and rejects equivalent existing rules.', smartCollectionInputSchema, 'safe-write', '准备创建智能集合...', async (input) => {

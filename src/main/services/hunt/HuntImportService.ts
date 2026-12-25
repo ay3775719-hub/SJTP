@@ -10,6 +10,13 @@ import { runTransaction } from '../../database/transaction'
 import { normalizeAIAnalysis } from '../ai/normalizeAIAnalysis'
 import type { AssetImporter } from '../assets/AssetImporter'
 import { localRejection, type HuntStagingService } from './HuntStagingService'
+import { isSilentExtensionTask } from './HuntStateMachine'
+
+export function effectiveGroupFolderId(task: HuntTask, groupId: string, db: HuntRepository['db']): string | null {
+  const override = task.checkpoint?.groupFolders?.[groupId]
+  if (override === undefined) return task.folderId
+  return override && db.prepare('SELECT 1 FROM folders WHERE id=?').get(override) ? override : null
+}
 
 export function taskAttribution(task: HuntTask) {
   return {
@@ -19,14 +26,13 @@ export function taskAttribution(task: HuntTask) {
 }
 
 export function directImport(task: HuntTask) {
-  return task.config.skipEvaluation === true && task.savePolicy !== 'stage_all'
+  return task.config.skipEvaluation === true && task.savePolicy !== 'stage_all' && task.savePolicy !== 'single_best'
 }
 
-export function policyDecision(task: HuntTask, group: HuntGroup, item: HuntItem) {
+function filtered(task: HuntTask, item: HuntItem) {
   const plan = task.plan!,
     flags = item.flags
-  if (task.savePolicy === 'stage_all') return 'review'
-  if (
+  return (
     localRejection(item, plan) ||
     (flags &&
       ((flags.watermark && plan.rejectWatermark) ||
@@ -34,7 +40,20 @@ export function policyDecision(task: HuntTask, group: HuntGroup, item: HuntItem)
         (flags.collage && plan.rejectCollage) ||
         (flags.textPoster && plan.rejectTextPoster)))
   )
-    return 'reject'
+}
+
+// Rank only after the whole post has settled. Never let a higher-scoring review
+// or a missing analysis displace an accepted item that is safe to import.
+export function singleBest(task: HuntTask, staged: HuntItem[]) {
+  const ranked = staged
+    .filter((item) => item.decision !== 'reject' && !filtered(task, item))
+    .sort((a, b) => (b.score ?? 0) - (a.score ?? 0) || a.position - b.position)
+  return ranked.find((item) => item.decision === 'accept' && item.analysis) ?? ranked[0]
+}
+
+export function policyDecision(task: HuntTask, group: HuntGroup, item: HuntItem) {
+  if (task.savePolicy === 'stage_all') return 'review'
+  if (filtered(task, item)) return 'reject'
   if (!item.analysis || !item.decision) return 'review'
   if (task.savePolicy === 'smart_pick') return item.decision
   return group.coverDecision === 'review' ? 'review' : 'accept'
@@ -65,6 +84,11 @@ export class HuntImportService {
       group = this.repo.getGroup(item.groupId)
     const current = this.repo.getItem(item.id)
     if (current.state !== item.state || (signal && task.state !== 'running')) throw Error('条目状态已变化')
+    // A manual rescue can finish while the automatic winner is being copied.
+    // Recheck under the import transaction. Explicit rescues have no task signal.
+    if (signal && task.savePolicy === 'single_best' && this.repo.groupItems(item.groupId).some(
+      (other) => other.role === 'media' && other.state === 'imported'
+    )) throw Error('单张精选：本组已有入库素材')
     const source = this.sources.prepare(assetId, {
       pageUrl: group.pageUrl,
       imageUrl: item.mediaUrl,
@@ -78,19 +102,20 @@ export class HuntImportService {
       ? source.id
       : this.repo.db.prepare('SELECT id FROM asset_sources WHERE source_signature=?').get(source.signature)?.id
     if (typeof sourceId !== 'string') throw Error('无法保存素材来源')
-    if (task.folderId) this.assets.attachToFolderInTransaction([assetId], task.folderId)
+    const baseFolderId = effectiveGroupFolderId(task, group.id, this.repo.db)
+    if (baseFolderId) this.assets.attachToFolderInTransaction([assetId], baseFolderId)
     if (task.createGroupSubfolders) {
       let folderId = group.folderId
       if (
         !folderId ||
-        !this.repo.db.prepare('SELECT 1 FROM folders WHERE id=? AND parent_id IS ?').get(folderId, task.folderId)
+        !this.repo.db.prepare('SELECT 1 FROM folders WHERE id=? AND parent_id IS ?').get(folderId, baseFolderId)
       ) {
         const base = group.title.trim().slice(0, 110) || '第 ' + (group.ordinal + 1) + ' 组'
         const taken = this.repo.db.prepare('SELECT 1 FROM folders WHERE parent_id IS ? AND name=?')
         let name = base,
           suffix = 2
-        while (taken.get(task.folderId, name)) name = base + ' (' + suffix++ + ')'
-        folderId = this.folders.create(name, task.folderId).id
+        while (taken.get(baseFolderId, name)) name = base + ' (' + suffix++ + ')'
+        folderId = this.folders.create(name, baseFolderId).id
       }
       if (group.folderId !== folderId) this.repo.updateGroup(group.id, { folderId })
       this.assets.attachToFolderInTransaction([assetId], folderId)
@@ -107,11 +132,26 @@ export class HuntImportService {
     this.repo.updateItem(item.id, { assetId, sourceId, state: 'imported', errorMessage: null })
   }
 
+  private handleTrashInTransaction(item: HuntItem, signal?: AbortSignal, beforeEvaluation = false) {
+    const trashed = this.assets.findTrashedIdByHash(item.hash!)
+    if (!trashed) return false
+    if (isSilentExtensionTask(this.repo.getTask(item.taskId))) {
+      this.assets.restoreInTransaction([trashed])
+      this.attach(item, trashed, signal)
+      this.repo.updateItem(item.id, { reason: '已从回收站自动恢复' })
+    } else {
+      // Explicit hunts still evaluate their candidates before deciding whether to import.
+      if (beforeEvaluation) return false
+      this.repo.updateItem(item.id, { state: 'review', errorMessage: '同一素材在回收站，请先手动恢复' })
+    }
+    return true
+  }
+
   reuseInTransaction(id: string, signal: AbortSignal) {
     const item = this.repo.getItem(id)
     if (!item.hash || item.role !== 'media') return false
     const active = this.assets.findActiveIdByHash(item.hash)
-    if (!active) return false
+    if (!active) return this.handleTrashInTransaction(item, signal, true)
     this.attach(item, active, signal)
     this.repo.updateItem(id, { reason: '图库中已存在相同素材，已跳过重复 AI 识别' })
     return true
@@ -124,12 +164,9 @@ export class HuntImportService {
     const hash = item.hash!
     const reuse = runTransaction(this.repo.db, () => {
       const active = this.assets.findActiveIdByHash(hash)
-      if (active) this.attach(item, active, signal)
-      else if (this.assets.findTrashedIdByHash(hash)) {
-        this.repo.updateItem(item.id, { state: 'review', errorMessage: '同一素材在回收站，请先手动恢复' })
-        return true
-      }
-      return Boolean(active)
+      if (!active) return this.handleTrashInTransaction(item, signal)
+      this.attach(item, active, signal)
+      return true
     })
     if (!reuse) {
       const result = await this.importer.import([path], 'browser_extension', undefined, {
@@ -141,10 +178,9 @@ export class HuntImportService {
       })
       signal?.throwIfAborted()
       const failure = result.failures[0]
-      if (failure) {
-        if (!this.assets.findTrashedIdByHash(hash)) throw Error(failure.message)
-        this.repo.updateItem(item.id, { state: 'review', errorMessage: '同一素材在回收站，请先手动恢复' })
-      }
+      // An asset can move into Trash while the importer is copying its file.
+      if (failure && !runTransaction(this.repo.db, () => this.handleTrashInTransaction(item, signal)))
+        throw Error(failure.message)
     }
     this.changed(this.repo.getItem(item.id))
   }

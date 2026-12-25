@@ -196,11 +196,11 @@ async function submitGroup(payload, tab, frameId = 0, documentId) {
     if (response.status === 'unsupported_version') return { legacy: true }
     if (!response.accepted) return { message: '组图提交失败，请检查链接和数量' }
     const videos = payload.items.filter((item) => item.mediaType === 'video').length
-    const message = '已提交 ' + response.itemCount + ' 项到 Muse 找图' + (videos ? '，含 ' + videos + ' 个视频' : '')
+    const message = '已提交 ' + response.itemCount + ' 项到 Muse' + (videos ? '，含 ' + videos + ' 个视频' : '')
     void feedback('✓', message, tab?.id).catch(() => undefined)
     return { ...response, ok: true, message }
   } catch {
-    return { message: '未收到 Muse 回执，请检查任务列表' }
+    return { message: '未收到 Muse 回执，请在图库中确认是否已保存' }
   }
 }
 

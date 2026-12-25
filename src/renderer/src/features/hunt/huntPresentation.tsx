@@ -1,11 +1,16 @@
 import { useState } from 'react'
 import { FilmStrip, ImageSquare, Play } from '@phosphor-icons/react'
-import type { HuntItem } from '@shared/types/domain'
+import type { HuntConfig, HuntItem } from '@shared/types/domain'
 import { Badge } from '../../components/ui/badge'
 import s from './hunt.module.css'
 
 export const platforms = { xiaohongshu: '小红书', douyin: '抖音', instagram: 'Instagram', web: '网页' }
-export const policies = { keep_group: '整组保留', smart_pick: '智能精选', stage_all: '全部暂存' }
+export const policies = {
+  keep_group: '整组保留',
+  single_best: '单张精选（每帖最佳 1 张）',
+  smart_pick: '智能精选',
+  stage_all: '全部暂存'
+} satisfies Record<HuntConfig['savePolicy'], string>
 export const itemStates = {
   pending: '等待下载',
   downloading: '下载中',

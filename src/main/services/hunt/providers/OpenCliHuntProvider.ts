@@ -3,7 +3,6 @@ import { tmpdir } from 'node:os'
 import { lstat, readdir, realpath } from 'node:fs/promises'
 import { join } from 'node:path'
 import { parseLikes } from './engagement'
-import type { HuntSearch } from './HuntProvider'
 import { huntUrl, huntConfigPatch } from '@shared/schemas/hunt'
 import type { CollectorStatus, HuntMedia, HuntPlatform } from '@shared/types/domain'
 import { EngineError } from '../../ai/engines/StructuredEngine'
@@ -15,7 +14,9 @@ import {
   platformForUrl,
   postKeyForUrl,
   type HuntProvider,
-  type HuntContext,
+  MediaFiltered,
+  type HuntDetailRequest,
+  type HuntSearch,
   type HuntDiscovery,
   type FetchedPost,
   type Challenge,
@@ -119,8 +120,6 @@ const execute = (args: string[], signal?: AbortSignal) =>
     failure: (out, err) => failure(out + ' ' + err)
   })
 type Options = { run?: typeof execute; validate?: typeof assertPublicHttpUrl; offline?: boolean }
-type Search = HuntSearch
-type Detail = HuntContext & { provider: HuntPlatform; pageUrl: string; limit: number }
 const searchRows = z.array(
   z.object({
     url: huntUrl,
@@ -224,7 +223,7 @@ export class OpenCliHuntProvider implements HuntProvider {
     await (this.options.validate ?? assertPublicHttpUrl)(value)
     return value.href
   }
-  private async guarded<T>(input: Search | Detail, run: () => Promise<T>): Promise<T | Challenge> {
+  private async guarded<T>(input: HuntSearch | HuntDetailRequest, run: () => Promise<T>): Promise<T | Challenge> {
     input.signal.throwIfAborted()
     checkOpenCliSupport(input.provider, 'keyword' in input)
     try {
@@ -253,7 +252,10 @@ export class OpenCliHuntProvider implements HuntProvider {
       throw error
     }
   }
-  discoverByKeyword(input: Search) {
+  async discoverByKeyword(input: HuntSearch) {
+    input.signal.throwIfAborted()
+    // OpenCLI's Douyin adapter currently searches only the video tab.
+    if (input.provider === 'douyin' && input.mediaFilter === 'image') return []
     return this.guarded<HuntDiscovery[]>(input, async () => {
       const { provider, keyword, limit, signal, sort, publishTime, mediaFilter } = input
       const data = await this.invoke(
@@ -271,8 +273,13 @@ export class OpenCliHuntProvider implements HuntProvider {
       return Promise.all(
         rows.map(async (row) => {
           const pageUrl = await this.url(row.url, provider)
+          const path = new URL(pageUrl).pathname
+          const mediaKind: HuntDiscovery['mediaKind'] = provider === 'douyin'
+            ? path.includes('/video/') ? 'video' : path.includes('/note/') ? 'image' : undefined
+            : mediaFilter === 'all' ? undefined : mediaFilter
           return {
             provider,
+            mediaKind,
             pageUrl,
             postKey: postKeyForUrl(pageUrl),
             likes: parseLikes(row.likes),
@@ -285,18 +292,18 @@ export class OpenCliHuntProvider implements HuntProvider {
       )
     })
   }
-  fetchGroupByUrl(input: Detail) {
+  fetchGroupByUrl(input: HuntDetailRequest) {
     return this.guarded<FetchedPost>(input, async () => {
-      const { provider, limit, signal } = input
+      const { provider, limit, signal, mediaFilter = 'all' } = input
       const pageUrl = await this.url(input.pageUrl, provider)
       const base = { provider, pageUrl, postKey: postKeyForUrl(pageUrl), title: '', coverage: 'complete' as const }
       if (provider === 'douyin') {
         const d = dyRows.parse(await this.invoke({ command: 'douyin detail', pageUrl }, signal))[0]!
         const items: HuntMedia[] = []
-        if (d.images.length) {
+        if (mediaFilter !== 'video' && d.images.length) {
           for (const image of d.images.slice(0, limit))
             items.push({ position: items.length, mediaType: 'image', mediaUrl: await this.url(image) })
-        } else if (d.play_url) {
+        } else if (mediaFilter !== 'image' && d.play_url) {
           items.push({
             position: 0,
             mediaType: 'video',
@@ -304,7 +311,10 @@ export class OpenCliHuntProvider implements HuntProvider {
             posterUrl: d.cover ? await this.url(d.cover) : undefined
           })
         }
-        if (!items.length) throw Error('抖音作品无可用图片或视频直链')
+        if (!items.length) {
+          if (mediaFilter !== 'all' && (d.images.length || d.play_url)) throw new MediaFiltered(mediaFilter)
+          throw Error('抖音作品无可用图片或视频直链')
+        }
         return {
           ...base,
           // Numeric 19-digit IDs may already have lost precision in JSON.parse.
@@ -313,7 +323,7 @@ export class OpenCliHuntProvider implements HuntProvider {
           note: d.desc?.slice(0, 5000),
           author: d.author?.slice(0, 200),
           items,
-          expectedCount: d.images.length || 1
+          expectedCount: items[0]!.mediaType === 'video' ? 1 : d.images.length
         }
       }
       let title = '',
@@ -368,10 +378,18 @@ export class OpenCliHuntProvider implements HuntProvider {
           const files = await downloadedFiles(dir)
           const items: HuntMedia[] = []
           let invalidFile: unknown
+          let filtered = false
+          let firstEligible = 1
           for (const { file, index } of files) {
-            if (items.length >= limit) break
+            // Only excluded media may move the first-slide boundary, never missing or corrupt files.
+            if (items.length >= limit || (limit === 1 && index > firstEligible)) break
             signal.throwIfAborted()
             const mediaType = /\.(mp4|mov|webm)$/i.test(file) ? 'video' : 'image'
+            if (mediaFilter !== 'all' && mediaType !== mediaFilter) {
+              filtered = true
+              if (index === firstEligible) firstEligible++
+              continue
+            }
             // Keep the original slide number for attribution, but dense staging indices for Muse.
             const source = new URL(pageUrl)
             source.hash = 'media-' + index
@@ -384,7 +402,11 @@ export class OpenCliHuntProvider implements HuntProvider {
               invalidFile ??= error
             }
           }
-          if (!items.length) throw challenge ?? downloadError ?? invalidFile ?? Error('OpenCLI 没有下载到有效媒体')
+          if (!items.length) {
+            if (challenge || downloadError || invalidFile) throw challenge ?? downloadError ?? invalidFile
+            if (filtered && mediaFilter !== 'all') throw new MediaFiltered(mediaFilter)
+            throw Error('OpenCLI 没有下载到有效媒体')
+          }
           const expectedCount = Math.max(rows?.length ?? 0, files.length, files.at(-1)!.index)
           const partial = downloadError || failures.length || invalidFile || items.length < expectedCount ||
             (rows && rows.length !== files.length)

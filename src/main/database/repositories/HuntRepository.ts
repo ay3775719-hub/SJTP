@@ -22,8 +22,14 @@ function columns(values: object): [string, SQLInputValue][] {
     })
 }
 
+// The v17 CHECK permits only the three original policies. Keep the exact choice
+// in config_json and make older Muse builds stage for review instead of importing a whole post.
+function storedPolicy(policy: HuntTask['savePolicy']) {
+  return policy === 'single_best' ? 'stage_all' : policy
+}
+
 function hydrate<T>(row: Record<string, unknown>): T {
-  return Object.fromEntries(
+  const record = Object.fromEntries(
     Object.entries(row).map(([key, value]) => [
       key.replace(/_json$/, '').replace(/_([a-z])/g, (_, c: string) => c.toUpperCase()),
       key.endsWith('_json') && value !== null
@@ -34,7 +40,11 @@ function hydrate<T>(row: Record<string, unknown>): T {
           ? Boolean(value)
           : value
     ])
-  ) as T
+  )
+  if (record.savePolicy === 'stage_all' && record.config?.savePolicy === 'single_best') {
+    record.savePolicy = 'single_best'
+  }
+  return record as T
 }
 
 export class HuntRepository {
@@ -76,7 +86,7 @@ export class HuntRepository {
         mode: config.mode ?? (config.links.length ? 'links' : 'keyword'),
         platforms,
         mediaFilter,
-        savePolicy,
+        savePolicy: storedPolicy(savePolicy),
         state: 'draft',
         checkpoint: modelName ? { modelName } : null,
         config,
@@ -94,6 +104,11 @@ export class HuntRepository {
     return row ? hydrate<HuntTask>(row) : null
   }
   updateTask(id: string, patch: Partial<HuntTask>) {
+    if (patch.savePolicy !== undefined) {
+      const config = { ...(patch.config ?? this.getTask(id).config), savePolicy: patch.savePolicy }
+      this.update('hunt_tasks', id, { ...patch, config, savePolicy: storedPolicy(patch.savePolicy) })
+      return
+    }
     this.update('hunt_tasks', id, patch)
   }
   listTasks() {
@@ -190,8 +205,45 @@ export class HuntRepository {
     this.db.prepare('DELETE FROM hunt_items WHERE id=?').run(id)
   }
 
+  exclusiveGroupAssetIds(groupId: string) {
+    return this.db.prepare(`
+      SELECT DISTINCT i.asset_id FROM hunt_items i JOIN assets a ON a.id=i.asset_id
+      WHERE i.group_id=? AND i.role='media' AND i.state='imported' AND a.deleted_at IS NULL
+        AND i.asset_id NOT IN (
+          SELECT asset_id FROM hunt_items WHERE group_id<>? AND role='media'
+            AND state='imported' AND asset_id IS NOT NULL
+        )
+      ORDER BY i.asset_id
+    `).all(groupId, groupId).map((row) => String(row.asset_id))
+  }
+
+  private excludedPosts() {
+    const rows = this.db.prepare(`
+      SELECT entry.value FROM settings s,
+        json_each(CASE WHEN json_valid(s.value) THEN s.value ELSE '[]' END) entry
+      WHERE s.key='hunt.excluded_posts' AND entry.type='text' ORDER BY entry.key
+    `).all()
+    return new Set(rows.map((row) => String(row.value)))
+  }
+
+  rememberExcludedPosts(keys: Set<string>) {
+    const recent = this.excludedPosts()
+    for (const key of keys) {
+      recent.delete(key)
+      recent.add(key)
+    }
+    this.db.prepare(`INSERT INTO settings(key,value,updated_at) VALUES('hunt.excluded_posts',?,?)
+      ON CONFLICT(key) DO UPDATE SET value=excluded.value,updated_at=excluded.updated_at`)
+      .run(JSON.stringify([...recent].slice(-2000)), now())
+  }
+
   listKnownPostKeys(excludeTaskId: string) {
-    const keys = new Set<string>()
+    const keys = this.excludedPosts()
+    const exclusions = this.db.prepare(`
+      SELECT entry.value FROM hunt_tasks t, json_each(t.checkpoint_json, '$.excludedPostKeys') entry
+      WHERE t.state<>'draft' AND entry.type='text'
+    `)
+    for (const row of exclusions.iterate()) keys.add(String(row.value))
     const groups = this.db
       .prepare(`SELECT g.provider,g.post_key,g.page_url FROM hunt_groups g JOIN hunt_tasks t ON t.id=g.task_id
       WHERE t.id<>? AND t.state<>'draft' AND g.state IN ('staged','evaluating','review','rejected','imported')
@@ -213,13 +265,17 @@ export class HuntRepository {
   }
 
   activeAssetIds(taskId: string): string[] {
+    return [...new Set(this.activeGroupAssets(taskId).map(({ assetId }) => assetId))]
+  }
+
+  activeGroupAssets(taskId: string) {
     return this.db
       .prepare(
-        `SELECT DISTINCT i.asset_id FROM hunt_items i JOIN assets a ON a.id=i.asset_id
+        `SELECT DISTINCT i.group_id, i.asset_id FROM hunt_items i JOIN assets a ON a.id=i.asset_id
       WHERE i.task_id=? AND i.role='media' AND i.state='imported' AND a.deleted_at IS NULL ORDER BY i.asset_id`
       )
       .all(taskId)
-      .map((row) => String(row.asset_id))
+      .map((row) => ({ groupId: String(row.group_id), assetId: String(row.asset_id) }))
   }
 
   stats(taskId: string): HuntStats {

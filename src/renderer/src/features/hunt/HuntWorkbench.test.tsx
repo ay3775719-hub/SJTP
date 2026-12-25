@@ -22,6 +22,8 @@ const hunt = vi.hoisted(() => ({
   rescueItems: vi.fn(),
   rejectItems: vi.fn(),
   assignTaskFolder: vi.fn(),
+  assignGroupFolder: vi.fn(),
+  deleteGroup: vi.fn(),
   trashTaskAssets: vi.fn(),
   approveGroup: vi.fn(),
   continueMoreGroups: vi.fn(),
@@ -29,7 +31,8 @@ const hunt = vi.hoisted(() => ({
   planPrompt: vi.fn(),
   onEvent: vi.fn()
 }))
-vi.mock('../../api/client', () => ({ museApi: { hunt } }))
+const createFolder = vi.hoisted(() => vi.fn())
+vi.mock('../../api/client', () => ({ museApi: { hunt, folders: { create: createFolder } } }))
 let root: Root
 let detail: HuntDetail
 const click = async (el: Element | null) => {
@@ -167,6 +170,17 @@ it('shows a challenge and video duration, resumes by ID, opens a sheet, rescues 
   await click(button('捞回入库'))
   expect(hunt.rescueItems).toHaveBeenCalledWith(['vid1'])
 })
+it.for(['ego-browser', 'opencli'] as const)('explains extension download refusal independently of %s', async (collector) => {
+  detail.mode = 'current_page'
+  detail.config.collector = collector
+  await mount()
+  const notice = document.querySelector('[data-hunt-pause="auth_or_captcha"]')
+  expect(notice?.textContent).toContain('源站拒绝直接下载该媒体（可能需要登录态、防盗链限制或链接已过期），请刷新原网页后重新点击收集，或点击“继续任务”重试')
+  expect(notice?.textContent).not.toMatch(/ego-browser|OpenCLI/)
+  await click(button('继续任务'))
+  expect(hunt.resumeTask).toHaveBeenCalledWith('task1')
+})
+
 it.each(['budget_reached', 'turn_cap'])('raises the budget before resuming %s', async (reason) => {
   detail.pauseReason = reason
   await mount()
@@ -430,7 +444,9 @@ it('reviews rejected groups, imports only pending reviews in bulk and continues 
   detail.state = 'completed'
   hunt.continueMoreGroups.mockResolvedValue(detail)
   await mount()
-  await click(button('整组入库'))
+  expect(document.body.textContent).not.toContain('整组入库')
+  await click(button('第 01 组更多操作'))
+  await click(button('整组入库（1）'))
   expect(hunt.approveGroup).toHaveBeenCalledWith('group1')
   await click(button('一键审核'))
   expect(button('捞回入库')).toBeTruthy()
@@ -534,3 +550,181 @@ it.each(['failed', 'paused', 'draft', 'running'] as const)(
     expect(document.querySelector('form')?.textContent?.includes('切换引擎')).toBe(state !== 'running')
   }
 )
+
+it('selects single best independently of first-only and recalculates estimated turns immediately', async () => {
+  await mount()
+  await click(button('新建找图任务'))
+  const policy = input('保存策略')
+  const firstOnly = button('每帖仅抓首图（1 张）')
+  expect(firstOnly.getAttribute('aria-checked')).toBe('false')
+  expect(policy.textContent).toContain('单张精选（每帖最佳 1 张）')
+  await act(async () => {
+    policy.value = 'single_best'
+    policy.dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(document.body.textContent).toContain('约需 18 轮')
+  await click(firstOnly)
+  expect(document.body.textContent).toContain('约需 5 轮')
+  expect(policy.value).toBe('single_best')
+  await type(document.querySelector('textarea')!, '山间日出')
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({ savePolicy: 'single_best', perGroupLimit: 1 }))
+})
+
+it('keeps draft group limits and the first-only switch in sync without changing the policy', async () => {
+  await mount()
+  await click(button('新建找图任务'))
+  await type(document.querySelector('textarea')!, '雪山')
+  await click(button('先生成方案草案'))
+  const limit = document.querySelector<HTMLInputElement>('input[name="perGroupLimit"]')!
+  const firstOnly = button('每帖仅抓首图（1 张）')
+  await type(limit, '6')
+  await click(firstOnly)
+  expect(limit.value).toBe('1')
+  await click(firstOnly)
+  expect(limit.value).toBe('6')
+  await type(limit, '1')
+  expect(firstOnly.getAttribute('aria-checked')).toBe('true')
+  await click(button('确认并启动'))
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith('task1', expect.objectContaining({ perGroupLimit: 1, savePolicy: 'keep_group' }))
+})
+
+it('offers an explicit per-task first-only channel for OpenCLI bulk download sites', async () => {
+  hunt.getCapabilities.mockResolvedValue({ ...(await hunt.getCapabilities()), collector: 'opencli' })
+  await mount()
+  await click(button('新建找图任务'))
+  await click(button('每帖仅抓首图（1 张）'))
+  expect(document.body.textContent).toContain('OpenCLI 会临时下载')
+  await click(button('本次用 ego-browser 只下载首图'))
+  expect(document.body.textContent).not.toContain('OpenCLI 会临时下载')
+  await type(document.querySelector('textarea')!, '云海')
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({
+    collector: 'ego-browser', savePolicy: 'keep_group', perGroupLimit: 1
+  }))
+  expect(hunt.setCollectorConfig).not.toHaveBeenCalled()
+})
+
+it('imports selected items in order, skips ineligible cards in Shift ranges and supports single-click import', async () => {
+  detail.items = (['review', 'imported', 'rejected', 'review', 'failed'] as const).map((state, position) => ({
+    ...detail.items[0]!, position, state, id: 'card' + position
+  }))
+  await mount()
+  await click(button('展开第 01 组'))
+  expect(document.querySelector('button button, button select')).toBeNull()
+  expect(document.querySelectorAll('[data-hunt-item] img')).toHaveLength(5)
+  expect(document.querySelectorAll('button[role="checkbox"]')).toHaveLength(3)
+  const shift = async (num: string) => act(async () => {
+    button('选择 #' + num).dispatchEvent(new MouseEvent('click', { bubbles: true, shiftKey: true }))
+  })
+  await click(button('选择 #01'))
+  await shift('04')
+  expect(button('选择 #03').getAttribute('aria-checked')).toBe('true')
+  await shift('03')
+  expect(button('选择 #04').getAttribute('aria-checked')).toBe('false')
+  expect(document.querySelector('[aria-label="第 01 组更多操作"]')).toBeNull()
+  await click(button('取消'))
+  await click(button('收起第 01 组'))
+  await click(button('第 01 组更多操作'))
+  await click(button('全选未入库（3）'))
+  await click(button('选择 #03'))
+  await click(button('入库已选（2）'))
+  expect(hunt.rescueItems).toHaveBeenCalledWith(['card0', 'card3'])
+  expect(button('选择 #01').getAttribute('aria-checked')).toBe('false')
+  await click(button('单独入库 #01'))
+  expect(hunt.rescueItems).toHaveBeenLastCalledWith(['card0'])
+  expect(document.querySelector('[role="dialog"]')).toBeNull()
+  await click(button('选择 #03'))
+  detail = { ...detail, items: detail.items.map((item) => item.id === 'card2' ? { ...item, state: 'imported' } : item) }
+  await act(async () => { await useHuntStore.getState().refreshTasks() })
+  expect(button('整组入库')).toBeTruthy()
+  expect(document.querySelector('[aria-label="选择 #03"]')).toBeNull()
+})
+
+it('assigns a group folder while collapsed and creates a new one without changing the task default', async (t) => {
+  const before = useAssetStore.getState()
+  const refreshFromDatabase = vi.fn()
+  useAssetStore.setState({
+    refreshFromDatabase,
+    bootstrap: { folders: [{ id: 'target', name: '秋冬', parentId: null }] } as unknown as NonNullable<typeof before.bootstrap>
+  })
+  t.onTestFinished(() => useAssetStore.setState(before, true))
+  hunt.assignGroupFolder.mockImplementation(async (id, input) => {
+    detail = { ...detail, checkpoint: { groupFolders: { [id]: input.folderId } } }
+    return []
+  })
+  createFolder.mockResolvedValue({ id: 'created' })
+  await mount()
+  await click(button('第 01 组更多操作'))
+  const select = () => document.querySelector<HTMLSelectElement>('[aria-label="第 01 组归入文件夹"]')!
+  const choose = async (id: string) => act(async () => {
+    select().value = id
+    select().dispatchEvent(new Event('change', { bubbles: true }))
+  })
+  expect(select().value).toBe('inherit')
+  await choose('target')
+  expect(hunt.assignGroupFolder).toHaveBeenCalledWith('group1', { mode: 'folder', folderId: 'target' })
+  expect(button('展开第 01 组').textContent).toContain('归入 秋冬')
+  await click(button('第 01 组更多操作'))
+  expect(select().value).toBe('target')
+  await choose('__create__')
+  expect(select()).toBeNull()
+  await type(input('新文件夹名称'), '冰雪')
+  await click(button('创建并选中'))
+  expect(createFolder).toHaveBeenCalledWith('冰雪')
+  expect(hunt.assignGroupFolder).toHaveBeenLastCalledWith('group1', { mode: 'folder', folderId: 'created' })
+  expect(refreshFromDatabase).toHaveBeenCalled()
+  expect(hunt.updateTaskConfig).not.toHaveBeenCalled()
+})
+
+it('summarizes a uniform rejected group and common risk once, then deletes directly without touching the gallery', async () => {
+  detail.items = Array.from({ length: 8 }, (_, i) => ({
+    ...detail.items[0]!, id: 'rejected-' + i, position: i, flags: { ...detail.items[0]!.flags!, watermark: false, collage: true }
+  }))
+  hunt.deleteGroup.mockResolvedValue({ taskId: detail.id, trashedAssetIds: [] })
+  await mount()
+  await click(button('展开第 01 组'))
+  const header = button('收起第 01 组')
+  expect(header.textContent).toContain('全部已淘汰')
+  expect(header.textContent).toContain('拼图')
+  expect(document.querySelectorAll('[data-hunt-item]')).toHaveLength(8)
+  for (const tile of document.querySelectorAll('[data-hunt-item]')) expect(tile.textContent).not.toMatch(/已淘汰|拼图/)
+  expect(document.body.textContent).not.toContain('整组入库')
+  await click(button('删除第 01 组'))
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+  expect(hunt.deleteGroup).toHaveBeenCalledWith('group1', false)
+})
+
+it.for([false, true])('confirms group removal and the requested trash choice (%s) for active assets only', async (trashAssets) => {
+  detail.activeAssetIds = ['active']
+  detail.items = ['active', 'trashed'].map((assetId, i) => ({
+    ...detail.items[0]!, id: 'asset-' + i, position: i, state: 'imported', assetId
+  }))
+  hunt.deleteGroup.mockResolvedValue({ taskId: detail.id, trashedAssetIds: trashAssets ? ['active'] : [] })
+  await mount()
+  await click(button('删除第 01 组'))
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('删除第 01 组？')
+  await escape()
+  expect(hunt.deleteGroup).not.toHaveBeenCalled()
+  await click(button('删除第 01 组'))
+  await click(button(trashAssets ? '连同已入库素材移入回收站（1）' : '仅移除分组记录（保留图库素材）'))
+  expect(hunt.deleteGroup).toHaveBeenCalledWith('group1', trashAssets)
+})
+
+it('disables removal while running and clears stale sheet and queue IDs after group deletion', async () => {
+  detail.state = 'running'
+  await mount()
+  expect(button('删除第 01 组').disabled).toBe(true)
+  expect(button('删除第 01 组').title).toBe('请先暂停任务再删除分组')
+  detail = { ...detail, state: 'paused' }
+  await act(async () => { await useHuntStore.getState().refreshTasks() })
+  await click(button('一键审核'))
+  expect(useHuntStore.getState().reviewItemId).toBe('vid1')
+  hunt.deleteGroup.mockImplementationOnce(async () => {
+    detail = { ...detail, groups: [], items: [] }
+    return { taskId: detail.id, trashedAssetIds: [] }
+  })
+  await act(async () => { await useHuntStore.getState().deleteGroup('group1') })
+  expect(useHuntStore.getState()).toMatchObject({ activeTaskId: detail.id, reviewItemId: null, queueIds: [] })
+  expect(document.querySelector('[role=dialog]')).toBeNull()
+})

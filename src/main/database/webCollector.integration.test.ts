@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { mkdtemp, readFile, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import sharp from 'sharp'
 import { DatabaseService } from './DatabaseService'
 import { AssetRepository } from './repositories/AssetRepository'
@@ -31,7 +31,8 @@ describe('Web Collector ingestion and provenance', () => {
       return { path, hash, filename: 'same-name.png', size: bytes.length, mimeType: 'image/png' }
     } } as unknown as WebImageDownloader
     const importer = new AssetImporter(library, assets, (ids) => { importedIds = [...importedIds, ...ids] })
-    const collector = new WebCollectorService(downloader, importer, assets, sources, () => undefined)
+    const onCollected = vi.fn()
+    const collector = new WebCollectorService(downloader, importer, assets, sources, onCollected)
     const first = payload('https://example.com/project/a', 'https://cdn.example.com/a.png')
 
     const saved = await collector.collect('00000000-0000-4000-8000-000000000001', first)
@@ -59,7 +60,16 @@ describe('Web Collector ingestion and provenance', () => {
     expect(sourceRuleCount.count).toBe(1)
 
     assets.softDelete([saved.assetId!]); expect(sources.list(saved.assetId!)).toHaveLength(2)
-    assets.restore([saved.assetId!]); expect(sources.list(saved.assetId!)).toHaveLength(2)
+    const restored = await collector.collect('restore', payload('https://new.example.org/work', first.imageUrl))
+    expect(restored).toEqual({ requestId: 'restore', status: 'saved', assetId: saved.assetId })
+    expect(onCollected).toHaveBeenLastCalledWith(saved.assetId, 'saved', 'new.example.org')
+    expect(assets.stats().total).toBe(1)
+    expect(assets.isTrashed(saved.assetId!)).toBe(false)
+    expect(sources.list(saved.assetId!)).toHaveLength(3)
+    assets.softDelete([saved.assetId!])
+    expect(await collector.collect('same-source', first)).toMatchObject({ status: 'saved', assetId: saved.assetId })
+    expect(sources.list(saved.assetId!)).toHaveLength(3)
+    expect(importedIds).toEqual([saved.assetId])
     database.db.prepare('DELETE FROM assets WHERE id=?').run(saved.assetId!)
     expect(sources.list(saved.assetId!)).toHaveLength(0)
   })

@@ -6,11 +6,13 @@ import type { Asset, BootstrapPayload } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { useNoticeStore } from '../../stores/useNoticeStore'
+import { useExportDialogStore } from '../export/useExportDialogStore'
 import { Inspector } from './Inspector'
 
 const api = vi.hoisted(() => ({
   app: { onLibraryChanged: vi.fn() },
   window: { toggleMaximize: vi.fn() },
+  desktop: { copyAssets: vi.fn(), startAssetDrag: vi.fn(), showItemInFolder: vi.fn(), openExternal: vi.fn() },
   assets: { sources: vi.fn(), setRating: vi.fn(), rename: vi.fn(), setNotes: vi.fn() },
   folders: { attachAssets: vi.fn(), detachAssets: vi.fn() },
   tags: { attach: vi.fn(), detach: vi.fn(), create: vi.fn() }
@@ -57,7 +59,7 @@ beforeEach(async () => {
   useNoticeStore.setState(useNoticeStore.getInitialState())
   useAssetStore.setState({
     ...useAssetStore.getInitialState(), bootstrap, assets: [asset, { ...asset, id: 'other', filename: 'other.png' }],
-    total: 2, focusedId: asset.id, setQuery
+    total: 2, focusedId: asset.id, selectedIds: new Set([asset.id]), setQuery
   })
   container = document.createElement('div')
   document.body.append(container)
@@ -68,6 +70,7 @@ beforeEach(async () => {
 afterEach(() => {
   act(() => root.unmount())
   container.remove()
+  useExportDialogStore.getState().close()
   if (clipboardDescriptor) Object.defineProperty(navigator, 'clipboard', clipboardDescriptor)
   else Reflect.deleteProperty(navigator, 'clipboard')
   vi.unstubAllGlobals()
@@ -88,6 +91,33 @@ function type(input: HTMLInputElement | HTMLTextAreaElement, value: string): voi
 function press(target: EventTarget, key: string): void {
   target.dispatchEvent(new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true }))
 }
+
+describe('Inspector shortcuts', () => {
+  it('exports the focused asset and prepares its native drag tray', () => {
+    act(() => labeledButton('导出').click())
+    expect(useExportDialogStore.getState().assetIds).toEqual([asset.id])
+    act(() => useExportDialogStore.getState().close())
+    act(() => labeledButton('拖到聊天').click())
+    expect(api.desktop.startAssetDrag).toHaveBeenCalledExactlyOnceWith([asset.id])
+    expect(useNoticeStore.getState().notice).toMatchObject({ tone: 'success', message: '原生文件拖放已准备' })
+  })
+
+  it('copies only the displayed asset even during a multi-selection', async () => {
+    api.desktop.copyAssets.mockResolvedValue({ count: 1 })
+    act(() => useAssetStore.setState({ selectedIds: new Set(['other', asset.id]) }))
+    await act(async () => labeledButton('复制图片').click())
+    expect(api.desktop.copyAssets).toHaveBeenCalledExactlyOnceWith([asset.id])
+  })
+
+  it('offers direct restore in the trash for a single selection', () => {
+    const restoreSelected = vi.fn()
+    act(() => useAssetStore.setState({ query: { deleted: true }, restoreSelected }))
+    act(() => namedButton('恢复').click())
+    expect(restoreSelected).toHaveBeenCalledTimes(1)
+    act(() => useAssetStore.setState({ selectedIds: new Set(['other', asset.id]) }))
+    expect(namedButton('恢复')).toBeUndefined()
+  })
+})
 
 describe('Inspector editing', () => {
   it('sets a rating and clears it when the same star is selected again', async () => {

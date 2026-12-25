@@ -117,7 +117,7 @@ export class AssetRepository {
   }
 
   findIdByHash(hash: string): string | null {
-    const row = this.db.prepare('SELECT id FROM assets WHERE hash = ?').get(hash) as unknown as { id: string } | undefined
+    const row = this.db.prepare('SELECT id FROM assets WHERE hash = ? ORDER BY deleted_at IS NOT NULL LIMIT 1').get(hash) as unknown as { id: string } | undefined
     return row?.id ?? null
   }
 
@@ -426,13 +426,24 @@ export class AssetRepository {
   }
 
   softDelete(ids: string[]): void {
-    const statement = this.db.prepare("UPDATE assets SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?")
-    runTransaction(this.db, () => ids.forEach((id) => statement.run(id)))
+    runTransaction(this.db, () => this.softDeleteInTransaction(ids))
   }
 
-  restore(ids: string[]): void {
+  softDeleteInTransaction(ids: string[]): void {
+    const statement = this.db.prepare("UPDATE assets SET deleted_at = strftime('%Y-%m-%dT%H:%M:%fZ','now'), updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?")
+    for (const id of ids) statement.run(id)
+  }
+
+  restore(ids: string[], beforeCommit?: () => void): void {
+    runTransaction(this.db, () => {
+      this.restoreInTransaction(ids)
+      beforeCommit?.()
+    })
+  }
+
+  restoreInTransaction(ids: string[]): void {
     const statement = this.db.prepare("UPDATE assets SET deleted_at = NULL, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?")
-    runTransaction(this.db, () => ids.forEach((id) => statement.run(id)))
+    for (const id of ids) statement.run(id)
   }
 
   markOpened(id: string): string {
@@ -493,8 +504,12 @@ export class AssetRepository {
   }
 
   detachFromFolder(ids: string[], folderId: string): void {
+    runTransaction(this.db, () => this.detachFromFolderInTransaction(ids, folderId))
+  }
+
+  detachFromFolderInTransaction(ids: string[], folderId: string): void {
     const statement = this.db.prepare('DELETE FROM asset_folders WHERE asset_id = ? AND folder_id = ?')
-    runTransaction(this.db, () => ids.forEach((id) => statement.run(id, folderId)))
+    ids.forEach((id) => statement.run(id, folderId))
   }
 
   moveBetweenFolders(ids: string[], sourceFolderId: string, targetFolderId: string): void {

@@ -2,7 +2,7 @@ import { HuntCollectorPicker } from './HuntCollectorPicker'
 import { collectorNames, defaultCollector } from '@shared/schemas/hunt'
 import type { CollectorId, EngineSelection } from '@shared/types/domain'
 import { HuntEnginePicker, taskEngine, useDefaultEngine, labelFor } from './HuntEnginePicker'
-import { useMemo, useState, type FormEvent } from 'react'
+import { useMemo, useRef, useState, type FormEvent } from 'react'
 import { Check, Lightning, LinkSimple, Play, Sparkle } from '@phosphor-icons/react'
 import type { HuntConfig, HuntInput, HuntPlan, HuntPlatform, HuntTask, HuntPatch } from '@shared/types/domain'
 import { Dialog, DialogContent, DialogTitle, DialogDescription } from '../../components/ui/dialog'
@@ -45,7 +45,12 @@ function platformForUrl(url: string): HuntPlatform {
   if (/(^|\.)instagram\.com$/.test(hostname)) return 'instagram'
   return 'web'
 }
-function DraftFields({ plan, keyword }: { plan: HuntPlan; keyword: boolean }) {
+function DraftFields({ plan, keyword, limit, onLimit }: {
+  plan: HuntPlan
+  keyword: boolean
+  limit: number
+  onLimit: (limit: number) => void
+}) {
   return (
     <div className={s.section}>
       {keyword && (
@@ -112,7 +117,15 @@ function DraftFields({ plan, keyword }: { plan: HuntPlan; keyword: boolean }) {
         </label>
         <label>
           每组上限
-          <input required type="number" name="perGroupLimit" defaultValue={plan.perGroupLimit} min={1} max={30} />
+          <input
+            required
+            type="number"
+            name="perGroupLimit"
+            min={1}
+            max={30}
+            value={Number.isNaN(limit) ? '' : limit}
+            onChange={(event) => onLimit(event.currentTarget.valueAsNumber)}
+          />
         </label>
       </div>
       <div className={s.row}>
@@ -149,6 +162,13 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
   const [media, setMedia] = useState<HuntConfig['mediaFilter']>(initial?.mediaFilter ?? 'all')
   const [folder, setFolder] = useState(initial?.folderId ?? '')
   const [subfolders, setSubfolders] = useState(initial?.createGroupSubfolders ?? false)
+  const [perGroupLimit, setPerGroupLimit] = useState(initial?.plan?.perGroupLimit ?? initial?.config.perGroupLimit ?? 12)
+  const previousLimit = useRef(perGroupLimit > 1 ? perGroupLimit : 12)
+  const firstOnly = perGroupLimit === 1
+  function changeLimit(value: number) {
+    if (Number.isInteger(value) && value > 1 && value <= 30) previousLimit.current = value
+    setPerGroupLimit(value)
+  }
   const [dedupeAcrossTasks, setDedupe] = useState(initial?.config.dedupeAcrossTasks !== false)
   const [writeAiTags, setWriteAiTags] = useState(initial?.config.writeAiTags === true)
   const [tags, setTags] = useState(initial?.config.presetTags?.join('，') ?? '')
@@ -158,6 +178,19 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
     const { batchSize, concurrency, targetGroups, turnCap } = task.config
     return { batchSize, concurrency, targetGroups, turnCap }
   }
+  const links = useMemo(() => {
+    if (mode !== 'links') return []
+    return draft?.config.links ?? [...new Set(urls.trim().split(/\s+/).filter(Boolean))]
+  }, [mode, urls, draft])
+  const batchSize = Math.max(1, tuning.batchSize || 1)
+  const target = tuning.targetGroups || 1
+  const groups = mode === 'links' && links.length ? Math.min(links.length, target === 10 ? 30 : target) : target
+  const mediaCount = Math.min(draft?.config.maxTotalItems ?? 120, groups * (perGroupLimit || 1))
+  const planning = mode === 'keyword' || (draft?.prompt ?? prompt).trim() ? 1 : 0
+  const turns = Math.ceil(mediaCount / batchSize) + (mode === 'keyword' ? Math.ceil(groups / batchSize) : 0) + planning
+  const bulkDownload = firstOnly && selectedCollector === 'opencli' && (mode === 'links'
+    ? links.some((url) => URL.canParse(url) && ['xiaohongshu', 'instagram'].includes(platformForUrl(url)))
+    : (draft?.platforms ?? selected).includes('xiaohongshu'))
   const close = () => setCreateDialog(false)
   async function submit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault()
@@ -166,6 +199,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
     warn('')
     const options = {
       ...tuning,
+      perGroupLimit,
       dedupeAcrossTasks,
       writeAiTags,
       savePolicy: policy,
@@ -200,7 +234,6 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
         positiveCriteria,
         negativeCriteria,
         minLongEdge: Number(form.get('minLongEdge')),
-        perGroupLimit: Number(form.get('perGroupLimit')),
         orientation: form.get('orientation') as HuntPlan['orientation'],
         rejectWatermark: form.has('rejectWatermark'),
         rejectAd: form.has('rejectAd'),
@@ -211,7 +244,6 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
         close()
       return
     }
-    const links = mode === 'links' ? [...new Set(urls.trim().split(/\s+/).filter(Boolean))] : []
     if (
       mode === 'links' &&
       (!links.length ||
@@ -240,6 +272,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
         return
       }
       setDraft(result)
+      changeLimit(firstOnly ? 1 : result.plan.perGroupLimit)
       setCreateDialog(true, result.id)
       tune(settings(result))
       setMedia(result.mediaFilter ?? media)
@@ -274,7 +307,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                   {draft.platforms.map((key) => platforms[key]).join(' · ')}
                   <strong>{draft.title}</strong>
                 </div>
-                <DraftFields plan={draft.plan} keyword={mode === 'keyword'} />
+                <DraftFields plan={draft.plan} keyword={mode === 'keyword'} limit={perGroupLimit} onLimit={changeLimit} />
               </>
             ) : (
               <Tabs value={mode} onValueChange={(value) => setMode(value as HuntTask['mode'])}>
@@ -368,6 +401,31 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
               </div>
               <div className={s.toggle}>
                 <Switch
+                  id="hunt-first-only"
+                  aria-label="每帖仅抓首图（1 张）"
+                  aria-describedby="hunt-first-hint"
+                  checked={firstOnly}
+                  onCheckedChange={(enabled) => changeLimit(enabled ? 1 : previousLimit.current)}
+                />
+                <label htmlFor="hunt-first-only">
+                  每帖仅抓首图（1 张）
+                  <small className={s.tagHint} id="hunt-first-hint">
+                    {bulkDownload ? '仅暂存并评估首项，节省 AI 轮次' : '每个帖子只抓第 1 张，不下载其余图，极速省额度'}
+                  </small>
+                </label>
+              </div>
+              {bulkDownload && (
+                <div className={s.row}>
+                  <span className={s.collectorWarning}>OpenCLI 会临时下载小红书或 Instagram 整组媒体。</span>
+                  {!draft && (
+                    <button type="button" className={s.chip} onClick={() => setCollector('ego-browser')}>
+                      本次用 ego-browser 只下载首图
+                    </button>
+                  )}
+                </div>
+              )}
+              <div className={s.toggle}>
+                <Switch
                   aria-label="按组自动建子文件夹"
                   id="hunt-subfolders"
                   checked={subfolders}
@@ -410,18 +468,10 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                 </span>
                 {!draft && <HuntEnginePicker value={selection} onChoose={(brain, name) => setOverride({ brain, name })} />}
               </div>
-              {selection.engineId !== 'codex-chatgpt' && (
-                <p className={s.muted}>
-                  建议每批 4 张。按当前每批 {tuning.batchSize} 张、每组 12 项估算，约需{' '}
-                  {Math.ceil(Math.min(120, tuning.targetGroups * 12) / Math.max(1, tuning.batchSize)) +
-                    (mode === 'keyword'
-                      ? Math.ceil(tuning.targetGroups / Math.max(1, tuning.batchSize)) + 1
-                      : prompt.trim()
-                        ? 1
-                        : 0)}{' '}
-                  轮，不含重试。
-                </p>
-              )}
+              <p className={s.muted} aria-live="polite" aria-atomic="true">
+                {selection.engineId !== 'codex-chatgpt' && '建议每批 4 张。'}
+                按当前每批 {batchSize} 张、每组 {perGroupLimit || 1} 项估算，<strong>约需 {turns} 轮</strong>，不含重试。
+              </p>
             </div>
             <div className={s.section}>
               <div className={s.between}>

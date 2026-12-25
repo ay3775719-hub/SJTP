@@ -681,6 +681,7 @@ export type DesktopAction =
   | { type: 'agent-search-results'; title: string; resultSetId: string }
   | { type: 'agent-similar-results'; result: VisualSimilarityResult }
   | { type: 'web-asset-collected'; assetId: string; status: WebCollectStatus; domain: string }
+  | { type: 'web-batch-collected'; domain: string; importedCount: number; errorMessage?: string }
 
 export interface ImportProgress {
   completed: number
@@ -773,7 +774,7 @@ export type MuseAgentEvent =
 
 import type { CollectorId, HuntConfig, HuntPlan, HuntSubmission } from '../schemas/hunt'
 import type { RawAIAnalysisResult } from '../schemas/ai'
-export type { CollectorId, HuntConfig, HuntPlan, HuntSubmission, HuntInput, HuntPatch, HuntMedia } from '../schemas/hunt'
+export type { CollectorId, HuntConfig, HuntPlan, HuntSubmission, HuntInput, HuntPatch, HuntGroupFolderInput, HuntMedia } from '../schemas/hunt'
 export type HuntPlatform = HuntSubmission['provider']
 export type HuntDecision = 'accept' | 'review' | 'reject'
 export type HuntFlags = { watermark:boolean; advertisement:boolean; collage:boolean; textPoster:boolean }
@@ -795,8 +796,9 @@ export interface HuntTask extends HuntRecord {
   turnCap:number
   turnsUsed:number
   bytesUsed:number
-  checkpoint:{ spaceName?:string; pageUrl?:string; discoveryIndex?:number; modelId?:string; modelName?:string; requests?:Record<string,string> }|null
+  checkpoint:{ spaceName?:string; pageUrl?:string; discoveryIndex?:number; modelId?:string; modelName?:string; requests?:Record<string,string>; groupFolders?:Record<string,string|null>; excludedPostKeys?:string[] }|null
 }
+export type HuntDeleteGroupResult = { taskId: string; trashedAssetIds: string[] }
 export interface HuntGroup extends HuntRecord {
   taskId:string
   provider:HuntPlatform

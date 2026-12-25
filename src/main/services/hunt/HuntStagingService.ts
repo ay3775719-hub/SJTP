@@ -87,7 +87,9 @@ export class HuntStagingService {
     const referer = publicPageOrigin(this.repo.getGroup(item.groupId).pageUrl)
     const limit = (video ? 300 : 35) * 1024 * 1024
     let url = new URL(this.options.resolveMediaUrl?.(item.mediaUrl) ?? item.mediaUrl)
-    for (let step = 0; step <= 5; step++) {
+    let redirects = 0
+    let useVideoRange = false
+    while (redirects <= 5) {
       signal.throwIfAborted()
       await (this.options.validateUrl ?? assertPublicHttpUrl)(url)
       const response = await fetch(url, {
@@ -96,6 +98,7 @@ export class HuntStagingService {
         credentials: 'omit',
         headers: {
           ...(referer ? { Referer: referer } : {}),
+          ...(useVideoRange ? { Range: 'bytes=0-' } : {}),
           Accept: video
             ? 'video/mp4,video/quicktime,video/webm,*/*;q=0.8'
             : 'image/jpeg,image/png,image/gif,image/webp;q=0.8'
@@ -107,6 +110,13 @@ export class HuntStagingService {
         await response.body?.cancel()
         url = new URL(location, url)
         if (/\/(login|captcha|challenge|verify)(\/|$)/i.test(url.pathname)) throw new AuthRequired()
+        redirects++
+        continue
+      }
+      // Some video CDNs reject ordinary GETs but serve a full player-style byte range.
+      if (video && response.status === 403 && !useVideoRange) {
+        await response.body?.cancel()
+        useVideoRange = true
         continue
       }
       if ([401, 403, 429].includes(response.status) || mime === 'text/html') {
@@ -122,7 +132,23 @@ export class HuntStagingService {
         await response.body?.cancel()
         throw Error('媒体下载失败、类型错误或超过大小限制')
       }
-      return this.copyStream(Readable.fromWeb(response.body as never), part, signal, limit, url, mime)
+      let expectedSize: number | undefined
+      if (response.status === 206) {
+        const range = /^bytes 0-(\d+)\/(\d+)$/.exec(response.headers.get('content-range') ?? '')
+        const total = Number(range?.[2])
+        const length = response.headers.get('content-length')
+        if (
+          !range || Number(range[1]) + 1 !== total || total <= 0 || total > limit ||
+          (length !== null && Number(length) !== total)
+        ) {
+          await response.body.cancel()
+          throw Error('媒体下载范围不完整或超过大小限制')
+        }
+        expectedSize = total
+      }
+      const data = await this.copyStream(Readable.fromWeb(response.body as never), part, signal, expectedSize ?? limit, url, mime)
+      if (expectedSize !== undefined && data.size !== expectedSize) throw Error('媒体下载不完整')
+      return data
     }
     throw Error('媒体重定向过多')
   }

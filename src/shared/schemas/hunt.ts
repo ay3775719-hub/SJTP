@@ -37,7 +37,7 @@ export const huntUrl = z
 export const platformSchema = z.enum(['xiaohongshu', 'douyin', 'instagram', 'web'])
 const platforms = z.array(platformSchema).min(1).max(4)
 const mediaFilter = z.enum(['all', 'image', 'video'])
-const savePolicy = z.enum(['keep_group', 'smart_pick', 'stage_all'])
+const savePolicy = z.enum(['keep_group', 'single_best', 'smart_pick', 'stage_all'])
 const limit = (max: number) => z.number().int().min(1).max(max)
 const criteria = z.array(z.string().trim().min(1).max(300)).max(40)
 const filters = {
@@ -147,6 +147,16 @@ export const huntInputSchema = huntConfigPatch
 // IPC must preserve an omitted platform list until the task's collector is known.
 export const huntCreateSchema = huntInputSchema.safeExtend({ platforms: platforms.default(defaults.platforms) })
 export const huntStartSchema = z.union([huntInputSchema, z.strictObject({ taskId: idSchema })])
+export const huntDeleteGroupSchema = z.strictObject({ groupId: idSchema, trashAssets: z.boolean().default(false) })
+export type HuntDeleteGroupInput = z.input<typeof huntDeleteGroupSchema>
+export const huntGroupFolderSchema = z.strictObject({
+  groupId: idSchema,
+  mode: z.enum(['inherit', 'none', 'folder']),
+  folderId: idSchema.optional()
+}).refine((input) => input.mode !== 'folder' || !!input.folderId, {
+  path: ['folderId'], message: '请选择目标文件夹'
+})
+export type HuntGroupFolderInput = Omit<z.infer<typeof huntGroupFolderSchema>, 'groupId'>
 export const huntUpdateSchema = z.strictObject({ taskId: idSchema, patch: huntConfigPatch })
 export const huntItemIds = z.array(idSchema).min(1).max(300)
 export const huntMediaSchema = z.strictObject({

@@ -35,8 +35,14 @@ export class WebCollectorService {
       downloadedPath = downloaded.path
       const existingId = this.assets.findIdByHash(downloaded.hash)
       if (existingId) {
-        const added = this.sources.add(existingId, payload)
-        const status = added ? 'existing_asset_source_added' : 'already_collected'
+        const addSource = () => this.sources.add(existingId, payload)
+        let status: WebCollectResult['status']
+        if (this.assets.isTrashed(existingId)) {
+          this.assets.restore([existingId], addSource)
+          status = 'saved'
+        } else {
+          status = addSource() ? 'existing_asset_source_added' : 'already_collected'
+        }
         this.onCollected(existingId, status, new URL(payload.pageUrl).hostname)
         return { requestId, status, assetId: existingId }
       }

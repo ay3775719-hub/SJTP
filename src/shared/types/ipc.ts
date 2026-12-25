@@ -1,4 +1,4 @@
-import type { HuntTask, HuntInput, HuntPatch, HuntSummary, HuntDetail, HuntCapabilities, HuntSubmission, HuntReceipt, HuntEvent } from './domain'
+import type { HuntTask, HuntInput, HuntPatch, HuntDeleteGroupResult, HuntGroupFolderInput, HuntSummary, HuntDetail, HuntCapabilities, HuntSubmission, HuntReceipt, HuntEvent } from './domain'
 import type { AIModelInfo, AIProviderId, AIProviderInfo, AIQueueStatus, AISettings, AISmartCollectionSuggestion, AITermType, AppPreferences, Asset, AssetPage, AssetQuery, AssetWebSource, BootstrapPayload, CodexAccountState, CodexLoginStartResult, CodexUsageState, CollectionSuggestionResult, DesktopAction, DuplicateGroup, DuplicateGroupKind, DuplicateScanStatus, Folder, IgnoredCollectionSuggestion, ImportResult, LibraryBackupResult, LibraryChangeEvent, LibraryMergeResult, LibraryTransferStatus, MuseAgentContextSnapshot, MuseAgentConversation, MuseAgentEvent, MuseAgentMessage, MuseAgentState, NaturalSearchChip, NaturalSearchHistoryItem, NaturalSearchIntent, NaturalSearchParseResult, ProviderConnectionResult, SmartCollection, SmartCollectionInput, Tag, TrashPurgeResult, VisualIndexStatus, VisualSimilarityResult, WebCollectorPairingRequest, WebCollectorStatus } from './domain'
 
 import type { AssetExportOptions, AssetExportResult, DatabaseCompactResult, LibraryHealthReport, OrphanCleanupResult } from './domain'
@@ -82,6 +82,8 @@ export interface MuseAPI {
     updateTaskConfig(taskId: string, patch: HuntPatch): Promise<HuntTask>
     rescueItems(itemIds: string[]): Promise<void>
     rejectItems(itemIds: string[]): Promise<void>
+    deleteGroup(groupId: string, trashAssets?: boolean): Promise<HuntDeleteGroupResult>
+    assignGroupFolder(groupId: string, input: HuntGroupFolderInput): Promise<string[]>
     assignTaskFolder(taskId:string,folderId:string): Promise<number>
     continueMoreGroups(taskId:string): Promise<HuntTask>
     trashTaskAssets(taskId:string,assetIds:string[]): Promise<number>

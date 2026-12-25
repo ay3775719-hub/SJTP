@@ -46,7 +46,7 @@ export function GalleryToolbar(): React.JSX.Element {
   const emptyTrash = useAssetStore((state) => state.emptyTrash)
   const [confirmEmptyTrash, setConfirmEmptyTrash] = useState(false)
   const [emptyingTrash, setEmptyingTrash] = useState(false)
-  const canShowPopovers = !similarity && selectedCount === 0 && !previewOpen && !compareOpen
+  const canShowPopovers = !similarity && !previewOpen && !compareOpen
   const favoriteFilter = hasFavoriteFilter(query, favoriteSource)
   const tagFilter = hasTagFilters(query, primaryTagId)
   const favoriteView = query.favorite === true && !favoriteFilter
@@ -127,14 +127,13 @@ export function GalleryToolbar(): React.JSX.Element {
           : `${total.toLocaleString('zh-CN')} 项素材`}</span></div>
       </div>
       <div className="toolbar-actions no-drag" ref={actionsRef}>
-        {selectedCount > 0 ? <GallerySelectionBar /> : <>
         {query.deleted && <div className="trash-actions">
-          <button className="danger" disabled={!total} onClick={() => setConfirmEmptyTrash(true)}><Trash size={15} />清空回收站</button>
+          <button className="danger" aria-label="清空回收站" title="清空回收站" disabled={!total} onClick={() => setConfirmEmptyTrash(true)}><Trash size={16} weight="duotone" /><span>清空回收站</span></button>
         </div>}
         <GalleryZoomControl placement="toolbar" />
         <div className="segmented-control" aria-label="布局模式">
-          <button className={viewMode === 'masonry' ? 'active' : ''} onClick={() => setViewMode('masonry')} title="瀑布流（保留原始比例）"><GridFour size={17} /></button>
-          <button className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title="整齐网格（按顺序对齐）"><SquaresFour size={17} /></button>
+          <button aria-pressed={viewMode === 'masonry'} className={viewMode === 'masonry' ? 'active' : ''} onClick={() => setViewMode('masonry')} title="瀑布流（保留原始比例）"><GridFour size={17} weight={viewMode === 'masonry' ? 'duotone' : 'regular'} /></button>
+          <button aria-pressed={viewMode === 'grid'} className={viewMode === 'grid' ? 'active' : ''} onClick={() => setViewMode('grid')} title="整齐网格（按顺序对齐）"><SquaresFour size={17} weight={viewMode === 'grid' ? 'duotone' : 'regular'} /></button>
         </div>
         {!similarity && <div className="segmented-control">
           <button title="适合窗口" onClick={() => setZoom(0.48)}><ArrowsOutSimple size={17} /></button>
@@ -144,8 +143,11 @@ export function GalleryToolbar(): React.JSX.Element {
             aria-expanded={filterOpen}
             title={activeFilterCount ? `筛选（${activeFilterCount} 项已启用）` : '筛选'}
             onClick={() => { setSortOpen(false); setFilterOpen((open) => !open) }}
-          ><Funnel size={17} /></button>
-          <button className={sortOpen ? 'active' : ''} title="排序方式" onClick={() => { setFilterOpen(false); setSortOpen((open) => !open) }}><SlidersHorizontal size={17} /></button>
+          >
+            <Funnel size={17} weight={activeFilterCount ? 'duotone' : 'regular'} />
+            {activeFilterCount > 0 && <span aria-hidden="true" className="filter-count">{activeFilterCount}</span>}
+          </button>
+          <button aria-expanded={sortOpen} className={sortOpen ? 'active' : ''} title="排序方式" onClick={() => { setFilterOpen(false); setSortOpen((open) => !open) }}><SlidersHorizontal size={17} /></button>
         </div>}
         {!similarity && filterOpen && <div className="filter-popover">
           <div className="filter-header">
@@ -216,7 +218,6 @@ export function GalleryToolbar(): React.JSX.Element {
           </div>
         </div>}
         {!similarity && sortOpen && <div className="sort-popover"><div className="filter-title">排列方式</div>{SORT_OPTIONS.map(([value, label]) => <button key={value} className={(query.sort ?? 'imported-desc') === value ? 'active' : ''} onClick={() => { setSortOpen(false); void setQuery({ sort: value }) }}><span>{label}</span>{(query.sort ?? 'imported-desc') === value && <Check size={14} />}</button>)}</div>}
-        </>}
       </div>
     </header>
     {confirmEmptyTrash && <div className="input-dialog-backdrop"><div className="input-dialog delete-confirm trash-empty-confirm">
@@ -225,5 +226,6 @@ export function GalleryToolbar(): React.JSX.Element {
       <p>此操作无法撤销。</p>
       <div><button disabled={emptyingTrash} onClick={() => setConfirmEmptyTrash(false)}>取消</button><button className="danger-button" disabled={emptyingTrash} onClick={() => void confirmEmpty()}>{emptyingTrash ? '正在清理…' : '永久删除'}</button></div>
     </div></div>}
+    {selectedCount >= 2 && <GallerySelectionBar />}
   </>
 }

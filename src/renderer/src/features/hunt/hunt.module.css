@@ -420,6 +420,92 @@
   padding: 12px 16px;
   gap: 12px;
 }
+.groupActions {
+  width: max-content;
+  max-width: 100%;
+  gap: 6px;
+}
+.groupActions button {
+  font-size: 12px;
+  padding: 5px 9px;
+}
+.groupActions .groupIcon {
+  display: inline-grid;
+  place-items: center;
+  flex: 0 0 30px;
+  width: 30px;
+  height: 30px;
+  padding: 0;
+  color: var(--muted-foreground);
+  border-radius: 7px;
+}
+.groupIcon:is(:hover, [data-state='open']):not(:disabled) {
+  color: var(--foreground);
+  background: var(--bg-control-hover);
+}
+.groupIcon.deleteGroup:hover:not(:disabled) {
+  color: #ff999e;
+  background: #e35b651a;
+}
+.groupRisk {
+  color: var(--warm);
+}
+.groupMenu {
+  z-index: 1850;
+  width: min(250px, calc(100vw - 24px));
+  max-height: var(--radix-popover-content-available-height);
+  overflow: auto;
+  padding: 5px;
+  border-radius: 11px;
+  border: 1px solid var(--line-strong);
+  background: var(--raised);
+  box-shadow: 0 12px 36px #0007, 0 2px 6px #0004;
+}
+.menuFolder {
+  display: grid;
+  gap: 6px;
+  margin: 0 4px 5px;
+  padding: 6px 3px 11px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted-foreground);
+  font-size: 12px;
+}
+.groupMenu .menuFolder .destination {
+  min-height: 32px;
+  padding: 5px 7px;
+  font-size: 13px;
+  background: var(--secondary);
+  text-overflow: ellipsis;
+}
+.groupMenu .destination[data-override='true'] {
+  color: #bfd1ff;
+  border-color: #7396ec;
+}
+.groupMenu .destination option {
+  background: var(--raised);
+  color: var(--foreground);
+}
+.groupMenu button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 8px;
+  width: 100%;
+  border-radius: 6px;
+}
+.groupMenu button svg {
+  color: var(--muted-foreground);
+}
+.groupMenu button:is(:hover, :focus-visible) {
+  background: var(--bg-control-hover);
+}
+.deleteOptions {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+}
+.deleteOptions button {
+  white-space: normal;
+}
 .groupToggle {
   display: flex;
   align-items: center;
@@ -471,6 +557,73 @@ button[data-state='open'] .caret {
 }
 .tile:hover {
   border-color: #819fff;
+}
+.tile.tileSelected {
+  border-color: #8cafff;
+  box-shadow: 0 0 0 2px var(--primary);
+  background: #243454;
+}
+.tileBody {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  align-items: stretch;
+  text-align: left;
+  width: 100%;
+  padding: 0;
+}
+.tile:has(.tileBody:focus-visible) {
+  outline: 2px solid var(--ring);
+  outline-offset: 3px;
+}
+.tileActions {
+  position: absolute;
+  top: 6px;
+  right: 6px;
+  display: flex;
+  gap: 5px;
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.14s ease;
+}
+.tile:hover .tileActions,
+.tile:focus-within .tileActions,
+.grid[data-selecting='true'] .tileActions {
+  opacity: 1;
+  pointer-events: auto;
+}
+.grid[data-selecting='true'] .tileActions button:not([role='checkbox']) {
+  display: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .tileActions {
+    transition: none;
+  }
+}
+.tileActions button {
+  display: grid;
+  place-items: center;
+  height: 26px;
+  padding: 0 7px;
+  border-radius: 6px;
+  font-size: 12px;
+  color: white;
+  border: 1px solid #ffffff55;
+  background: #101727ed;
+  box-shadow: 0 1px 4px #0006;
+}
+.tileActions [role='checkbox'] {
+  width: 26px;
+  padding: 0;
+  border-color: #ffffffcb;
+}
+.tileActions button:hover {
+  background: #304570;
+  border-color: #aecaff;
+}
+.tileActions [aria-checked='true'] {
+  background: #3568ec;
+  border-color: #fff;
 }
 .preview,
 .largePreview {

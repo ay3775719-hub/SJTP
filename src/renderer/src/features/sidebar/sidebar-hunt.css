@@ -143,19 +143,25 @@
               linear-gradient(115deg, #5575c8, #514785 74%, #815691) border-box;
   color: #dce6ff;
   font-weight: 600;
-  box-shadow: inset 0 1px #ffffff0a, 0 0 9px #5265ff12;
+  box-shadow: inset 0 1px #ffffff0a, 0 3px 8px #11142642;
   cursor: pointer;
   transition: filter 150ms ease, box-shadow 150ms ease;
 }
 
-.sidebar-bottom-actions .sidebar-agent svg {
-  color: #a8bcff;
-  filter: drop-shadow(0 0 4px #7095ff88);
+.sidebar-agent-icon {
+  display: grid;
+  place-items: center;
+  width: 24px;
+  height: 24px;
+  border-radius: 7px;
+  background: linear-gradient(140deg, #496dd7, #7955c3);
+  color: #f2f5ff;
+  box-shadow: inset 0 1px #ffffff35, 0 2px 5px #10163752;
 }
 
 .sidebar-bottom-actions .sidebar-agent:hover {
-  filter: brightness(1.2);
-  box-shadow: inset 0 0 10px #748fff1f, 0 0 9px #5265ff29;
+  filter: brightness(1.14);
+  box-shadow: inset 0 1px #ffffff21, 0 3px 9px #16194152;
 }
 
 .sidebar-hunt-feature .sidebar-hunt-hero:focus-visible,

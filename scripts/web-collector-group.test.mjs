@@ -291,13 +291,16 @@ test('native v2 negotiates before dispatch, falls back only on legacy and never 
   assert.equal((await send()).legacy,true)
   assert.equal(sent.length,1)
   version = 2
-  assert.equal((await send()).accepted,true)
+  const receipt = await send()
+  assert.equal(receipt.accepted,true)
+  assert.equal(receipt.message,'已提交 1 项到 Muse，含 1 个视频')
   assert.equal(sent.at(-1).protocolVersion,2)
   assert.equal(sent.at(-1).payload,payload)
   loseReply = true
   const error = await send()
   assert.equal(error.legacy,undefined)
   assert.match(error.message,/回执/)
+  assert.doesNotMatch(error.message,/任务列表/)
   assert.deepEqual(sent.map(s=>s.type),['status','status','submit_group','status','submit_group'])
 })
 

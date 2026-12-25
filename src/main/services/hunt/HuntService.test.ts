@@ -1,10 +1,11 @@
 import { CodexAppServerManager } from '../ai/codex/CodexAppServerManager'
 import { tmpdir } from 'node:os'
 import { expect, it, vi } from 'vitest'
-import { stat, unlink } from 'node:fs/promises'
+import { readdir, stat, unlink } from 'node:fs/promises'
+import { join } from 'node:path'
 import { CodexTurnScheduler } from '../ai/codex/CodexTurnScheduler'
 import { evaluation, groupPayload, huntFixture } from './huntFixture'
-import { defaultPlan, huntCreateSchema } from '@shared/schemas/hunt'
+import { defaultPlan, huntCreateSchema, huntDeleteGroupSchema, huntGroupFolderSchema } from '@shared/schemas/hunt'
 
 it('bounds defaults and rejects untrusted links and excessive limits', () => {
   expect(huntCreateSchema.parse({ prompt: '山' })).toMatchObject({
@@ -188,7 +189,52 @@ it('does not send locally excluded candidates to Codex and expires both cache fi
   await expect(f.service.rescueItems([item!.id])).rejects.toThrow(/暂存文件缺失/)
 })
 
-it('rejects a mismatched video and pauses immediately on a CDN access wall', async (t) => {
+it.for(['range/full', 'range/ignored', 'hop/5'])('retries a video 403 with a full range at %s', async (path, t) => {
+  const f = await huntFixture(t)
+  const { taskId } = f.service.submitExtensionGroup('xpc', {
+    ...groupPayload('xpc'),
+    pageUrl: 'https://www.xinpianchang.com/a123?private=1',
+    items: [{ position: 0, mediaUrl: 'https://us-xpc5-l2.xpccdn.com/' + path, mediaType: 'video' }]
+  })
+  await f.service.idle(taskId)
+  expect(f.requests).toHaveLength(path === 'hop/5' ? 7 : 2)
+  expect(f.requests.slice(0, -1).every((headers) => !headers.range)).toBe(true)
+  expect(f.requests.at(-1)?.range).toBe('bytes=0-')
+  for (const headers of f.requests) {
+    expect(headers.referer).toBe('https://www.xinpianchang.com/')
+    expect(headers.accept).toBe('video/mp4,video/quicktime,video/webm,*/*;q=0.8')
+    expect(headers.cookie).toBeUndefined()
+  }
+  const detail = f.service.getTaskDetail(taskId)
+  expect(detail).toMatchObject({ state: 'completed', items: [{ state: 'imported', bytes: 16 }] })
+  expect(f.assets.get(detail.items[0]!.assetId!)?.mediaType).toBe('video')
+})
+
+it.for(['fragment', 'missing', 'short'])('rejects an incomplete video range (%s) before decoding or importing', async (mode, t) => {
+  const f = await huntFixture(t)
+  const { taskId } = f.service.submitExtensionGroup('incomplete', {
+    ...groupPayload('incomplete'),
+    items: [{ position: 0, mediaUrl: f.origin + '/range/' + mode, mediaType: 'video' }]
+  })
+  await f.service.idle(taskId)
+  expect(f.service.getTaskDetail(taskId).items[0]).toMatchObject({ state: 'failed', assetId: null, cacheKey: null })
+  expect(f.extractVideo).not.toHaveBeenCalled()
+  expect(f.assets.stats().videos).toBe(0)
+  expect(await readdir(join(f.library.cache, 'hunt-staging', taskId))).toEqual([])
+})
+
+it.for(['image', 'video'] as const)('pauses on a persistent %s 403 and retries only video, once', async (mediaType, t) => {
+  const f = await huntFixture(t)
+  const { taskId } = f.service.submitExtensionGroup('denied', {
+    ...groupPayload('denied'),
+    items: [{ position: 0, mediaUrl: f.origin + '/range/denied', mediaType }]
+  })
+  await f.service.idle(taskId)
+  expect(f.requests.map((headers) => headers.range)).toEqual(mediaType === 'video' ? [undefined, 'bytes=0-'] : [undefined])
+  expect(f.service.getTaskDetail(taskId)).toMatchObject({ state: 'paused', pauseReason: 'auth_or_captcha' })
+})
+
+it('rejects a mismatched video and pauses on a CDN access wall', async (t) => {
   const f = await huntFixture(t)
   const bad = f.service.submitExtensionGroup('bad', {
     ...groupPayload('bad'),
@@ -893,10 +939,77 @@ it('directly saves manually collected media in local-only mode without schedulin
     groups: [{ state: 'imported' }], stats: { imported: 2 }
   })
   expect(f.assets.stats()).toMatchObject({ total: 2, videos: 1 })
+  expect(f.service.listTasks()).toEqual([])
+  expect(f.emit).not.toHaveBeenCalled()
+  expect(f.onImported).toHaveBeenCalledTimes(2)
+  expect(f.onExtensionCollected).toHaveBeenCalledExactlyOnceWith({ domain: 'example.com', importedCount: 2 })
   expect(f.extractVideo).toHaveBeenCalled()
   expect(f.db.prepare('SELECT * FROM asset_sources').all()).toHaveLength(2)
   expect(f.local).toHaveBeenCalledTimes(2)
   for (const spy of [f.cloud, f.batch, f.codex.runStructuredTextTurn]) expect(spy).not.toHaveBeenCalled()
+})
+
+it.for([true, false])('restores a silent video save with early reuse %s, including its source and gallery event', async (early, t) => {
+  const f = await huntFixture(t)
+  const submit = (key: string) => f.service.submitExtensionGroup(key, {
+    ...groupPayload(key),
+    items: [{ mediaType: 'video', position: 0, mediaUrl: f.origin + '/clip.mp4' }]
+  })
+  const first = submit('first')
+  await f.service.idle(first.taskId)
+  const assetId = f.service.getTaskDetail(first.taskId).items[0]!.assetId!
+  f.assets.softDelete([assetId])
+  expect(f.assets.stats().videos).toBe(0)
+  f.onImported.mockClear()
+  f.onExtensionCollected.mockClear()
+  const second = submit('second')
+  if (!early) f.service.updateTaskConfig(second.taskId, { dedupeAcrossTasks: false })
+  expect(f.service.listTasks()).toEqual([])
+  await f.service.idle(second.taskId)
+  expect(f.service.getTaskDetail(second.taskId).items[0]).toMatchObject({
+    assetId, state: 'imported', reason: '已从回收站自动恢复'
+  })
+  expect(f.assets.stats()).toMatchObject({ total: 1, videos: 1 })
+  expect(f.db.prepare('SELECT * FROM asset_sources WHERE asset_id=?').all(assetId)).toHaveLength(2)
+  expect(submit('second')).toEqual(second)
+  expect(f.onImported).toHaveBeenCalledExactlyOnceWith(assetId)
+  expect(f.onExtensionCollected).toHaveBeenCalledExactlyOnceWith({ domain: 'example.com', importedCount: 1 })
+  await f.service.deleteTask(first.taskId)
+  expect(f.emit).not.toHaveBeenCalled()
+})
+
+it.for(['media.denied', 'bad.png'])('reports silent extension failures without surfacing a hunt for %s', async (file, t) => {
+  const f = await huntFixture(t)
+  const { taskId } = f.service.submitExtensionGroup('failed-click', {
+    ...groupPayload('failed-click'), pageUrl: 'https://www.xinpianchang.com/a123?token=private',
+    items: [{ mediaType: 'video', position: 0, mediaUrl: f.origin + '/' + file }]
+  })
+  await f.service.idle(taskId)
+  expect(f.service.listTasks()).toEqual([])
+  expect(f.emit).not.toHaveBeenCalled()
+  expect(f.onImported).not.toHaveBeenCalled()
+  expect(f.onExtensionCollected).toHaveBeenCalledExactlyOnceWith({
+    domain: 'www.xinpianchang.com', importedCount: 0,
+    errorMessage: expect.stringContaining(file === 'media.denied' ? '源站拒绝直接下载' : '视频头')
+  })
+  if (file === 'media.denied') expect(f.service.getTaskDetail(taskId)).toMatchObject({ state: 'paused', pauseReason: 'auth_or_captcha' })
+})
+
+it('keeps explicit direct-save tasks visible and protects trashed assets even with skipEvaluation', async (t) => {
+  const f = await huntFixture(t)
+  const manual = f.service.submitExtensionGroup('private', groupPayload('private'))
+  await f.service.idle(manual.taskId)
+  const assetId = f.service.getTaskDetail(manual.taskId).items[0]!.assetId!
+  f.assets.softDelete([assetId])
+  const task = await f.service.createAndStart({ mode: 'current_page', skipEvaluation: true })
+  f.service.submitExtensionGroup('public', { ...groupPayload('public'), taskId: task.id })
+  await f.service.idle(task.id)
+  expect(f.assets.isTrashed(assetId)).toBe(true)
+  expect(f.service.listTasks()).toMatchObject([{ id: task.id, stats: { review: 1 } }])
+  expect(f.emit).toHaveBeenCalledWith({ type: 'task', taskId: task.id })
+  expect(f.onExtensionCollected).toHaveBeenCalledTimes(1)
+  await f.service.deleteTask(task.id)
+  expect(f.emit).toHaveBeenCalledWith({ type: 'deleted', taskId: task.id })
 })
 
 it.for([false, true])('keeps search terms independently of manual tag opt-in %s', async (enabled, t) => {
@@ -929,4 +1042,486 @@ it('defers expiry to cleanup, retaining active cache entries and imported origin
   expect(after[0]).toMatchObject({ state: 'imported', assetId: expired!.assetId, cacheKey: null, previewCacheKey: null })
   expect(after[1]!.cacheKey).toEqual(fresh!.cacheKey)
   expect((await stat(f.assets.getFilePath(expired!.assetId!)!)).size).toBeGreaterThan(0)
+})
+
+it('waits for all nine scores, saves the last slide and keeps the first eight available for rescue', { timeout: 15000 }, async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page', savePolicy: 'single_best', concurrency: 1 })
+  let atSecondBatch: ReturnType<typeof f.service.getTaskDetail> | undefined
+  f.batch.mockImplementation(async (input) => {
+    input.beforeTurn?.()
+    const last = input.images.length === 1
+    if (last) atSecondBatch = f.service.getTaskDetail(task.id)
+    return f.result({
+      results: input.images.map(({ assetId }, i) => ({
+        ...evaluation, itemId: assetId, matchScore: last ? 0.96 : i === 0 ? 0.85 : 0.72
+      }))
+    })
+  })
+  f.service.submitExtensionGroup('best-nine', { ...groupPayload('nine', 9), taskId: task.id })
+  await f.service.idle(task.id)
+  expect(f.batch.mock.calls.map(([turn]) => turn.images.length)).toEqual([8, 1])
+  expect(atSecondBatch?.stats.imported).toBe(0)
+  expect(atSecondBatch?.items.slice(0, 8).every((i) => i.state === 'staged' && i.decision === 'accept')).toBe(true)
+  const done = f.service.getTaskDetail(task.id)
+  expect(done).toMatchObject({
+    state: 'completed', savePolicy: 'single_best', config: { savePolicy: 'single_best' },
+    stats: { imported: 1, rejected: 8, review: 0 }, groups: [{ state: 'imported' }]
+  })
+  expect(done.items[8]).toMatchObject({ state: 'imported', score: 0.96, position: 8 })
+  expect(done.items[0]).toMatchObject({
+    state: 'rejected', score: 0.85, flags: evaluation.flags, analysis: evaluation.analysis,
+    reason: expect.stringMatching(/匹配.*单张精选.*#9/)
+  })
+  await f.service.rescueItems([done.items[0]!.id])
+  expect(f.service.getTaskDetail(task.id).stats.imported).toBe(2)
+  expect(f.batch).toHaveBeenCalledTimes(2)
+})
+
+it('publishes finished single-best groups immediately, excluding risks and breaking ties by position', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({
+    mode: 'current_page', savePolicy: 'single_best', batchSize: 4, concurrency: 1, rejectWatermark: true
+  })
+  let firstWave: string[] = []
+  f.batch.mockImplementation(async (input) => {
+    input.beforeTurn?.()
+    const second = input.images.length === 2
+    if (second) firstWave = f.service.getTaskDetail(task.id).items.map((item) => item.state)
+    return f.result({ results: input.images.map(({ assetId }, i) => ({
+      ...evaluation, itemId: assetId, matchScore: i === 0 ? 1 : 0.8,
+      decision: second ? 'review' : 'accept',
+      flags: { ...evaluation.flags, watermark: !second && i === 0, advertisement: !second && i === 3 }
+    })) })
+  })
+  for (const name of ['one', 'two'])
+    f.service.submitExtensionGroup(name, { ...groupPayload(name, 3), taskId: task.id })
+  await f.service.idle(task.id)
+  expect(firstWave).toEqual(['rejected', 'imported', 'rejected', 'staged', 'evaluating', 'evaluating'])
+  const done = f.service.getTaskDetail(task.id)
+  expect(done.items.map((i) => i.state)).toEqual(['rejected', 'imported', 'rejected', 'rejected', 'review', 'rejected'])
+  expect(done.groups.map((g) => g.state)).toEqual(['imported', 'review'])
+})
+
+it('keeps at most one library hash match and does not accept rejected or missing evaluations', async (t) => {
+  const f = await huntFixture(t)
+  const first = f.service.submitExtensionGroup('existing', groupPayload('existing'))
+  await f.service.idle(first.taskId)
+  const task = await f.service.createAndStart({ mode: 'current_page', savePolicy: 'single_best' })
+  // All fixture images have the same hash as the previously saved image.
+  f.batch.mockImplementationOnce(async (input) => {
+    input.beforeTurn?.()
+    return f.result({ results: input.images.slice(0, 7).map(({ assetId }, i) => ({
+      ...evaluation, itemId: assetId, matchScore: i === 2 ? 1 : 0.7, decision: i < 4 ? 'accept' : 'reject'
+    })) })
+  })
+  for (const [name, n] of [['reuse', 4], ['none', 2], ['missing', 2]] as const)
+    f.service.submitExtensionGroup(name, { ...groupPayload(name, n), taskId: task.id })
+  await f.service.idle(task.id)
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail.items.map((i) => i.state)).toEqual([
+    'rejected', 'rejected', 'imported', 'rejected', 'rejected', 'rejected', 'rejected', 'review'
+  ])
+  expect(detail.items[2]!.assetId).toBe(f.service.getTaskDetail(first.taskId).items[0]!.assetId)
+  expect(f.assets.stats().total).toBe(1)
+})
+
+it('keeps a single-best policy snapshot across draft edits, reads and idempotent creates on the v17 schema', async (t) => {
+  const f = await huntFixture(t)
+  const options = { mode: 'current_page' as const, requestKey: 'policy-snapshot' }
+  const task = await f.service.createAndStart(options)
+  f.service.updateTaskConfig(task.id, { savePolicy: 'single_best' })
+  f.service.updateTaskConfig(task.id, { batchSize: 4 })
+  expect((await f.service.createAndStart(options)).savePolicy).toBe('single_best')
+  expect(f.service.listTasks()[0]).toMatchObject({ savePolicy: 'single_best', config: { savePolicy: 'single_best' } })
+  expect(f.service.updateTaskConfig(task.id, { savePolicy: 'stage_all' })).toMatchObject({
+    savePolicy: 'stage_all', config: { savePolicy: 'stage_all' }
+  })
+})
+
+it('preserves a first-only limit after planning and downloads just position zero from each post', async (t) => {
+  const f = await huntFixture(t)
+  const limits: number[] = []
+  f.provider.fetchGroupByUrl = async ({ pageUrl, provider, limit }) => {
+    limits.push(limit)
+    const post = groupPayload(new URL(pageUrl).pathname.slice(1), 6)
+    return { ...post, pageUrl, provider, items: post.items.reverse() }
+  }
+  const draft = await f.service.planPrompt({
+    prompt: '山', links: ['https://example.com/a', 'https://example.com/b'], perGroupLimit: 1
+  })
+  expect(draft).toMatchObject({ config: { perGroupLimit: 1 }, plan: { perGroupLimit: 1 }, savePolicy: 'keep_group' })
+  await f.service.createAndStart({ taskId: draft.id })
+  await f.service.idle(draft.id)
+  const result = f.service.getTaskDetail(draft.id)
+  expect(limits).toEqual([1, 1])
+  expect(result.items.map((i) => i.position)).toEqual([0, 0])
+  expect(f.requests).toHaveLength(2)
+  expect(f.batch.mock.calls[0]![0].images).toHaveLength(2)
+})
+
+it('settles only once on resume after a manual rescue has already filled the post', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({
+    mode: 'current_page', savePolicy: 'stage_all', batchSize: 1, concurrency: 1, turnCap: 1
+  })
+  f.service.submitExtensionGroup('manual-first', { ...groupPayload('manual-first', 2), taskId: task.id })
+  await f.service.idle(task.id)
+  const paused = f.service.getTaskDetail(task.id)
+  expect(paused).toMatchObject({ state: 'paused', items: [{ state: 'review' }, { state: 'staged' }] })
+  await f.service.rescueItems([paused.items[0]!.id])
+  f.service.updateTaskConfig(task.id, { savePolicy: 'single_best', turnCap: 2 })
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed', stats: { imported: 1, rejected: 1 },
+    items: [{ state: 'imported' }, { state: 'rejected', reason: expect.stringContaining('单张精选：本组已有入库素材') }]
+  })
+})
+
+it('resumes an unfinished single-best post without publishing early or evaluating a saved score again', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({
+    mode: 'current_page', savePolicy: 'single_best', batchSize: 1, concurrency: 1, turnCap: 1
+  })
+  f.service.submitExtensionGroup('resume-best', { ...groupPayload('resume-best', 2), taskId: task.id })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'paused', stats: { imported: 0 }, items: [{ state: 'staged', score: 0.95 }, { state: 'staged', score: null }]
+  })
+  f.service.updateTaskConfig(task.id, { turnCap: 2 })
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed', turnsUsed: 2, items: [{ state: 'imported' }, { state: 'rejected' }]
+  })
+  expect(f.requests).toHaveLength(2)
+})
+
+it('applies the first-only task limit to explicit extension submissions and returns the stored count', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page', savePolicy: 'single_best', perGroupLimit: 1 })
+  const group = groupPayload('first-extension', 3)
+  const payload = { ...group, items: group.items.reverse(), taskId: task.id }
+  const receipt = f.service.submitExtensionGroup('first-extension', payload)
+  await f.service.idle(task.id)
+  expect(receipt.itemCount).toBe(1)
+  expect(f.service.submitExtensionGroup('first-extension', payload)).toEqual(receipt)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    groups: [{ coverage: 'partial', expectedCount: 3 }],
+    items: [{ position: 0, state: 'imported' }]
+  })
+  expect(f.requests).toHaveLength(1)
+})
+
+it('leaves the full image quota to XHS and explains the OpenCLI Douyin-only limitation', async (t) => {
+  const f = await huntFixture(t)
+  const search = vi.spyOn(f.opencli, 'discoverByKeyword').mockImplementation(async ({ provider }) =>
+    ['a', 'b', 'c'].map((key) => ({ ...groupPayload(key), provider, mediaKind: 'image' as const }))
+  )
+  const input = { prompt: '写真', collector: 'opencli', targetGroups: 3, mediaFilter: 'image' } as const
+  const task = await f.service.createAndStart({ ...input, platforms: ['xiaohongshu', 'douyin'] })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id).groups.map((g) => g.provider)).toEqual(Array(3).fill('xiaohongshu'))
+  const second = await f.service.createAndStart({ ...input, platforms: ['douyin'] })
+  await f.service.idle(second.id)
+  expect(f.service.getTaskDetail(second.id).errorMessage).toBe(
+    'OpenCLI 的抖音关键词搜索目前仅支持视频；抓图文请同时勾选小红书，或将采集通道切换为 ego-browser'
+  )
+  expect(search.mock.calls.map(([arg]) => arg.provider)).toEqual(['xiaohongshu'])
+})
+
+it.for(['image', 'video'] as const)('excludes conflicting %s search hits before counting groups and fetching covers', async (filter, t) => {
+  const f = await huntFixture(t)
+  f.provider.discoverByKeyword = async ({ provider }) => [
+    { ...groupPayload('wrong'), provider, mediaKind: filter === 'image' ? 'video' : 'image', coverUrl: 'https://example.com/cover.jpg' },
+    { ...groupPayload('mixed'), provider, mediaKind: 'mixed' },
+    { ...groupPayload('unknown'), provider }
+  ]
+  const task = await f.service.createAndStart({ prompt: '山', platforms: ['douyin'], targetGroups: 2, mediaFilter: filter })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id).groups.map((g) => g.postKey)).toEqual(['mixed', 'unknown'])
+  expect(f.batch.mock.calls.some(([input]) => input.purpose === 'hunt-cover')).toBe(false)
+})
+
+it('rejects a video-only link without downloading it and filters mixed details before the group limit', async (t) => {
+  const f = await huntFixture(t)
+  const fetch = vi.spyOn(f.provider, 'fetchGroupByUrl').mockImplementation(async ({ pageUrl }) => {
+    const post = groupPayload('mixed', 2)
+    const video = { position: 0, mediaType: 'video' as const, mediaUrl: 'https://example.com/play.mp4' }
+    return { ...post, pageUrl, items: pageUrl.endsWith('/mixed') ? [video, post.items[1]!] : [video] }
+  })
+  const task = await f.service.createAndStart({
+    links: ['https://example.com/clip', 'https://example.com/mixed'], mediaFilter: 'image', perGroupLimit: 1
+  })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed',
+    groups: [{ state: 'rejected', errorMessage: '该作品仅含视频，已按仅图片过滤' }, { state: 'imported', coverage: 'partial' }],
+    items: [{ position: 1, mediaType: 'image' }]
+  })
+  expect(fetch.mock.calls.map(([arg]) => arg.mediaFilter)).toEqual(['image', 'image'])
+  expect(f.requests).toHaveLength(1)
+  expect(f.extractVideo).not.toHaveBeenCalled()
+})
+
+it.for([{ targetGroups: 1 }, { maxTotalItems: 1 }])('retains task-wide caps after truncating extension posts (%o)', async (cap, t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page', perGroupLimit: 1, ...cap })
+  const submit = (id: string) => f.service.submitExtensionGroup(id, {
+    ...groupPayload(id, 3), taskId: task.id, expectedCount: 7, coverage: 'partial'
+  })
+  expect(submit('allowed').itemCount).toBe(1)
+  await f.service.idle(task.id)
+  expect(() => submit('over-limit')).toThrow('组图超过当前任务上限')
+  expect(f.service.getTaskDetail(task.id).groups).toMatchObject([{ expectedCount: 7, coverage: 'partial' }])
+})
+
+it('also respects the target task media filter for extension batches before applying the first-only limit', async (t) => {
+  const f = await huntFixture(t)
+  const { id: taskId } = await f.service.createAndStart({ mode: 'current_page', perGroupLimit: 1, mediaFilter: 'image' })
+  const clip = { position: 0, mediaType: 'video' as const, mediaUrl: 'https://example.com/video.mp4' }
+  const mixed = groupPayload('extension-mixed', 2)
+  const receipt = f.service.submitExtensionGroup('mix', { ...mixed, taskId, items: [clip, mixed.items[1]!] })
+  await f.service.idle(taskId)
+  expect(receipt.itemCount).toBe(1)
+  const empty = f.service.submitExtensionGroup('clip', { ...groupPayload('extension-clip'), taskId, items: [clip] })
+  await f.service.idle(taskId)
+  expect(empty.itemCount).toBe(0)
+  expect(f.service.getTaskDetail(taskId)).toMatchObject({
+    state: 'completed',
+    groups: [{ coverage: 'partial', expectedCount: 2 }, { state: 'rejected', errorMessage: '该作品仅含视频，已按仅图片过滤' }],
+    items: [{ position: 1, mediaType: 'image' }]
+  })
+  expect(f.requests).toHaveLength(1)
+  expect(f.extractVideo).not.toHaveBeenCalled()
+})
+
+it('moves only the active group folder, applies it to later rescues and protects overrides from task assignment', async (t) => {
+  const f = await huntFixture(t)
+  const [a, b, c] = ['春', '夏', '秋'].map((name) => f.folders.create(name).id) as [string, string, string]
+  const task = await f.service.createAndStart({
+    mode: 'current_page', folderId: a, savePolicy: 'stage_all', dedupeAcrossTasks: false
+  })
+  const first = f.service.submitExtensionGroup('first', {
+    ...groupPayload('first'), taskId: task.id,
+    items: [...groupPayload('first').items, { position: 1, mediaType: 'video', mediaUrl: f.origin + '/clip.mp4' }]
+  })
+  await f.service.idle(task.id)
+  f.service.submitExtensionGroup('second', {
+    ...groupPayload('second'), taskId: task.id,
+    items: [{ position: 0, mediaType: 'video', mediaUrl: f.origin + '/clip.webm' }]
+  })
+  await f.service.idle(task.id)
+  const detail = () => f.service.getTaskDetail(task.id)
+  const assets = (folderId: string) => f.assets.list({ folderId }).items.map((item) => item.id).sort()
+  const groupItems = detail().items.filter((item) => item.groupId === first.groupId)
+  const other = detail().items.find((item) => item.groupId !== first.groupId)!
+  const asset = (id: string) => detail().items.find((item) => item.id === id)!.assetId!
+  await f.service.rescueItems([groupItems[0]!.id, other.id])
+  const firstId = asset(groupItems[0]!.id)
+  const otherId = asset(other.id)
+  expect(assets(a)).toEqual([firstId, otherId].sort())
+  expect(f.service.assignGroupFolder(first.groupId, { mode: 'folder', folderId: b })).toEqual([firstId])
+  expect(assets(a)).toEqual([otherId])
+  expect(assets(b)).toEqual([firstId])
+  expect(detail().checkpoint?.requests?.first).toBe(first.groupId)
+  await f.service.rescueItems([groupItems[1]!.id])
+  const moved = [firstId, asset(groupItems[1]!.id)].sort()
+  expect(assets(b)).toEqual(moved)
+  expect(f.service.assignTaskFolder(task.id, c)).toBe(1)
+  expect(assets(c)).toEqual([otherId])
+  expect(assets(b)).toEqual(moved)
+  expect(() => f.service.assignGroupFolder(first.groupId, { mode: 'folder', folderId: 'missing' })).toThrow('文件夹已不存在')
+  expect(detail().checkpoint?.groupFolders?.[first.groupId]).toBe(b)
+  f.service.assignGroupFolder(first.groupId, { mode: 'none' })
+  expect(assets(b)).toEqual([])
+  expect(detail().checkpoint?.groupFolders?.[first.groupId]).toBeNull()
+  expect(f.service.assignTaskFolder(task.id, c)).toBe(0)
+  f.service.assignGroupFolder(first.groupId, { mode: 'inherit' })
+  expect(detail().checkpoint?.groupFolders).not.toHaveProperty(first.groupId)
+  expect(assets(c)).toEqual([...moved, otherId].sort())
+  f.assets.softDelete([firstId])
+  expect(f.service.assignGroupFolder(first.groupId, { mode: 'none' })).toEqual([asset(groupItems[1]!.id)])
+})
+
+it('retains a shared asset in the old group folder until the last group moves away', async (t) => {
+  const f = await huntFixture(t)
+  const a = f.folders.create('春').id
+  const b = f.folders.create('秋').id
+  const task = await f.service.createAndStart({ mode: 'current_page', folderId: a })
+  for (const key of ['one', 'two']) {
+    f.service.submitExtensionGroup(key, { ...groupPayload(key), taskId: task.id })
+    await f.service.idle(task.id)
+  }
+  const { groups, activeAssetIds } = f.service.getTaskDetail(task.id)
+  expect(activeAssetIds).toHaveLength(1)
+  expect(f.service.assignGroupFolder(groups[0]!.id, { mode: 'folder', folderId: b })).toEqual(activeAssetIds)
+  expect(f.assets.list({ folderId: a }).total).toBe(1)
+  f.service.assignGroupFolder(groups[1]!.id, { mode: 'none' })
+  expect(f.assets.list({ folderId: a }).total).toBe(0)
+  expect(f.assets.list({ folderId: b }).total).toBe(1)
+})
+
+it('moves an automatic child with its group folder without cycles or lost memberships', async (t) => {
+  const f = await huntFixture(t)
+  const a = f.folders.create('春').id
+  const b = f.folders.create('秋').id
+  const task = await f.service.createAndStart({ mode: 'current_page', folderId: a, createGroupSubfolders: true })
+  const { groupId } = f.service.submitExtensionGroup('child', { ...groupPayload('child'), taskId: task.id })
+  await f.service.idle(task.id)
+  const detail = () => f.service.getTaskDetail(task.id)
+  const child = detail().groups[0]!.folderId!
+  const parent = () => f.db.prepare('SELECT parent_id FROM folders WHERE id=?').get(child)?.parent_id
+  expect(parent()).toBe(a)
+  f.service.assignGroupFolder(groupId, { mode: 'folder', folderId: b })
+  expect(parent()).toBe(b)
+  expect(detail().groups[0]!.folderId).toBe(child)
+  expect(f.assets.list({ folderId: child }).total).toBe(1)
+  expect(() => f.service.assignGroupFolder(groupId, { mode: 'folder', folderId: child })).toThrow()
+  expect(detail().checkpoint?.groupFolders?.[groupId]).toBe(b)
+  f.service.assignGroupFolder(groupId, { mode: 'none' })
+  expect(parent()).toBeNull()
+  expect(f.assets.list({ folderId: child }).total).toBe(1)
+})
+
+it('validates the group folder contract and never falls through to the task default after deletion', async (t) => {
+  expect(huntGroupFolderSchema.safeParse({ groupId: 'g', mode: 'folder' }).success).toBe(false)
+  expect(huntGroupFolderSchema.safeParse({ groupId: 'g', mode: 'inherit', extra: true }).success).toBe(false)
+  const f = await huntFixture(t)
+  const folderId = f.folders.create('默认').id
+  const removed = f.folders.create('临时').id
+  const task = await f.service.createAndStart({ mode: 'current_page', folderId, savePolicy: 'stage_all' })
+  const { groupId } = f.service.submitExtensionGroup('deleted', { ...groupPayload('deleted'), taskId: task.id })
+  await f.service.idle(task.id)
+  expect(f.service.assignGroupFolder(groupId, { mode: 'folder', folderId: removed })).toEqual([])
+  f.folders.remove(removed)
+  await f.service.approveGroup(groupId)
+  expect(f.service.getTaskDetail(task.id).stats.imported).toBe(1)
+  expect(f.assets.list({ folderId }).total).toBe(0)
+  expect(f.service.assignTaskFolder(task.id, folderId)).toBe(0)
+})
+
+it('locks group deletion during collection and preserves gallery folders when only removing a group', async (t) => {
+  const f = await huntFixture(t)
+  const folderId = f.folders.create('保留').id
+  const task = await f.service.createAndStart({ mode: 'current_page' })
+  const { groupId } = f.service.submitExtensionGroup('saved', { ...groupPayload('saved'), taskId: task.id })
+  await expect(f.service.deleteGroup(groupId, true)).rejects.toMatchObject({ code: 'HUNT_GROUP_LOCKED' })
+  await f.service.idle(task.id)
+  const [id] = f.service.assignGroupFolder(groupId, { mode: 'folder', folderId })
+  expect(id).toBeTruthy()
+  f.emit.mockClear()
+  expect(await f.service.deleteGroup(groupId)).toEqual({ taskId: task.id, trashedAssetIds: [] })
+  expect(f.assets.list({ folderId }).items.map((a) => a.id)).toEqual([id])
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail.groups).toEqual([])
+  expect(detail.items).toEqual([])
+  expect(detail.checkpoint?.requests).not.toHaveProperty('saved')
+  expect(detail.checkpoint?.groupFolders).not.toHaveProperty(groupId)
+  expect(f.emit.mock.calls).toEqual([[{ type: 'task', taskId: task.id }]])
+})
+
+it('deletes a rejected group with all cover and media files and excludes its original and URL keys after task deletion', async (t) => {
+  const f = await huntFixture(t)
+  const posts = ['old', 'next', 'fresh'].map((key) => ({
+    postKey: key, provider: 'xiaohongshu' as const, pageUrl: 'https://www.xiaohongshu.com/explore/' + key,
+    title: key, coverage: 'unknown' as const, coverUrl: f.origin + '/cover.png'
+  }))
+  vi.spyOn(f.provider, 'discoverByKeyword').mockResolvedValue(posts)
+  posts[0]!.postKey = 'alias'
+  const input = { prompt: '山', platforms: ['xiaohongshu' as const], targetGroups: 1, savePolicy: 'stage_all' as const }
+  const task = await f.service.createAndStart(input)
+  await f.service.idle(task.id)
+  const { groups, items } = f.service.getTaskDetail(task.id)
+  expect(items.map((i) => i.role)).toEqual(['cover', 'media'])
+  f.service.rejectItems(items.filter((i) => i.role === 'media').map((i) => i.id))
+  const paths = items.flatMap((i) => [i.cacheKey, i.previewCacheKey].map((key) => join(f.library.cache, 'hunt-staging', task.id, key!)))
+  for (const path of paths) expect((await stat(path)).isFile()).toBe(true)
+  await f.service.deleteGroup(groups[0]!.id)
+  for (const path of paths) await expect(stat(path)).rejects.toMatchObject({ code: 'ENOENT' })
+  const keys = ['xiaohongshu:alias', 'xiaohongshu:old']
+  expect(f.service.getTaskDetail(task.id).checkpoint?.excludedPostKeys).toEqual(keys)
+  const saved = f.db.prepare("SELECT value FROM settings WHERE key='hunt.excluded_posts'").get()
+  expect(JSON.parse(String(saved?.value))).toEqual(keys)
+  posts[0]!.postKey = 'changed-alias'
+  const more = f.service.continueMoreGroups(task.id)
+  await f.service.idle(more.id)
+  expect(f.service.getTaskDetail(more.id).groups.map((g) => g.postKey)).toEqual(['next'])
+  await f.service.deleteTask(task.id)
+  const later = await f.service.createAndStart(input)
+  await f.service.idle(later.id)
+  expect(f.service.getTaskDetail(later.id).groups.map((g) => g.postKey)).toEqual(['fresh'])
+})
+
+it('never rediscovers a deleted link when resuming with cross-task deduplication off', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({
+    prompt: '山', links: ['https://example.com/remove', 'https://example.com/keep'], turnCap: 1, dedupeAcrossTasks: false
+  })
+  await f.service.idle(task.id)
+  const before = f.service.getTaskDetail(task.id)
+  expect(before.state).toBe('paused')
+  await f.service.deleteGroup(before.groups[0]!.id)
+  f.service.updateTaskConfig(task.id, { turnCap: 5 })
+  await f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id).groups.map((g) => g.pageUrl)).toEqual(['https://example.com/keep'])
+})
+
+it('trashes only active assets exclusive to the deleted group across tasks, with atomic rollback', async (t) => {
+  const f = await huntFixture(t)
+  const shared = f.service.submitExtensionGroup('shared', groupPayload('shared'))
+  await f.service.idle(shared.taskId)
+  const task = await f.service.createAndStart({ mode: 'current_page' })
+  const { groupId } = f.service.submitExtensionGroup('mixed', {
+    ...groupPayload('mixed'), taskId: task.id, items: [
+      ...groupPayload('mixed').items,
+      { position: 1, mediaType: 'video', mediaUrl: f.origin + '/clip.mp4' },
+      { position: 2, mediaType: 'video', mediaUrl: f.origin + '/clip.webm' }
+    ]
+  })
+  await f.service.idle(task.id)
+  const [image, unique, old] = f.service.getTaskDetail(task.id).items.map((i) => i.assetId!)
+  expect(image).toBe(f.service.getTaskDetail(shared.taskId).items[0]!.assetId)
+  f.assets.softDelete([old!])
+  f.db.exec("CREATE TEMP TRIGGER fail_delete BEFORE DELETE ON hunt_groups BEGIN SELECT RAISE(ABORT, 'rollback'); END")
+  await expect(f.service.deleteGroup(groupId, true)).rejects.toThrow('rollback')
+  expect(f.assets.isTrashed(unique!)).toBe(false)
+  expect(f.service.getTaskDetail(task.id).checkpoint?.excludedPostKeys).toBeUndefined()
+  expect(f.db.prepare("SELECT value FROM settings WHERE key='hunt.excluded_posts'").get()).toBeUndefined()
+  f.db.exec('DROP TRIGGER fail_delete')
+  expect(await f.service.deleteGroup(groupId, true)).toEqual({ taskId: task.id, trashedAssetIds: [unique] })
+  expect(f.assets.isTrashed(unique!)).toBe(true)
+  expect(f.assets.isTrashed(image!)).toBe(false)
+})
+
+it('keeps the latest 2000 distinct exclusions and consults non-draft checkpoints after settings rotation', async (t) => {
+  const f = await huntFixture(t)
+  const { groupId, taskId } = f.service.submitExtensionGroup('rotate', {
+    ...groupPayload('rotate'), provider: 'xiaohongshu', pageUrl: 'https://www.xiaohongshu.com/explore/canonical'
+  })
+  await f.service.idle(taskId)
+  expect(huntDeleteGroupSchema.parse({ groupId })).toEqual({ groupId, trashAssets: false })
+  expect(huntDeleteGroupSchema.safeParse({ groupId, trashAssets: 'true' }).success).toBe(false)
+  expect(huntDeleteGroupSchema.safeParse({ groupId, extra: true }).success).toBe(false)
+  const old = Array.from({ length: 2000 }, (_, i) => 'web:' + i)
+  old[10] = 'xiaohongshu:rotate'
+  f.db.prepare("INSERT INTO settings(key,value,updated_at) VALUES('hunt.excluded_posts',?,datetime('now'))").run(JSON.stringify(old))
+  await f.service.deleteGroup(groupId)
+  const saved = f.db.prepare("SELECT value FROM settings WHERE key='hunt.excluded_posts'").get()
+  const keys = JSON.parse(String(saved?.value)) as string[]
+  expect(keys).toHaveLength(2000)
+  expect(new Set(keys).size).toBe(2000)
+  expect(keys[0]).toBe('web:1')
+  expect(keys.slice(-2)).toEqual(['xiaohongshu:rotate', 'xiaohongshu:canonical'])
+  f.db.prepare("UPDATE settings SET value='[]' WHERE key='hunt.excluded_posts'").run()
+  vi.spyOn(f.provider, 'discoverByKeyword').mockImplementation(async ({ provider }) =>
+    ['rotate', 'valid'].map((postKey) => ({
+      provider, postKey, title: postKey, coverage: 'unknown' as const,
+      pageUrl: 'https://www.xiaohongshu.com/explore/' + postKey
+    })))
+  const next = await f.service.createAndStart({ prompt: '山', platforms: ['xiaohongshu'], targetGroups: 1 })
+  await f.service.idle(next.id)
+  expect(f.service.getTaskDetail(next.id).groups.map((group) => group.postKey)).toEqual(['valid'])
 })

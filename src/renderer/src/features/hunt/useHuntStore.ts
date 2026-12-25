@@ -1,5 +1,5 @@
 import { create } from 'zustand'
-import type { HuntSummary, HuntDetail, HuntTask, HuntInput, HuntPatch, HuntCapabilities } from '@shared/types/domain'
+import type { HuntSummary, HuntDetail, HuntTask, HuntInput, HuntPatch, HuntDeleteGroupResult, HuntGroupFolderInput, HuntCapabilities } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 import { useDuplicateStore } from '../../stores/useDuplicateStore'
 
@@ -34,6 +34,8 @@ interface HuntState {
   setCreateDialog(open: boolean, draftId?: string): void
   review(id: string | null, queueIds?: string[]): void
   continueMoreGroups(id: string): Promise<HuntTask | null>
+  deleteGroup(groupId: string, trashAssets?: boolean): Promise<HuntDeleteGroupResult | null>
+  assignGroupFolder(groupId: string, input: HuntGroupFolderInput): Promise<string[] | null>
   assignTaskFolder(id: string, folderId: string): Promise<number | null>
   trashTaskAssets(id: string, assetIds: string[]): Promise<number | null>
   planPrompt(input: HuntInput): Promise<HuntTask | null>
@@ -150,7 +152,14 @@ export const useHuntStore = create<HuntState>((set, get) => {
       try {
         const activeDetail = await api().getTaskDetail(id)
         if (version !== detailVersion || get().activeTaskId !== id) return
-        set({ activeDetail, tab: taskTab(activeDetail) })
+        // A group can disappear in another window while its review sheet is open.
+        const { reviewItemId, queueIds } = get()
+        const present = new Set(activeDetail.items.map((item) => item.id))
+        const reviewing = reviewItemId && present.has(reviewItemId) ? reviewItemId : null
+        set({
+          activeDetail, tab: taskTab(activeDetail), reviewItemId: reviewing,
+          queueIds: reviewing ? queueIds.filter((itemId) => present.has(itemId)) : []
+        })
       } catch (error) {
         if (version === detailVersion) set({ error: message(error), activeDetail: null })
       }
@@ -186,6 +195,8 @@ export const useHuntStore = create<HuntState>((set, get) => {
         () => api().continueMoreGroups(id),
         (task) => task.id
       ),
+    deleteGroup: (groupId, trashAssets = false) => command(() => api().deleteGroup(groupId, trashAssets)),
+    assignGroupFolder: (groupId, input) => command(() => api().assignGroupFolder(groupId, input)),
     assignTaskFolder: (id, folderId) => command(() => api().assignTaskFolder(id, folderId)),
     trashTaskAssets: (id, assetIds) => command(() => api().trashTaskAssets(id, assetIds)),
     approveGroup: (id) => mutate(() => api().approveGroup(id)),

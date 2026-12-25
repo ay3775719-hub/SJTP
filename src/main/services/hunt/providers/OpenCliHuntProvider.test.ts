@@ -34,7 +34,7 @@ async function setup(t: TestContext, respond: (args: string[], signal?: AbortSig
   })
   const staging = new HuntStagingService(new HuntRepository(f.db), f.library, f.extractVideo)
   const provider = new OpenCliHuntProvider(staging, { run, validate })
-  return { f, provider, run, validate, root: join(staging.root, '_opencli') }
+  return { f, provider, run, validate, staging, root: join(staging.root, '_opencli') }
 }
 it('accepts only read-only argv shapes and keeps keywords in a single positional slot', () => {
   for (const command of [
@@ -288,10 +288,10 @@ it('forwards supported XHS filters and parses localized engagement on both platf
     mediaFilter: 'video' as const
   }
   expect(await provider.discoverByKeyword({ ...input, provider: 'xiaohongshu' })).toMatchObject([
-    { likes: 12000, publishedAt: '2026-12-20' }
+    { mediaKind: 'video', likes: 12000, publishedAt: '2026-12-20' }
   ])
   expect(run.mock.calls[1]![0].join(' ')).toContain('--sort most-liked --publish-time half-year --note-type video')
-  expect(await provider.discoverByKeyword({ ...input, provider: 'douyin' })).toMatchObject([{ likes: 800 }])
+  expect(await provider.discoverByKeyword({ ...input, provider: 'douyin' })).toMatchObject([{ mediaKind: 'video', likes: 800 }])
   expect(run.mock.calls[2]![0]).not.toContain('--sort')
 })
 
@@ -336,4 +336,111 @@ it('salvages an Instagram slide when the download command fails mid-carousel', a
   const result = await provider.fetchGroupByUrl({ ...ctx, pageUrl: ins, provider: 'instagram' })
   expect(result).toMatchObject({ coverage: 'partial', expectedCount: undefined, items: [{ position: 0 }] })
   expect(await readdir(root)).toEqual([])
+})
+
+it('never substitutes slide two for a corrupt first slide in first-only mode', async (t) => {
+  const { provider, root } = await setup(t, async (args) => {
+    const dir = join(args[args.indexOf('--path') + 1]!, 'Test')
+    await mkdir(dir)
+    await writeFile(join(dir, 'Test_01.jpg'), 'broken')
+    await sharp({ create: { width: 20, height: 20, channels: 3, background: 'red' } })
+      .jpeg().toFile(join(dir, 'Test_02.jpg'))
+    return ok(null)
+  })
+  await expect(provider.fetchGroupByUrl({ ...ctx, limit: 1, provider: 'instagram', pageUrl: ins })).rejects.toThrow()
+  expect(await readdir(root)).toEqual([])
+})
+
+it('never invokes the video-only search for images and identifies known post kinds', async (t) => {
+  const { provider, run } = await setup(t, async ([site]) =>
+    ok([{ url: site === 'douyin' ? dy.replace('/video/', '/note/') : xhs }])
+  )
+  const input = { ...ctx, keyword: '照片', mediaFilter: 'image' as const }
+  expect(await provider.discoverByKeyword({ ...input, provider: 'douyin' })).toEqual([])
+  expect(run).not.toHaveBeenCalled()
+  expect(await provider.discoverByKeyword({ ...input, provider: 'xiaohongshu' })).toMatchObject([{ mediaKind: 'image' }])
+  expect(await provider.discoverByKeyword({ ...input, provider: 'douyin', mediaFilter: 'all' })).toMatchObject([{ mediaKind: 'image' }])
+})
+
+it('selects only the requested Douyin media when both types are present', async (t) => {
+  const { provider, validate } = await setup(t, async () =>
+    ok([{ aweme_id: '1234', play_url: 'https://cdn.example.com/v.mp4', images: ['https://cdn.example.com/img.jpg'] }])
+  )
+  const detail = { ...ctx, provider: 'douyin' as const, pageUrl: dy }
+  expect(await provider.fetchGroupByUrl({ ...detail, mediaFilter: 'video' })).toMatchObject({
+    items: [{ mediaType: 'video' }], expectedCount: 1
+  })
+  expect(validate.mock.calls.map(([url]) => url.pathname)).not.toContain('/img.jpg')
+  validate.mockClear()
+  expect(await provider.fetchGroupByUrl({ ...detail, mediaFilter: 'image' })).toMatchObject({ items: [{ mediaType: 'image' }] })
+  expect(validate.mock.calls.map(([url]) => url.pathname)).not.toContain('/v.mp4')
+})
+
+it.for(['image', 'video'] as const)('reports a filtered Douyin link as rejected for %s without fetching media', async (filter, t) => {
+  const { provider, f, validate } = await setup(t, async () => ok([{
+    aweme_id: '1234', ...(filter === 'image' ? { play_url: 'https://cdn.example.com/v.mp4' } : { images: ['https://cdn.example.com/img.jpg'] })
+  }]))
+  const service = new HuntService({ ...f, providers: { opencli: provider, 'ego-browser': f.provider } })
+  t.onTestFinished(() => service.dispose())
+  const task = await service.createAndStart({ collector: 'opencli', links: [dy], mediaFilter: filter })
+  await service.idle(task.id)
+  expect(service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed', items: [],
+    groups: [{ state: 'rejected', errorMessage: filter === 'image' ? '该作品仅含视频，已按仅图片过滤' : '该作品仅含图片，已按仅视频过滤' }]
+  })
+  expect(validate.mock.calls.map(([url]) => url.href)).toEqual([dy])
+  expect(f.requests).toHaveLength(0)
+})
+
+it.for(['xiaohongshu', 'instagram'] as const)('skips %s videos before local staging and cleans the batch', async (platform, t) => {
+  let videoOnly = false
+  const { provider, staging, root } = await setup(t, async (args) => {
+    if (args[1] === 'note') return ok([])
+    const dir = join(args[args.indexOf(platform === 'instagram' ? '--path' : '--output') + 1]!, 'post')
+    await mkdir(dir)
+    await writeFile(join(dir, 'post_01.mp4'), Buffer.from('000000106674797069736f6d30303030', 'hex'))
+    if (videoOnly) return ok([{ index: 1, type: 'video', status: 'success' }])
+    await sharp({ create: { width: 64, height: 64, channels: 3, background: 'red' } }).jpeg().toFile(join(dir, 'post_02.jpg'))
+    return ok([{ index: 1, type: 'video', status: 'success' }, { index: 2, type: 'image', status: 'success' }])
+  })
+  const stage = vi.spyOn(staging, 'stageLocalFile')
+  const input = { ...ctx, provider: platform, pageUrl: platform === 'instagram' ? ins : xhs, mediaFilter: 'image' as const }
+  const result = await provider.fetchGroupByUrl(input)
+  expect(result).toMatchObject({
+    items: [{ position: 0, mediaType: 'image', mediaUrl: expect.stringContaining('#media-2') }],
+    staged: [expect.anything()], expectedCount: 2, coverage: 'partial'
+  })
+  expect(stage).toHaveBeenCalledTimes(1)
+  expect(await readdir(root)).toEqual([])
+  expect(await provider.fetchGroupByUrl({ ...input, limit: 1 })).toMatchObject({
+    items: [{ mediaType: 'image', mediaUrl: expect.stringContaining('#media-2') }]
+  })
+  videoOnly = true
+  await expect(provider.fetchGroupByUrl(input)).rejects.toThrow('该作品仅含视频，已按仅图片过滤')
+  expect(stage).toHaveBeenCalledTimes(2)
+  expect(await readdir(root)).toEqual([])
+})
+
+it('keeps local media paired by input index and deletes filtered and over-limit files after commit', async (t) => {
+  const { f, staging } = await setup(t, async () => ok(null))
+  f.provider.fetchGroupByUrl = async ({ taskId, signal }) => staging.withOpenCliDirectory(async (dir) => {
+    const items = [
+      { position: 2, mediaType: 'image' as const, mediaUrl: 'https://example.com/last.jpg' },
+      { position: 0, mediaType: 'video' as const, mediaUrl: 'https://example.com/movie.mp4' },
+      { position: 1, mediaType: 'image' as const, mediaUrl: 'https://example.com/pick.jpg' }
+    ]
+    const staged = []
+    for (const item of items) {
+      const path = join(dir, new URL(item.mediaUrl).pathname.slice(1))
+      if (item.mediaType === 'video') await writeFile(path, Buffer.from('000000106674797069736f6d30303030', 'hex'))
+      else await sharp({ create: { width: 100 + item.position, height: 80, channels: 3, background: 'blue' } }).jpeg().toFile(path)
+      staged.push(await staging.stageLocalFile(taskId, item, path, signal))
+    }
+    return { provider: 'instagram', postKey: 'Test', pageUrl: ins, title: '', items, staged, coverage: 'complete' }
+  })
+  const task = await f.service.createAndStart({ links: [ins], mediaFilter: 'image', perGroupLimit: 1, savePolicy: 'stage_all' })
+  await f.service.idle(task.id)
+  const { items } = f.service.getTaskDetail(task.id)
+  expect(items).toMatchObject([{ mediaUrl: 'https://example.com/pick.jpg', width: 101, state: 'review' }])
+  expect((await readdir(join(staging.root, task.id))).sort()).toEqual([items[0]!.cacheKey, items[0]!.previewCacheKey].sort())
 })

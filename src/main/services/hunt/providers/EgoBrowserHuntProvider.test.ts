@@ -186,3 +186,22 @@ it('parses visible Xiaohongshu likes and preserves an unknown count', () => {
   const { results } = huntPage({ action: 'discover', provider: 'xiaohongshu', limit: 2 })
   expect(results?.map((r) => r.likes)).toEqual([12000, undefined])
 })
+
+it.for(['image', 'all', 'video'] as const)('uses the correct Douyin search tab for %s', async (mediaFilter) => {
+  const provider = new EgoBrowserHuntProvider(true)
+  const run = vi.spyOn(provider as unknown as { run: (input: unknown, command: { url: string }) => Promise<unknown> }, 'run')
+    .mockResolvedValue({ result: [] })
+  await provider.discoverByKeyword({
+    provider: 'douyin', mediaFilter, keyword: '图 文', limit: 10, taskId: 'search', signal: new AbortController().signal
+  })
+  const url = new URL(run.mock.calls[0]![1].url)
+  expect(url.searchParams.get('type')).toBe(mediaFilter === 'video' ? 'video' : 'general')
+})
+
+it('counts only matching slides against the ego-browser detail limit', () => {
+  document.body.innerHTML = '<article><video src="https://cdn.example.com/v.mp4"></video><img src="https://cdn.example.com/p.jpg"></article>'
+  const input = { provider: 'instagram', action: 'detail', limit: 1, mediaFilter: 'image' as const }
+  expect(huntPage(input)).toMatchObject({ filtered: true, items: [{ mediaType: 'image', position: 0 }] })
+  document.body.querySelector('img')!.remove()
+  expect(huntPage(input)).toMatchObject({ filtered: true, items: [] })
+})

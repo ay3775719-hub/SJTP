@@ -289,7 +289,8 @@ app.whenReady().then(async () => {
       }
     } : undefined,
     emit: event => BrowserWindow.getAllWindows().forEach(window => window.webContents.send(IPC.hunt.event, event)),
-    onImported: id => emitLibraryChange('asset:created', [id])
+    onImported: id => emitLibraryChange('asset:created', [id]),
+    onExtensionCollected: info => sendDesktopAction({ type: 'web-batch-collected', ...info })
   })
   let agent!: MuseAgentService
   const agentRegistry = new MuseToolRegistry({

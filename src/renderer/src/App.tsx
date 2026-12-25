@@ -18,6 +18,7 @@ import { createAgentContextSync } from './features/agent/agentContextSync'
 import type { WebCollectorPairingRequest } from '@shared/types/domain'
 import { NoticeToast } from './components/NoticeToast'
 import { showNotice } from './stores/useNoticeStore'
+import { copyAssets } from './features/gallery/assetTransfer'
 import { registerClipboardPaste } from './features/gallery/registerClipboardPaste'
 import { useExportDialogStore } from './features/export/useExportDialogStore'
 
@@ -171,6 +172,11 @@ export function App(): React.JSX.Element {
     }
   }, [])
   useEffect(() => museApi.app.onDesktopAction((action) => {
+    if (action.type === 'web-batch-collected') {
+      if (action.importedCount > 0) showNotice(`已从 ${action.domain} 保存 ${action.importedCount} 项素材到 Muse`, 'success')
+      else showNotice('网页收集失败', 'error', action.errorMessage ?? '请刷新原网页后重试')
+      return
+    }
     const store = useAssetStore.getState()
     if (action.type === 'open-hunt-workbench') {
       useMuseAgentStore.getState().closePanel()
@@ -184,9 +190,7 @@ export function App(): React.JSX.Element {
       if (editing) document.execCommand('copy')
       else if (!huntActive()) {
         const ids = [...store.selectedIds]
-        if (ids.length) void museApi.desktop.copyAssets(ids)
-          .then((result) => showNotice(`已复制 ${result.count} 张图片`, 'success'))
-          .catch((error) => showNotice('复制失败', 'error', error instanceof Error ? error.message : '请重试'))
+        if (ids.length) void copyAssets(ids)
       }
     }
     if (action.type === 'import') void store.importFromDialog()
@@ -234,9 +238,7 @@ export function App(): React.JSX.Element {
         const ids = [...store.selectedIds]
         if (!ids.length) return
         event.preventDefault()
-        void museApi.desktop.copyAssets(ids)
-          .then((result) => showNotice(`已复制 ${result.count} 张图片`, 'success'))
-          .catch((error) => showNotice('复制失败', 'error', error instanceof Error ? error.message : '请重试'))
+        void copyAssets(ids)
         return
       }
       const duplicates = useDuplicateStore.getState()
@@ -245,7 +247,7 @@ export function App(): React.JSX.Element {
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'i') { event.preventDefault(); void store.importFromDialog(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'a' && !editing) { event.preventDefault(); store.selectAll(); return }
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === 'z' && !editing) { event.preventDefault(); void store.undo(); return }
-      if (editing) return
+      if (editing && !(event.key === 'Escape' && target instanceof HTMLInputElement && target.matches('.gallery-zoom-slider'))) return
       const plainKey = !event.ctrlKey && !event.metaKey && !event.altKey && !event.repeat
       const key = event.key.toLowerCase()
       if (plainKey && (key === 'g' || key === 'f' || /^[0-5]$/.test(key))) {
@@ -334,7 +336,7 @@ export function App(): React.JSX.Element {
       <SmartCollectionDeleteConfirmation />
       {settingsOpen && <Suspense fallback={null}><AISettingsDialog /></Suspense>}
       {setupOpen && <Suspense fallback={null}><VisualIndexSetupDialog /></Suspense>}
-      <div className="floating-status-stack">
+      <div className="floating-status-stack" style={{ left: sidebarWidth + 14 }}>
         <VisualIndexStatusBar />
         <AIQueueStatusBar />
       </div>

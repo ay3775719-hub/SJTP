@@ -7,6 +7,8 @@ import { huntGroupSchema, huntUrl } from '@shared/schemas/hunt'
 import { assertPublicHttpUrl } from '../../webCollector/WebImageDownloader'
 import {
   discoverySchema,
+  MediaFiltered,
+  type HuntDetailRequest,
   platformForUrl,
   postKeyForUrl,
   type HuntProvider,
@@ -33,6 +35,7 @@ type Command = {
   action: 'discover' | 'detail' | 'auth' | 'finish'
   provider?: string
   limit?: number
+  mediaFilter?: HuntDetailRequest['mediaFilter']
   url?: string
   name: string
 }
@@ -65,12 +68,13 @@ async function main() {
     if (data.paused) await task.handOff()
     return data
   }
-  const params={action:args.action,provider:args.provider,limit:args.limit}
+  const params={action:args.action,provider:args.provider,limit:args.limit,mediaFilter:args.mediaFilter}
   let result=await page.evaluate(inspect,params)
   if (result.paused || args.action==='auth') return check(result)
   const rows=new Map()
-  let stale=0
+  let stale=0, excluded=false
   for (let step=0;step<args.limit+3;step++) {
+    if (result.filtered) excluded=true
     const old=rows.size
     for (const row of result.items ?? result.results) {
       const key=row.mediaUrl ?? row.postKey
@@ -96,8 +100,9 @@ async function main() {
     if (result.paused) return check(result)
   }
   if (args.action==='discover') return [...rows.values()]
-  const {next,items,...meta}=result
-  const coverage=meta.expectedCount ? (rows.size>=meta.expectedCount?'complete':'partial') : next?'partial':'unknown'
+  if (!rows.size && excluded) return {filtered:true}
+  const {next,items,filtered,...meta}=result
+  const coverage=excluded?'partial':meta.expectedCount ? (rows.size>=meta.expectedCount?'complete':'partial') : next?'partial':'unknown'
   return {...meta,coverage,items:[...rows.values()].map((row,position)=>({...row,position}))}
 }
 emit(await main())`
@@ -178,7 +183,7 @@ export class EgoBrowserHuntProvider implements HuntProvider {
       provider === 'xiaohongshu'
         ? 'https://www.xiaohongshu.com/search_result?keyword=' + q
         : provider === 'douyin'
-          ? 'https://www.douyin.com/search/' + q + '?type=video'
+          ? 'https://www.douyin.com/search/' + q + (input.mediaFilter === 'video' ? '?type=video' : '?type=general')
           : 'https://www.instagram.com/explore/tags/' + encodeURIComponent(keyword.replace(/[#\s]/g, '')) + '/'
     if (provider === 'web') return []
     const { challenge, result } = await this.run(input, { action: 'discover', url, provider, limit })
@@ -190,10 +195,12 @@ export class EgoBrowserHuntProvider implements HuntProvider {
         .filter((row) => platformForUrl(row.pageUrl) === provider)
     )
   }
-  async fetchGroupByUrl(input: Parameters<HuntProvider['fetchGroupByUrl']>[0]) {
-    const { provider, pageUrl, limit } = input
-    const { challenge, result } = await this.run(input, { action: 'detail', url: pageUrl, provider, limit })
+  async fetchGroupByUrl(input: HuntDetailRequest) {
+    const { provider, pageUrl, limit, mediaFilter } = input
+    const { challenge, result } = await this.run(input, { action: 'detail', url: pageUrl, provider, limit, mediaFilter })
     if (challenge) return challenge
+    if (mediaFilter && mediaFilter !== 'all' && z.strictObject({ filtered: z.literal(true) }).safeParse(result).success)
+      throw new MediaFiltered(mediaFilter)
     return huntGroupSchema.parse({ ...(result as object), provider, pageUrl, postKey: postKeyForUrl(pageUrl) })
   }
   async checkAuthStatus(input: HuntContext) {

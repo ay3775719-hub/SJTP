@@ -14,6 +14,7 @@ export default function ExportDialog({ assetIds, onClose }: { assetIds: string[]
   const [running, setRunning] = useState(false)
   const [result, setResult] = useState<AssetExportResult | null>(null)
   const [error, setError] = useState('')
+  const title = assetIds.length === 1 ? '导出素材' : '批量导出'
   const showQuality = format === 'jpg' || format === 'webp'
 
   const chooseFolder = async (): Promise<void> => {
@@ -68,9 +69,9 @@ export default function ExportDialog({ assetIds, onClose }: { assetIds: string[]
   return <div className="export-dialog-backdrop" onClick={(event) => {
     if (!running && event.target === event.currentTarget) onClose()
   }}>
-    <section className="export-dialog" role="dialog" aria-modal="true" aria-label="批量导出" onKeyDown={onKeyDown}>
+    <section className="export-dialog" role="dialog" aria-modal="true" aria-label={title} onKeyDown={onKeyDown}>
       <header>
-        <div><h2>批量导出</h2><p>已选 {assetIds.length} 张图片</p></div>
+        <div><h2>{title}</h2><p>{assetIds.length === 1 ? '已选 1 项素材' : `已选 ${assetIds.length} 张图片`}</p></div>
         <button type="button" aria-label="关闭导出弹窗" disabled={running} onClick={onClose}><X size={17} /></button>
       </header>
       <form onSubmit={(event) => { event.preventDefault(); void startExport() }}>

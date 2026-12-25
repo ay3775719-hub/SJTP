@@ -1,5 +1,9 @@
 import type { HuntTask, HuntItem, HuntGroup } from '@shared/types/domain'
 
+export function isSilentExtensionTask(task: HuntTask): boolean {
+  return task.mode === 'current_page' && task.config.skipEvaluation === true && task.requestKey.startsWith('extension-')
+}
+
 type State = HuntTask['state']
 const allowed: Record<State, State[]> = {
   draft: ['planning', 'running', 'stopped', 'archived'],

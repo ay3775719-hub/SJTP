@@ -12,6 +12,7 @@ import type {
   HuntDetail,
   HuntEvent,
   HuntGroup,
+  HuntGroupFolderInput,
   HuntInput,
   HuntItem,
   HuntPatch,
@@ -20,8 +21,9 @@ import type {
   HuntSubmission,
   HuntTask
 } from '@shared/types/domain'
-import { defaultPlan, huntConfigPatch, huntGroupSchema, huntPlanSchema, huntStartSchema } from '@shared/schemas/hunt'
+import { defaultPlan, huntConfigPatch, huntGroupFolderSchema, huntGroupSchema, huntPlanSchema, huntStartSchema } from '@shared/schemas/hunt'
 import { MuseError } from '../../errors'
+import { FolderRepository } from '../../database/repositories/FolderRepository'
 import { HuntRepository } from '../../database/repositories/HuntRepository'
 import type { AssetRepository } from '../../database/repositories/AssetRepository'
 import { runTransaction } from '../../database/transaction'
@@ -31,15 +33,17 @@ import type { VideoMetadataExtractor } from '../assets/videoMetadata'
 import { HuntIntentPlanner, type HuntTurn } from './HuntIntentPlanner'
 import { HuntImageEvaluator } from './HuntImageEvaluator'
 import { HuntCoverClassifier } from './HuntCoverClassifier'
-import { directImport, HuntImportService, policyDecision, taskAttribution } from './HuntImportService'
+import { directImport, effectiveGroupFolderId, HuntImportService, policyDecision, singleBest, taskAttribution } from './HuntImportService'
 import { HuntStagingService, AuthRequired, localRejection, type DownloadOptions } from './HuntStagingService'
-import { assertTransition, groupState, HuntPause } from './HuntStateMachine'
+import { assertTransition, groupState, HuntPause, isSilentExtensionTask } from './HuntStateMachine'
 import { HuntScheduler, inBatches } from './HuntScheduler'
 import { EgoBrowserHuntProvider } from './providers/EgoBrowserHuntProvider'
 import {
   discoverySchema,
+  MediaFiltered,
   platformForUrl,
   postKeyForUrl,
+  postKeysFor,
   type Challenge,
   type StagedMedia,
   type HuntProvider
@@ -59,6 +63,7 @@ interface Dependencies extends DownloadOptions {
   codex: HuntCodex
   emit?: (event: HuntEvent) => void
   onImported?: (id: string) => void
+  onExtensionCollected?: (info: { domain: string; importedCount: number; errorMessage?: string }) => void
 }
 
 const message = (error: unknown) => (error instanceof Error ? error.message : '找图操作失败')
@@ -117,8 +122,12 @@ export class HuntService {
     this.classifier = new HuntCoverClassifier()
   }
 
+  private emit(event: HuntEvent, task?: HuntTask) {
+    if (!this.deps.emit || isSilentExtensionTask(task ?? this.repo.getTask(event.taskId))) return
+    this.deps.emit(event)
+  }
   private emitItem(item: HuntItem) {
-    this.deps.emit?.({ type: 'item', taskId: item.taskId, groupId: item.groupId, itemId: item.id })
+    this.emit({ type: 'item', taskId: item.taskId, groupId: item.groupId, itemId: item.id })
   }
   private item(item: HuntItem, patch: Partial<HuntItem>) {
     this.repo.updateItem(item.id, patch)
@@ -126,24 +135,42 @@ export class HuntService {
   }
   private group(group: HuntGroup, patch: Partial<HuntGroup>) {
     this.repo.updateGroup(group.id, patch)
-    this.deps.emit?.({ type: 'group', taskId: group.taskId, groupId: group.id })
+    this.emit({ type: 'group', taskId: group.taskId, groupId: group.id })
   }
   private refreshGroup(id: string) {
     const items = this.repo.groupItems(id).filter(mediaOnly)
     if (items.length) this.group(this.repo.getGroup(id), { state: groupState(items) })
   }
+  private reportExtensionCollection(task: HuntTask) {
+    if (!this.deps.onExtensionCollected || !isSilentExtensionTask(task)) return
+    const group = this.repo.listGroups(task.id)[0]
+    const domain = (group && URL.canParse(group.pageUrl) && new URL(group.pageUrl).hostname) || '网页'
+    const items = this.repo.listItems(task.id).filter(mediaOnly)
+    const importedCount = items.filter((item) => item.state === 'imported').length
+    if (importedCount) {
+      this.deps.onExtensionCollected({ domain, importedCount })
+      return
+    }
+    const errorMessage = task.pauseReason === 'auth_or_captcha'
+      ? '源站拒绝直接下载该媒体（可能受防盗链限制或链接已过期），请刷新原网页后重试'
+      : items.find((item) => item.errorMessage)?.errorMessage || task.errorMessage || group?.errorMessage || '请刷新原网页后重试'
+    this.deps.onExtensionCollected({ domain, importedCount, errorMessage })
+  }
   private transition(id: string, state: HuntTask['state'], patch: Partial<HuntTask> = {}) {
     assertTransition(this.repo.getTask(id).state, state)
     this.repo.updateTask(id, { state, pauseReason: null, errorMessage: null, ...patch })
-    this.deps.emit?.({ type: 'task', taskId: id })
-    return this.repo.getTask(id)
+    const task = this.repo.getTask(id)
+    this.emit({ type: 'task', taskId: id }, task)
+    if (state === 'completed' || state === 'failed' || (state === 'paused' && task.pauseReason !== 'user'))
+      this.reportExtensionCollection(task)
+    return task
   }
   private checkpoint(id: string, data: HuntTask['checkpoint']) {
     this.repo.updateTask(id, { checkpoint: { ...this.repo.getTask(id).checkpoint, ...data } })
   }
 
   listTasks() {
-    return this.repo.listTasks().map((t) => ({ ...t, stats: this.repo.stats(t.id) }))
+    return this.repo.listTasks().filter((t) => !isSilentExtensionTask(t)).map((t) => ({ ...t, stats: this.repo.stats(t.id) }))
   }
   getTaskDetail(id: string): HuntDetail {
     return {
@@ -236,15 +263,83 @@ export class HuntService {
       return null
     return this.staging.path(item)
   }
+  async deleteGroup(groupId: string, trashAssets = false) {
+    const { task, items, trashedAssetIds } = runTransaction(this.deps.db, () => {
+      const group = this.repo.getGroup(groupId)
+      const task = this.repo.getTask(group.taskId)
+      if (task.state === 'planning' || task.state === 'running')
+        throw new MuseError('HUNT_GROUP_LOCKED', '请先暂停任务再删除分组')
+
+      const items = this.repo.groupItems(groupId)
+      const trashedAssetIds = trashAssets ? this.repo.exclusiveGroupAssetIds(groupId) : []
+      if (trashedAssetIds.length) this.deps.assets.softDeleteInTransaction(trashedAssetIds)
+
+      const keys = postKeysFor(group)
+      this.repo.rememberExcludedPosts(keys)
+      const groupFolders = { ...task.checkpoint?.groupFolders }
+      delete groupFolders[groupId]
+      const requests = Object.entries(task.checkpoint?.requests ?? {}).filter(([, id]) => id !== groupId)
+      this.checkpoint(task.id, {
+        groupFolders,
+        requests: Object.fromEntries(requests),
+        excludedPostKeys: [...new Set([...(task.checkpoint?.excludedPostKeys ?? []), ...keys])]
+      })
+      this.repo.deleteGroup(groupId)
+      return { task, items, trashedAssetIds }
+    })
+    // The only remaining references to the staged files are in this committed snapshot.
+    await Promise.all(items.map((item) => this.staging.remove(item)))
+    this.emit({ type: 'task', taskId: task.id }, task)
+    return { taskId: task.id, trashedAssetIds }
+  }
+
+  assignGroupFolder(groupId: string, input: HuntGroupFolderInput) {
+    const { mode, folderId } = huntGroupFolderSchema.parse({ ...input, groupId })
+    const { db, assets } = this.deps
+    const result = runTransaction(db, () => {
+      const group = this.repo.getGroup(groupId)
+      const task = this.repo.getTask(group.taskId)
+      const previous = effectiveGroupFolderId(task, groupId, db)
+      const groupFolders = { ...task.checkpoint?.groupFolders }
+      if (mode === 'folder') {
+        if (!folderId || !db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId)) throw Error('文件夹已不存在')
+        groupFolders[groupId] = folderId
+      } else if (mode === 'none') groupFolders[groupId] = null
+      else delete groupFolders[groupId]
+      this.checkpoint(task.id, { groupFolders })
+      const next = effectiveGroupFolderId(this.repo.getTask(task.id), groupId, db)
+      const rows = this.repo.activeGroupAssets(task.id)
+      const assetIds = rows.filter((r) => r.groupId === groupId).map((r) => r.assetId)
+      if (previous && previous !== next) {
+        // An asset can have multiple source posts but just one link to a given folder.
+        const siblings = new Set(this.repo.listGroups(task.id)
+          .filter((g) => g.id !== groupId && effectiveGroupFolderId(task, g.id, db) === previous)
+          .map((g) => g.id))
+        const retained = new Set(rows.filter((r) => siblings.has(r.groupId)).map((r) => r.assetId))
+        assets.detachFromFolderInTransaction(assetIds.filter((id) => !retained.has(id)), previous)
+      }
+      if (next) assets.attachToFolderInTransaction(assetIds, next)
+      if (task.createGroupSubfolders && group.folderId) {
+        new FolderRepository(db).moveInTransaction(group.folderId, next)
+      }
+      return { assetIds, taskId: task.id }
+    })
+    this.emit({ type: 'task', taskId: result.taskId })
+    return result.assetIds
+  }
+
   assignTaskFolder(id: string, folderId: string) {
     const count = runTransaction(this.deps.db, () => {
       const task = this.repo.getTask(id)
       if (!this.deps.db.prepare('SELECT 1 FROM folders WHERE id=?').get(folderId)) throw Error('文件夹已不存在')
-      const changed = this.deps.assets.attachToFolderInTransaction(this.repo.activeAssetIds(id), folderId)
+      const inheritedIds = this.repo.activeGroupAssets(id)
+        .filter(({ groupId }) => task.checkpoint?.groupFolders?.[groupId] === undefined)
+        .map(({ assetId }) => assetId)
+      const changed = this.deps.assets.attachToFolderInTransaction([...new Set(inheritedIds)], folderId)
       this.repo.updateTask(id, { folderId, config: { ...task.config, folderId } })
       return changed
     })
-    this.deps.emit?.({ type: 'task', taskId: id })
+    this.emit({ type: 'task', taskId: id })
     return count
   }
   trashTaskAssets(id: string, expectedIds: string[]) {
@@ -253,7 +348,7 @@ export class HuntService {
     if (ids.length !== expected.size || ids.some((assetId) => !expected.has(assetId)))
       throw Error('任务素材已变化，请刷新后重新确认')
     if (ids.length) this.deps.assets.softDelete(ids)
-    this.deps.emit?.({ type: 'task', taskId: id })
+    this.emit({ type: 'task', taskId: id })
     return ids.length
   }
   continueMoreGroups(id: string) {
@@ -385,11 +480,12 @@ export class HuntService {
     return this.transition(id, 'archived')
   }
   async deleteTask(id: string) {
-    const provider = this.providerFor(this.repo.getTask(id))
+    const task = this.repo.getTask(id)
+    const provider = this.providerFor(task)
     const items = this.repo.listItems(id)
     this.scheduler.cancel(id)
     this.repo.deleteTask(id)
-    this.deps.emit?.({ type: 'deleted', taskId: id })
+    this.emit({ type: 'deleted', taskId: id }, task)
     await Promise.all(items.map((item) => this.staging.remove(item)))
     await provider.dispose(id).catch(() => undefined)
   }
@@ -431,7 +527,7 @@ export class HuntService {
         plan: task.plan && applyPlan(task.plan, patch)
       })
     })
-    this.deps.emit?.({ type: 'task', taskId: id })
+    this.emit({ type: 'task', taskId: id })
     return this.repo.getTask(id)
   }
 
@@ -464,14 +560,25 @@ export class HuntService {
           added: false
         }
       if (!['draft', 'running', 'completed'].includes(task.state)) throw Error('任务无法接收新组')
+      const items = input.items
+        .filter((item) => task.mediaFilter === 'all' || item.mediaType === task.mediaFilter)
+        .sort((a, b) => a.position - b.position)
+        .slice(0, task.config.perGroupLimit)
+      const truncated = items.length < input.items.length
       if (
         groups.length >= task.config.targetGroups ||
-        input.items.length > task.config.perGroupLimit ||
-        this.repo.listItems(task.id).filter(mediaOnly).length + input.items.length > task.config.maxTotalItems
+        this.repo.listItems(task.id).filter(mediaOnly).length + items.length > task.config.maxTotalItems
       )
         throw Error('组图超过当前任务上限')
-      const group = this.repo.createGroup(task.id, { ...input, mediaKind: kind(input.items) })
-      for (const item of input.items) this.repo.createItem(task.id, group.id, item)
+      const group = this.repo.createGroup(task.id, {
+        ...input,
+        mediaKind: kind(items.length ? items : input.items),
+        coverage: truncated ? 'partial' : input.coverage,
+        expectedCount: input.expectedCount ?? (truncated ? input.items.length : undefined)
+      })
+      if (!items.length && task.mediaFilter !== 'all')
+        this.repo.updateGroup(group.id, { state: 'rejected', errorMessage: new MediaFiltered(task.mediaFilter).message })
+      for (const item of items) this.repo.createItem(task.id, group.id, item)
       if (!task.plan) this.savePlan(task, defaultPlan(''))
       this.checkpoint(task.id, { requests: { ...task.checkpoint?.requests, [requestId]: group.id } })
       this.repo.updateTask(task.id, {
@@ -479,12 +586,12 @@ export class HuntService {
         mode: task.state === 'draft' ? 'current_page' : task.mode,
         config: { ...task.config, autoRun: true }
       })
-      return { accepted: true as const, taskId: task.id, groupId: group.id, itemCount: input.items.length, added: true }
+      return { accepted: true as const, taskId: task.id, groupId: group.id, itemCount: items.length, added: true }
     })
     const { added, ...result } = receipt
     if (added) {
-      this.deps.emit?.({ type: 'group', taskId: result.taskId, groupId: result.groupId })
-      this.deps.emit?.({ type: 'task', taskId: result.taskId })
+      this.emit({ type: 'group', taskId: result.taskId, groupId: result.groupId })
+      this.emit({ type: 'task', taskId: result.taskId })
       this.scheduler.enqueue(result.taskId)
     }
     return result
@@ -566,7 +673,7 @@ export class HuntService {
         signal.throwIfAborted()
         if (!this.repo.reserveTurn(id)) throw new HuntPause('turn_cap')
         const { turnsUsed, turnCap } = this.repo.getTask(id)
-        this.deps.emit?.({ type: 'budget', taskId: id, turnsUsed, turnCap })
+        this.emit({ type: 'budget', taskId: id, turnsUsed, turnCap })
       }
     }
   }
@@ -648,11 +755,13 @@ export class HuntService {
   private async discover(task: HuntTask, signal: AbortSignal) {
     const id = task.id
     if (task.mode === 'current_page') return
+    const excluded = new Set(task.checkpoint?.excludedPostKeys ?? [])
     const known = new Set(this.repo.listGroups(id).map((g) => g.provider + ':' + g.postKey))
     const add = (raw: unknown) => {
       const post = discoverySchema.parse(raw),
         key = post.provider + ':' + post.postKey
       if (known.has(key) || known.size >= this.repo.getTask(id).config.targetGroups) return
+      if (excluded.size && [...postKeysFor(post)].some((value) => excluded.has(value))) return
       const group = runTransaction(this.deps.db, () => {
         const group = this.repo.createGroup(id, post)
         if (post.coverUrl)
@@ -660,7 +769,7 @@ export class HuntService {
         return group
       })
       known.add(key)
-      this.deps.emit?.({ type: 'group', taskId: id, groupId: group.id })
+      this.emit({ type: 'group', taskId: id, groupId: group.id })
     }
     if (task.mode === 'links') {
       for (const pageUrl of task.config.links)
@@ -669,7 +778,11 @@ export class HuntService {
     }
     const plan = task.plan!
     const history = task.config.dedupeAcrossTasks === false ? new Set<string>() : this.repo.listKnownPostKeys(id)
+    for (const key of excluded) history.add(key)
     const platforms = [...new Set(task.platforms)]
+    const skipDouyin = task.config.collector === 'opencli' && task.mediaFilter === 'image'
+    if (!known.size && skipDouyin && platforms.length === 1 && platforms[0] === 'douyin')
+      throw Error('OpenCLI 的抖音关键词搜索目前仅支持视频；抓图文请同时勾选小红书，或将采集通道切换为 ego-browser')
     const historySize = new Map<string, number>()
     for (const key of history) {
       const provider = key.slice(0, key.indexOf(':'))
@@ -685,6 +798,10 @@ export class HuntService {
       const keyword = plan.searchKeywords[Math.floor(index / platforms.length)]!
       const queues = []
       for (const provider of platforms.slice(index % platforms.length)) {
+        if (skipDouyin && provider === 'douyin') {
+          index++
+          continue
+        }
         const result = await this.providerFor(task).discoverByKeyword({
           taskId: id,
           signal,
@@ -702,11 +819,13 @@ export class HuntService {
         const rows = result.filter((post) => {
           const key = provider + ':' + post.postKey
           if (post.provider !== provider || known.has(key)) return false
-          if (history.has(key)) {
+          if ([...postKeysFor(post)].some((value) => history.has(value))) {
             skipped++
             return false
           }
           if (
+            (task.mediaFilter === 'image' && post.mediaKind === 'video') ||
+            (task.mediaFilter === 'video' && post.mediaKind === 'image') ||
             (post.likes !== undefined && post.likes < plan.minLikes) ||
             (cutoff && post.publishedAt && Date.parse(post.publishedAt) < cutoff)
           ) {
@@ -730,8 +849,9 @@ export class HuntService {
       }
       if (known.size) this.checkpoint(id, { discoveryIndex: index })
     }
+    if (!known.size && excluded.size) return
     if (!known.size && skipped) throw Error('本次符合条件的作品此前均已采集过，可关闭“跳过历史重复”或更换关键词')
-    if (!known.size && filtered) throw Error('未发现满足点赞和发布时间条件的新作品，请放宽筛选或更换关键词')
+    if (!known.size && filtered) throw Error('未发现满足媒体类型、点赞和发布时间条件的新作品，请放宽筛选或更换关键词')
     if (!known.size) throw Error('未发现可用作品，请检查登录状态、关键词或作品链接')
   }
 
@@ -745,7 +865,10 @@ export class HuntService {
 
   private saveStaged(item: HuntItem, data: StagedMedia, task: HuntTask, signal: AbortSignal) {
     this.repo.updateItem(item.id, { ...stagedFields(item, data, task), attempts: Math.max(1, item.attempts) })
-    return mediaOnly(item) && task.config.dedupeAcrossTasks !== false && this.imports.reuseInTransaction(item.id, signal)
+    // For single_best the winner still reuses an active hash in importItem.
+    // Eagerly attaching here would select by download order, before scoring.
+    if (mediaOnly(item) && task.savePolicy !== 'single_best' && task.config.dedupeAcrossTasks !== false)
+      this.imports.reuseInTransaction(item.id, signal)
   }
   private stagedEvent(item: HuntItem) {
     this.emitItem(item)
@@ -758,6 +881,12 @@ export class HuntService {
       signal,
       async (batch) => {
         const item = batch[0]!
+        // A task resumed from an older build may already have incompatible pending items.
+        const filter = this.repo.getTask(id).mediaFilter
+        if (mediaOnly(item) && filter !== 'all' && filter !== item.mediaType) {
+          this.item(item, { state: 'rejected', decision: 'reject', reason: '媒体类型不符合任务要求' })
+          return
+        }
         this.item(item, { state: 'downloading', attempts: item.attempts + 1 })
         try {
           const data = await this.staging.stage(item, signal)
@@ -828,12 +957,13 @@ export class HuntService {
       const limit = Math.min(remaining, task.config.perGroupLimit)
       this.group(group, { state: 'fetching' })
       let staged: StagedMedia[] = []
-      let published = 0
+      const published = new Set<StagedMedia>()
       try {
         const result = await this.providerFor(task).fetchGroupByUrl({
           taskId: id,
           provider: group.provider,
           pageUrl: group.pageUrl,
+          mediaFilter: task.mediaFilter,
           limit,
           spaceName: task.checkpoint?.spaceName,
           signal
@@ -856,14 +986,20 @@ export class HuntService {
           this.group(group, { state: 'rejected', errorMessage: '已达总条目上限' })
           continue
         }
-        const items = post.items.sort((a, b) => a.position - b.position).slice(0, allowed)
+        // Bind local files to their original entries before filtering, sorting or applying limits.
+        const selected = post.items
+          .map((media, index) => ({ media, data: local?.[index] }))
+          .filter(({ media }) => task.mediaFilter === 'all' || media.mediaType === task.mediaFilter)
+          .sort((a, b) => a.media.position - b.media.position)
+          .slice(0, allowed)
+        if (!selected.length && task.mediaFilter !== 'all') throw new MediaFiltered(task.mediaFilter)
+        const items = selected.map(({ media }) => media)
         runTransaction(this.deps.db, () => {
           const current = this.repo.getTask(id)
           let bytes = 0
-          for (const media of items) {
+          for (const { media, data } of selected) {
             const item = this.repo.createItem(id, group.id, media)
-            if (local) {
-              const data = local[media.position]!
+            if (data) {
               bytes += data.bytes
               this.saveStaged(item, data, current, signal)
             }
@@ -880,16 +1016,27 @@ export class HuntService {
             errorMessage: null
           })
         })
-        published = items.length
-        this.deps.emit?.({ type: 'group', taskId: id, groupId: group.id })
+        // Only retain files after the transaction has committed successfully.
+        for (const { data } of selected) if (data) published.add(data)
+        this.emit({ type: 'group', taskId: id, groupId: group.id })
         if (local) for (const item of this.repo.groupItems(group.id).filter(mediaOnly)) this.stagedEvent(item)
       } catch (error) {
         signal.throwIfAborted()
         if (error instanceof HuntPause || error instanceof AuthRequired) throw error
+        if (error instanceof MediaFiltered) {
+          this.group(group, {
+            state: 'rejected',
+            mediaKind: error.filter === 'image' ? 'video' : 'image',
+            errorMessage: error.message
+          })
+          continue
+        }
         this.group(group, { state: 'failed', errorMessage: message(error) })
         if (task.config.collector === 'opencli' && this.repo.listGroups(id).every((g) => g.state === 'failed')) throw error
       } finally {
-        await Promise.all(staged.slice(published).map((data) => this.staging.remove({ taskId: id, ...data })))
+        await Promise.all(
+          staged.filter((data) => !published.has(data)).map((data) => this.staging.remove({ taskId: id, ...data }))
+        )
       }
     }
   }
@@ -897,8 +1044,11 @@ export class HuntService {
   private async processMedia(id: string, signal: AbortSignal) {
     await this.stageItems(id, this.repo.listItems(id).filter(mediaOnly), signal)
     signal.throwIfAborted()
-    if (directImport(this.repo.getTask(id))) {
-      await this.publishEvaluated(id, signal)
+    const task = this.repo.getTask(id)
+    // A resumed group's last pending download may have just failed a local filter.
+    // It can now be ready even if there is nothing left for an AI batch.
+    if (task.savePolicy === 'single_best' || directImport(task)) await this.publishEvaluated(id, signal)
+    if (directImport(task)) {
       for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
       return
     }
@@ -944,6 +1094,53 @@ export class HuntService {
     for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
   }
 
+  private async publishSingleBest(task: HuntTask, groupId: string, signal: AbortSignal) {
+    const media = this.repo.groupItems(groupId).filter(mediaOnly)
+    if (media.some((item) =>
+      ['pending', 'downloading', 'evaluating'].includes(item.state) || (item.state === 'staged' && !item.decision)
+    )) return
+
+    const staged = media.filter((item) => item.state === 'staged')
+    if (!staged.length) return
+    const existing = media.some((item) => item.state === 'imported')
+    const winner = existing ? undefined : singleBest(task, staged)
+    let note = existing ? '单张精选：本组已有入库素材' : '单张精选：本组无符合条件的素材'
+    let review = false
+    if (winner) {
+      if (winner.decision === 'accept' && winner.analysis) {
+        try {
+          await this.imports.importItem(winner, signal)
+        } catch (error) {
+          signal.throwIfAborted()
+          if (!this.repo.groupItems(groupId).some((item) => mediaOnly(item) && item.state === 'imported')) {
+            this.item(winner, { state: 'failed', errorMessage: message(error) })
+          }
+        }
+        signal.throwIfAborted()
+      } else {
+        review = true
+      }
+      const state = this.repo.getItem(winner.id).state
+      if (review || state === 'review') note = '单张精选：本组第 #' + (winner.position + 1) + ' 项待审核'
+      else if (state === 'imported') note = '单张精选：本组已保留第 #' + (winner.position + 1) + ' 项'
+      else if (state === 'failed') note = '单张精选：本组最佳项入库失败'
+      else note = '单张精选：本组已有入库素材'
+    }
+
+    // Publish the review choice and all runners-up together. An interrupted
+    // import can safely resume here because the imported winner is durable.
+    const remaining = this.repo.groupItems(groupId).filter((item) => mediaOnly(item) && item.state === 'staged')
+    runTransaction(this.deps.db, () => {
+      for (const item of remaining) {
+        this.repo.updateItem(item.id, review && item.id === winner?.id
+          ? { state: 'review' }
+          : { state: 'rejected', reason: [item.reason, note].filter(Boolean).join(' · ') })
+      }
+    })
+    for (const item of remaining) this.emitItem(item)
+    this.refreshGroup(groupId)
+  }
+
   private async publishEvaluated(id: string, signal: AbortSignal, itemIds?: string[]) {
     const previous = this.publications.get(id) ?? Promise.resolve()
     const current = previous
@@ -951,10 +1148,16 @@ export class HuntService {
       .then(async () => {
         signal.throwIfAborted()
         const items = itemIds ? itemIds.map((itemId) => this.repo.getItem(itemId)) : this.repo.listItems(id)
+        const checkedGroups = new Set<string>()
         for (const item of items) {
           signal.throwIfAborted()
-          if (!mediaOnly(item) || item.state !== 'staged') continue
+          if (!mediaOnly(item) || item.state !== 'staged' || checkedGroups.has(item.groupId)) continue
           const task = this.repo.getTask(id)
+          if (task.savePolicy === 'single_best') {
+            checkedGroups.add(item.groupId)
+            await this.publishSingleBest(task, item.groupId, signal)
+            continue
+          }
           const direct = directImport(task)
           if (!direct && !item.decision) continue
           const decision = direct ? 'accept' : policyDecision(task, this.repo.getGroup(item.groupId), item)

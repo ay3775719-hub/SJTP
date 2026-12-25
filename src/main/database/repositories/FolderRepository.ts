@@ -38,6 +38,24 @@ export class FolderRepository {
     return { id, name, parentId, createdAt: now, assetCount: 0 }
   }
 
+  // Keep the generated folder and its memberships intact when its destination changes.
+  moveInTransaction(id: string, parentId: string | null): void {
+    const folder = this.db.prepare('SELECT name, parent_id FROM folders WHERE id=?').get(id)
+    if (!folder || folder.parent_id === parentId) return
+    if (parentId && this.db.prepare(`
+      WITH RECURSIVE subtree(id) AS (
+        SELECT ? UNION SELECT f.id FROM folders f JOIN subtree s ON f.parent_id=s.id
+      ) SELECT 1 FROM subtree WHERE id=?
+    `).get(id, parentId)) throw Error('不能将自动子文件夹移入自身或下级文件夹')
+    const taken = this.db.prepare('SELECT 1 FROM folders WHERE parent_id IS ? AND name=?')
+    const base = String(folder.name)
+    let name = base, suffix = 2
+    while (taken.get(parentId, name)) name = base.slice(0, 110) + ' (' + suffix++ + ')'
+    this.db.prepare(`UPDATE folders SET parent_id=?, name=?, updated_at=?,
+      position=(SELECT COALESCE(MAX(position), -1)+1 FROM folders WHERE parent_id IS ?) WHERE id=?`)
+      .run(parentId, name, new Date().toISOString(), parentId, id)
+  }
+
   rename(id: string, name: string): Folder {
     this.db.prepare("UPDATE folders SET name = ?, updated_at = strftime('%Y-%m-%dT%H:%M:%fZ','now') WHERE id = ?").run(name, id)
     const folder = this.list().find((item) => item.id === id)

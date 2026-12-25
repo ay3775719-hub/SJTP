@@ -117,6 +117,12 @@ function TaskEnginePicker({ task }: { task: HuntDetail }) {
 function PauseNotice({ task }: { task: HuntDetail }) {
   const { loading, updateTaskConfig, resumeTask } = useHuntStore()
   const budget = ['budget_reached', 'turn_cap'].includes(task.pauseReason ?? '')
+  const authMessage =
+    task.mode === 'current_page'
+      ? '源站拒绝直接下载该媒体（可能需要登录态、防盗链限制或链接已过期），请刷新原网页后重新点击收集，或点击“继续任务”重试'
+      : task.config.collector === 'opencli'
+        ? '请在已连接 OpenCLI 的浏览器中完成登录或验证后点击“继续任务”'
+        : '目标平台需要登录或人机验证，请在 ego-browser 窗口完成验证后点击“继续任务”'
   const reasons: Record<string, string> = {
     engine_missing: '未安装所选引擎的 CLI，请先安装后继续。',
     engine_login:
@@ -140,9 +146,7 @@ function PauseNotice({ task }: { task: HuntDetail }) {
   const text =
     reasons[task.pauseReason ?? ''] ??
     (task.pauseReason === 'auth_or_captcha'
-      ? task.config.collector === 'opencli' && task.mode !== 'current_page'
-        ? '请在已连接 OpenCLI 的浏览器中完成登录或验证后点击“继续任务”'
-        : '目标平台需要登录或人机验证，请在 ego-browser 窗口完成验证后点击“继续任务”'
+      ? authMessage
       : budget
         ? '已达到本任务轮次预算上限'
         : task.pauseReason === 'restart_checkpoint'
@@ -288,6 +292,7 @@ function TaskActions({ task }: { task: HuntDetail }) {
 }
 function Detail({ task }: { task: HuntDetail }) {
   const folders = useHuntFolders()
+  const activeAssetSet = new Set(task.activeAssetIds)
   const a = task.stats
   const metrics = [
     ['已发现', a.discoveredGroups + ' 组'],
@@ -374,7 +379,9 @@ function Detail({ task }: { task: HuntDetail }) {
           <HuntGroupCard
             key={group.id}
             group={group}
-            folder={folders.find((row) => row.folder.id === task.folderId)?.pathLabel}
+            activeAssetSet={activeAssetSet}
+            task={task}
+            folders={folders}
             items={task.items.filter((i) => i.groupId === group.id && i.role === 'media')}
           />
         ))

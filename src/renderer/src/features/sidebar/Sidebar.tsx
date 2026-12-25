@@ -19,6 +19,8 @@ import './sidebar-hunt.css'
 
 interface NavItemProps {
   icon: ComponentType<IconProps>
+  iconTone?: 'blue' | 'recent' | 'video' | 'amber' | 'rose' | 'violet' | 'cyan' | 'danger' | 'neutral'
+  iconWeight?: IconProps['weight']
   label: string
   count?: number
   active: boolean
@@ -27,10 +29,10 @@ interface NavItemProps {
 
 const formatCount = (value: number): string => value.toLocaleString('zh-CN')
 
-function SidebarRow({ icon: Icon, label, count, active, onClick }: NavItemProps): React.JSX.Element {
+function SidebarRow({ icon: Icon, iconTone, iconWeight = iconTone ? 'duotone' : 'regular', label, count, active, onClick }: NavItemProps): React.JSX.Element {
   return (
     <button className={`sidebar-item ${active ? 'active' : ''}`} onClick={onClick}>
-      <Icon className="sidebar-icon" size={16} weight="regular" />
+      <Icon className="sidebar-icon" data-tone={iconTone} size={iconTone ? 17 : 16} weight={iconWeight} />
       <span className="sidebar-item-label">{label}</span>
       <span className="sidebar-spacer" />
       {count !== undefined && <span className="sidebar-count">{formatCount(count)}</span>}
@@ -355,19 +357,19 @@ export function Sidebar(): React.JSX.Element {
       <div className="sidebar-scroll">
         <SidebarHuntHero active={huntOpen} />
         <nav className="primary-nav" aria-label="素材导航">
-          <SidebarRow icon={ImageSquare} label="全部素材" count={stats.total} active={!query.huntTaskId && !query.mediaType && !query.search && !query.naturalSearch && !query.searchResultSetId && (!query.favorite || favoriteFilter) && !query.deleted && !query.folderId && !query.unclassified && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !duplicatesOpen && !huntOpen} onClick={() => navigate(cleanView)} />
-          <SidebarRow icon={FilmStrip} label="视频" count={stats.videos} active={query.mediaType === 'video' && !query.deleted && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, mediaType: 'video' })} />
-          <SidebarRow icon={FolderSimpleDashed} label="未分类" count={stats.unclassified} active={!query.mediaType && query.unclassified === true && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, unclassified: true })} />
-          <SidebarRow icon={Tray} label="最近添加" count={stats.recentlyAdded} active={!query.mediaType && query.recent === 'added' && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, recent: 'added', sort: 'imported-desc' })} />
-          <SidebarRow icon={ClockCounterClockwise} label="最近使用" count={stats.recentlyOpened} active={!query.mediaType && query.recent === 'opened' && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, recent: 'opened' })} />
-          <SidebarRow icon={Heart} label="收藏" count={stats.favorites} active={!query.mediaType && query.favorite === true && !favoriteFilter && !query.unclassified && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !query.search && !query.naturalSearch && !query.searchResultSetId && !query.deleted && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, favorite: true })} />
-          <SidebarRow icon={Copy} label="重复素材" count={duplicateCount} active={duplicatesOpen} onClick={() => { useHuntStore.getState().closeWorkbench(); void useDuplicateStore.getState().openPage() }} />
-          <SidebarRow icon={Trash} label="回收站" count={stats.trash} active={query.deleted === true && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, deleted: true })} />
+          <SidebarRow icon={ImageSquare} iconTone="blue" label="全部素材" count={stats.total} active={!query.huntTaskId && !query.mediaType && !query.search && !query.naturalSearch && !query.searchResultSetId && (!query.favorite || favoriteFilter) && !query.deleted && !query.folderId && !query.unclassified && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !duplicatesOpen && !huntOpen} onClick={() => navigate(cleanView)} />
+          <SidebarRow icon={FilmStrip} iconTone="video" label="视频" count={stats.videos} active={query.mediaType === 'video' && !query.deleted && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, mediaType: 'video' })} />
+          <SidebarRow icon={FolderSimpleDashed} iconTone="amber" label="未分类" count={stats.unclassified} active={!query.mediaType && query.unclassified === true && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, unclassified: true })} />
+          <SidebarRow icon={Tray} iconTone="recent" label="最近添加" count={stats.recentlyAdded} active={!query.mediaType && query.recent === 'added' && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, recent: 'added', sort: 'imported-desc' })} />
+          <SidebarRow icon={ClockCounterClockwise} iconTone="neutral" label="最近使用" count={stats.recentlyOpened} active={!query.mediaType && query.recent === 'opened' && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, recent: 'opened' })} />
+          <SidebarRow icon={Heart} iconTone="rose" label="收藏" count={stats.favorites} active={!query.mediaType && query.favorite === true && !favoriteFilter && !query.unclassified && !query.folderId && !query.tagIds?.length && !query.recent && !query.smartCollectionId && !query.search && !query.naturalSearch && !query.searchResultSetId && !query.deleted && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, favorite: true })} />
+          <SidebarRow icon={Copy} iconTone="cyan" label="重复素材" count={duplicateCount} active={duplicatesOpen} onClick={() => { useHuntStore.getState().closeWorkbench(); void useDuplicateStore.getState().openPage() }} />
+          <SidebarRow icon={Trash} iconTone="danger" label="回收站" count={stats.trash} active={query.deleted === true && !duplicatesOpen && !huntOpen} onClick={() => navigate({ ...cleanView, deleted: true })} />
         </nav>
 
         <section className="sidebar-section">
           <SidebarSectionHeader title="智能集合" badge="规则" actionLabel="创建智能集合" onAction={() => useSmartCollectionEditorStore.getState().openCreate()} />
-          <div aria-label="整理建议入口"><SidebarRow icon={Sparkle} label="整理建议" count={suggestionCount} active={suggestionsOpen} onClick={() => { useHuntStore.getState().closeWorkbench(); void useCollectionSuggestionStore.getState().openPanel() }} /></div>
+          <div aria-label="整理建议入口"><SidebarRow icon={Sparkle} iconTone="violet" label="整理建议" count={suggestionCount} active={suggestionsOpen} onClick={() => { useHuntStore.getState().closeWorkbench(); void useCollectionSuggestionStore.getState().openPanel() }} /></div>
           {bootstrap.smartCollections.map((collection) => <div key={collection.id} className="smart-sidebar-row" onContextMenu={(event) => { event.preventDefault(); void museApi.smartCollections.showContextMenu(collection.id) }}><SidebarRow icon={collection.invalidRuleIds.length ? WarningCircle : FunnelSimple} label={collection.name} count={collection.assetCount} active={!huntOpen && query.smartCollectionId === collection.id} onClick={() => navigate({ ...cleanView, smartCollectionId: collection.id })} /></div>)}
           {bootstrap.smartCollections.length === 0 && <p className="sidebar-empty">尚未创建智能集合</p>}
         </section>
@@ -394,7 +396,7 @@ export function Sidebar(): React.JSX.Element {
         </section>
       </div>
       <div className="sidebar-bottom-actions">
-        <button className="sidebar-agent" onClick={() => void useMuseAgentStore.getState().openPanel()}><ChatCircleDots size={17} weight="duotone" />Muse AI</button>
+        <button className="sidebar-agent" onClick={() => void useMuseAgentStore.getState().openPanel()}><span className="sidebar-agent-icon"><ChatCircleDots size={18} weight="duotone" /></span>Muse AI</button>
         <button className="sidebar-settings" onClick={() => useAIStore.getState().openSettings()}><Gear size={16} />设置 <small>v{bootstrap.appVersion}</small></button>
       </div>
 

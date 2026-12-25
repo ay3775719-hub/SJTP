@@ -1,5 +1,5 @@
 import type { HuntService } from '../services/hunt/HuntService'
-import { collectorIdSchema, engineSelectionSchema, engineListSchema, huntInputSchema, huntStartSchema, huntUpdateSchema, huntItemIds, huntGroupSchema } from '@shared/schemas/hunt'
+import { collectorIdSchema, engineSelectionSchema, engineListSchema, huntInputSchema, huntStartSchema, huntUpdateSchema, huntItemIds, huntDeleteGroupSchema, huntGroupFolderSchema, huntGroupSchema } from '@shared/schemas/hunt'
 import { app, BrowserWindow, Menu, clipboard, dialog, ipcMain, nativeImage, shell } from 'electron'
 import type { IpcMainInvokeEvent, WebContents } from 'electron'
 import { z } from 'zod'
@@ -118,6 +118,19 @@ export function registerIpc(dependencies: IpcDependencies): void {
   handle(IPC.hunt.updateTaskConfig, huntUpdateSchema, ({ taskId, patch }) => dependencies.hunt.updateTaskConfig(taskId, patch))
   handle(IPC.hunt.rescueItems, huntItemIds, (itemIds) => dependencies.hunt.rescueItems(itemIds))
   handle(IPC.hunt.rejectItems, huntItemIds, (itemIds) => dependencies.hunt.rejectItems(itemIds))
+  handle(IPC.hunt.deleteGroup, huntDeleteGroupSchema, async ({ groupId, trashAssets }) => {
+    const result = await dependencies.hunt.deleteGroup(groupId, trashAssets)
+    if (result.trashedAssetIds.length) {
+      dependencies.ai.queue.cancel(result.trashedAssetIds)
+      emitChange('asset:deleted', result.trashedAssetIds)
+    }
+    return result
+  })
+  handle(IPC.hunt.assignGroupFolder, huntGroupFolderSchema, ({ groupId, ...input }) => {
+    const assetIds = dependencies.hunt.assignGroupFolder(groupId, input)
+    if (assetIds.length) emitChange('asset:updated', assetIds)
+    return assetIds
+  })
   handle(IPC.hunt.assignTaskFolder, z.strictObject({ taskId: idSchema, folderId: idSchema }), ({ taskId, folderId }) => {
     const count = dependencies.hunt.assignTaskFolder(taskId, folderId)
     if (count) emitChange('asset:updated', dependencies.hunt.getTaskDetail(taskId).activeAssetIds)

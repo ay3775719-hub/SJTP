@@ -9,7 +9,7 @@ export function huntPageScript() {
 }
 
 export function huntPage(
-  input: { provider: string; action: string; limit: number; advance?: boolean },
+  input: { provider: string; action: string; limit: number; advance?: boolean; mediaFilter?: 'image' | 'video' | 'all' },
   resolveVideo = resolvePageVideo,
   likesOf = parseLikes
 ) {
@@ -197,6 +197,7 @@ export function huntPage(
   )
   const singleVideo = nodes.filter((node) => node instanceof HTMLVideoElement).length === 1
   const items = []
+  let filtered = false
   const seen = new Set()
   for (const node of nodes) {
     const video = node instanceof HTMLVideoElement
@@ -211,10 +212,15 @@ export function huntPage(
     const mediaUrl = video ? http(resolved?.mediaUrl) : src(el)
     if (!mediaUrl || seen.has(mediaUrl)) continue
     seen.add(mediaUrl)
+    const mediaType = video ? 'video' : 'image'
+    if (input.mediaFilter && input.mediaFilter !== 'all' && mediaType !== input.mediaFilter) {
+      filtered = true
+      continue
+    }
     items.push({
       position: items.length,
       mediaUrl,
-      mediaType: video ? 'video' : 'image',
+      mediaType,
       posterUrl: video ? (http(node.poster) ?? http(resolved?.posterUrl)) : undefined,
       width: (video ? node.videoWidth : el.naturalWidth) || undefined,
       height: (video ? node.videoHeight : el.naturalHeight) || undefined
@@ -232,6 +238,7 @@ export function huntPage(
   if (input.advance && next) next.click()
   return {
     items,
+    filtered,
     next: Boolean(next),
     expectedCount: total,
     author: author(root),

@@ -55,6 +55,24 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
   const requests: import('node:http').IncomingHttpHeaders[] = []
   const server = createServer((req, res) => {
     requests.push(req.headers)
+    const hop = /^\/hop\/(\d+)$/.exec(req.url ?? '')
+    if (hop) {
+      const left = Number(hop[1]) - 1
+      return res.writeHead(302, { Location: left ? '/hop/' + left : '/range/full' }).end()
+    }
+    if (req.url?.startsWith('/range/')) {
+      const mode = req.url.slice('/range/'.length)
+      if (req.headers.range !== 'bytes=0-' || mode === 'denied')
+        return res.writeHead(403, { 'Content-Type': 'text/html' }).end('Forbidden')
+      const video = Buffer.from('000000106674797069736f6d30303030', 'hex')
+      res.setHeader('Content-Type', 'application/octet-stream')
+      if (mode === 'ignored') return res.writeHead(200).end(video)
+      if (mode !== 'missing') res.setHeader('Content-Range', mode === 'fragment' ? 'bytes 0-15/32' : 'bytes 0-15/16')
+      res.writeHead(206)
+      // Chunked transfer can be shorter than the advertised complete range.
+      res.write(mode === 'short' ? video.subarray(0, 12) : video)
+      return res.end()
+    }
     if (req.url === '/redirect') return res.writeHead(302, { Location: '/binary' }).end()
     if (req.url === '/binary' || req.url === '/nomime' || req.url === '/fake') {
       if (req.url !== '/nomime') res.setHeader('Content-Type', 'application/octet-stream')
@@ -120,7 +138,13 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
     listModels: async () => [{ id: 'test', isDefault: true }]
   }
   const opencli: HuntProvider = { ...provider }
+  const emit = vi.fn()
+  const onImported = vi.fn()
+  const onExtensionCollected = vi.fn()
   const service = new HuntService({
+    emit,
+    onImported,
+    onExtensionCollected,
     rateLimitRetryDelayMs,
     db,
     library,
@@ -142,6 +166,9 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10) {
   })
   return {
     service,
+    emit,
+    onImported,
+    onExtensionCollected,
     db,
     library,
     assets,

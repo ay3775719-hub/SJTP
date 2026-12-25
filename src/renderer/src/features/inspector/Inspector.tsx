@@ -1,4 +1,4 @@
-import { ArrowLeft, ArrowRight, ClockCounterClockwise, DotsThree, Export, Info, MagnifyingGlass, PencilSimple, Play, PushPin, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
+import { ArrowCounterClockwise, ArrowLeft, ArrowRight, ChatCircleText, ClockCounterClockwise, Copy, DotsThree, Export, Info, MagnifyingGlass, Palette, PencilSimple, Play, PushPin, Sparkle, Star, Trash, X } from '@phosphor-icons/react'
 import { useEffect, useRef, useState } from 'react'
 import { renameAssetSchema } from '@shared/schemas/ipc'
 import { formatMediaTime } from '@shared/formatMediaTime'
@@ -10,6 +10,8 @@ import { useAIStore } from '../../stores/useAIStore'
 import { useNaturalSearchStore } from '../../stores/useNaturalSearchStore'
 import { showNotice } from '../../stores/useNoticeStore'
 import { InspectorOrganization } from './InspectorOrganization'
+import { useExportDialogStore } from '../export/useExportDialogStore'
+import { copyAssets, dragToChat } from '../gallery/assetTransfer'
 import { pinAsset } from '../pin/pinAsset'
 
 const formatBytes = (bytes: number): string => bytes < 1_000_000 ? `${(bytes / 1000).toFixed(0)} KB` : `${(bytes / 1_000_000).toFixed(1)} MB`
@@ -125,7 +127,7 @@ function AssetPalette({ colors }: { colors: ColorSwatch[] }): React.JSX.Element 
   return <section className="inspector-section palette-section">
     <div className="section-heading"><h3>主色调</h3>
       {primaryHex && <button type="button" className="palette-find" aria-label="按主色调找同色系"
-        onClick={() => void setQuery({ similarColorHex: primaryHex })}>找同色系</button>}
+        onClick={() => void setQuery({ similarColorHex: primaryHex })}><Palette size={13} weight="duotone" />找同色系</button>}
     </div>
     <div className="palette">{colors.map((color, index) => {
       const hex = color.hex.toUpperCase()
@@ -153,10 +155,10 @@ function AIAnalysis({ assetId, metadata }: { assetId: string; metadata: AIMetada
   const analyze = useAIStore((state) => state.analyze)
   const openSettings = useAIStore((state) => state.openSettings)
   const status = metadata?.status ?? 'not_analyzed'
-  if (!settings?.configured) return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge">未配置</span></div><p className="muted-copy">尚未配置 AI 服务。Muse 不会生成模拟分析结果。</p><button className="ai-action-button" onClick={openSettings}><Sparkle size={14} />配置 AI 服务</button></section>
+  if (!settings?.configured) return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge">未配置</span></div><p className="muted-copy">尚未配置 AI 服务。Muse 不会生成模拟分析结果。</p><button className="ai-action-button" onClick={openSettings}><Sparkle size={15} weight="fill" />配置 AI 服务</button></section>
   if (status === 'queued' || status === 'analyzing') return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge active"><span className="ai-mini-spinner" />{status === 'queued' ? '排队中' : '分析中'}</span></div><p className="muted-copy">图片已经可以继续浏览，分析结果完成后会自动出现。</p></section>
-  if (status === 'failed') return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge failed">分析失败</span></div><p className="muted-copy">{metadata?.errorMessage ?? 'AI 服务返回错误'}</p><button className="ai-action-button" onClick={() => void analyze([assetId], true)}>重新分析</button></section>
-  if (!metadata || status === 'not_analyzed') return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge">尚未分析</span></div><p className="muted-copy">分析结果将来自已配置的真实 AI Provider。</p><button className="ai-action-button" onClick={() => void analyze([assetId])}><Sparkle size={14} />AI 分析</button></section>
+  if (status === 'failed') return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge failed">分析失败</span></div><p className="muted-copy">{metadata?.errorMessage ?? 'AI 服务返回错误'}</p><button className="ai-action-button" onClick={() => void analyze([assetId], true)}><Sparkle size={15} weight="fill" />重新分析</button></section>
+  if (!metadata || status === 'not_analyzed') return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><span className="phase-badge">尚未分析</span></div><p className="muted-copy">分析结果将来自已配置的真实 AI Provider。</p><button className="ai-action-button" onClick={() => void analyze([assetId])}><Sparkle size={15} weight="fill" />AI 分析</button></section>
   return <section className="inspector-section ai-section"><div className="section-heading"><h3>AI 分析</h3><button onClick={() => void analyze([assetId], true)}>重新分析</button></div>
     <div className="ai-analysis-source"><span>来源</span><strong title={metadata.model ?? undefined}>{providerLabel(metadata.provider)}</strong></div>
     <PrimaryRow label="对象" item={metadata.primaryObject} assetId={assetId} type="object" />
@@ -175,6 +177,7 @@ export function Inspector(): React.JSX.Element {
   const setRating = useAssetStore((state) => state.setRating)
   const removeSelected = useAssetStore((state) => state.removeSelected)
   const restoreSelected = useAssetStore((state) => state.restoreSelected)
+  const singleSelection = useAssetStore((state) => state.selectedIds.size === 1)
   const inTrash = useAssetStore((state) => state.query.deleted === true)
   const setPreviewOpen = useAssetStore((state) => state.setPreviewOpen)
   const search = useNaturalSearchStore((state) => state.input)
@@ -207,7 +210,7 @@ export function Inspector(): React.JSX.Element {
         }}
       >
         <div className="search-shell no-drag">
-          <label className="search-field"><MagnifyingGlass size={16} />
+          <label className="search-field"><MagnifyingGlass size={16} weight="duotone" />
             <input id="asset-search" value={search} onChange={(event) => setSearch(event.target.value)}
               onFocus={() => { setSearchFocused(true); void loadHistory() }} onBlur={() => window.setTimeout(() => setSearchFocused(false), 120)}
               onKeyDown={(event) => {
@@ -230,12 +233,17 @@ export function Inspector(): React.JSX.Element {
             <div><button onClick={() => moveFocus(-1)} aria-label="上一张"><ArrowLeft size={16} /></button><span>{index + 1} / {total.toLocaleString('zh-CN')}</span><button onClick={() => moveFocus(1)} aria-label="下一张"><ArrowRight size={16} /></button></div>
             <div className="inspector-action-buttons">
               <button title="查看信息" onClick={() => document.getElementById('asset-metadata')?.scrollIntoView({ behavior: 'smooth' })}><Info size={17} /></button>
-              <button title="复制图片 (Ctrl+C)" onClick={() => void museApi.desktop.copyAssets([asset.id])}><Export size={17} /></button>
-              <button type="button" title="置顶参考小窗" aria-label="置顶参考小窗" onClick={() => void pinAsset(asset.id)}><PushPin size={17} /></button>
-              <button title="更多" onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>
+              <button title="复制图片 (Ctrl+C)" aria-label="复制图片" onClick={() => void copyAssets([asset.id])}><Copy size={17} weight="duotone" className="icon-copy" /></button>
+              <button title="导出" aria-label="导出" onClick={() => useExportDialogStore.getState().open([asset.id])}><Export size={17} weight="duotone" className="icon-export" /></button>
+              <button title="拖到聊天" aria-label="拖到聊天" onClick={() => dragToChat([asset.id])}><ChatCircleText size={17} weight="duotone" className="icon-chat" /></button>
+              <button title="置顶参考小窗" aria-label="置顶参考小窗" onClick={() => void pinAsset(asset.id)}><PushPin size={17} weight="duotone" className="icon-pin" /></button>
+              <button title="更多" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>
               {moreOpen && <div className="inspector-more-menu"><button onClick={() => { setPreviewOpen(true); setMoreOpen(false) }}>打开预览</button><button onClick={() => { void museApi.desktop.showItemInFolder(asset.id); setMoreOpen(false) }}>在文件夹中显示</button>{inTrash ? <button onClick={() => { void restoreSelected(); setMoreOpen(false) }}><ClockCounterClockwise size={14} />恢复所选</button> : <button className="danger" onClick={() => { void removeSelected(); setMoreOpen(false) }}><Trash size={14} />移到回收站</button>}</div>}
             </div>
           </div>
+          {inTrash && singleSelection && <button className="inspector-restore" onClick={() => void restoreSelected()}>
+            <ArrowCounterClockwise size={17} weight="duotone" />恢复
+          </button>}
           <button className="inspector-preview" onClick={() => setPreviewOpen(true)}
             aria-label={asset.mediaType === 'video' ? '播放视频预览' : '打开大图预览'}>
             <img src={asset.mediaType === 'video' ? asset.thumbnailUrl : asset.previewUrl} alt={asset.filename} />
