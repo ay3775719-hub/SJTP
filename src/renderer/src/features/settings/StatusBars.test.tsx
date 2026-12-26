@@ -2,16 +2,22 @@
 import { act } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AIQueueStatus } from '@shared/types/domain'
+import type { AIProviderId, AIQueueStatus } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useNoticeStore } from '../../stores/useNoticeStore'
 import { AISettingsDialog } from './AISettingsDialog'
 import { AIQueueStatusBar } from './StatusBars'
 
-const { queueCleared } = vi.hoisted(() => ({ queueCleared: vi.fn() }))
+const { queueCleared, backupLibrary, getBackupInfo, mergeLibrary } = vi.hoisted(() => ({
+  queueCleared: vi.fn(), backupLibrary: vi.fn(), getBackupInfo: vi.fn(), mergeLibrary: vi.fn()
+}))
 vi.mock('../../api/client', () => ({ museApi: {
   ai: { clearQueue: queueCleared },
-  desktop: { getLibraryPath: async () => 'test-library' },
+  app: { onLibraryChanged: () => () => {} },
+  desktop: {
+    getLibraryPath: async () => 'test-library',
+    getBackupInfo, backupLibrary, mergeLibrary
+  },
   webCollector: { status: async () => null }
 } }))
 
@@ -25,6 +31,7 @@ let root: Root
 beforeEach(() => {
   vi.clearAllMocks()
   vi.stubGlobal('IS_REACT_ACT_ENVIRONMENT', true)
+  getBackupInfo.mockResolvedValue({ last: null, pendingCount: 0, pendingBytes: 0, missingCount: 0 })
   queueCleared.mockResolvedValue(emptyQueue)
   useAIStore.setState({ ...useAIStore.getInitialState(), openSettings, resumeQueue, pauseQueue })
   useNoticeStore.getState().dismiss()
@@ -108,19 +115,47 @@ describe('AIQueueStatusBar', () => {
   })
 })
 
+async function renderSettings(providerId: AIProviderId, name: string): Promise<void> {
+  useAIStore.setState({
+    settingsOpen: true,
+    providers: [{ id: providerId, name, kind: 'cloud', requiresApiKey: false, defaultBaseUrl: null,
+      recommendedConcurrency: 1, available: true, supportsBatchImages: true }],
+    settings: {
+      enabled: true, autoAnalyzeOnImport: false, concurrency: 1, runMode: 'cloud-only', providerId,
+      providerConfigs: { [providerId]: { modelId: 'auto', baseUrl: '' } },
+      configured: false, secretConfigured: false, cloudPrivacyAccepted: false
+    }
+  })
+  await act(async () => root.render(<AISettingsDialog />))
+}
+
+it('offers both backup actions for any destination and shows a notice for an empty increment', async () => {
+  await renderSettings('doubao-cli', '豆包 CLI')
+  const section = container.querySelector('.library-transfer-settings')!
+  const buttons = section.querySelector('.library-transfer-actions')!.querySelectorAll('button')
+  expect(Array.from(buttons, button => button.textContent)).toEqual(['备份整个 Library', '只备份新增素材'])
+  expect(buttons[1]!.disabled).toBe(false)
+  getBackupInfo.mockResolvedValue({ last: { targetName: 'drive', mode: 'full', createdAt: '2026-02-01' },
+    pendingCount: 0, pendingBytes: 0, missingCount: 1 })
+  backupLibrary.mockRejectedValueOnce(new Error("Error invoking remote method 'desktop:backup-library': Error: NO_NEW_ASSETS: 没有新增"))
+  await act(async () => buttons[1]!.click())
+  expect(backupLibrary).toHaveBeenCalledWith('incremental')
+  expect(section.querySelector('.library-transfer-notice')?.textContent).toContain('没有可备份')
+  expect(section.querySelector('.settings-error')).toBeNull()
+  expect(section.textContent).toContain('上次备份至「drive」· 完整备份')
+  expect(section.textContent).toContain('缺少 1 张原图')
+  expect(buttons[1]!.disabled).toBe(false)
+  const merge = Array.from(section.querySelectorAll('button')).find(button => button.textContent === '合并另一份 Library')!
+  for (const repairedAssetCount of [1, 0]) {
+    mergeLibrary.mockResolvedValueOnce({ repairedAssetCount, addedAssetCount: 0, duplicateAssetCount: 1, addedFolderCount: 0, addedTagCount: 0 })
+    await act(async () => merge.click())
+    expect(section.querySelector('.library-backup-result')?.textContent?.includes('修复')).toBe(repairedAssetCount > 0)
+  }
+})
+
 it.each([['doubao-cli', '豆包 CLI', 'doubao login'], ['workbuddy-cli', 'WorkBuddy CLI', 'codebuddy']] as const)(
   'offers %s without API credentials or endpoints', async (providerId, name, login) => {
-    useAIStore.setState({
-      settingsOpen: true,
-      providers: [{ id: providerId, name, kind: 'cloud', requiresApiKey: false, defaultBaseUrl: null,
-        recommendedConcurrency: 1, available: true, supportsBatchImages: true }],
-      settings: {
-        enabled: true, autoAnalyzeOnImport: false, concurrency: 1, runMode: 'cloud-only', providerId,
-        providerConfigs: { [providerId]: { modelId: 'auto', baseUrl: '' } },
-        configured: false, secretConfigured: false, cloudPrivacyAccepted: false
-      }
-    })
-    await act(async () => root.render(<AISettingsDialog />))
+    await renderSettings(providerId, name)
     expect(container.querySelector('select[aria-label="AI 引擎"]')?.textContent).toContain(name)
     expect(container.querySelector<HTMLSelectElement>('select[aria-label="图片识别模型"]')?.value).toBe('auto')
     expect(container.textContent).toContain(login)

@@ -69,20 +69,22 @@ export class CliStructuredAIProvider implements AIProvider {
 
   async testConnection(signal?: AbortSignal): Promise<ProviderConnectionResult> {
     signal?.throwIfAborted()
-    const { models, status } = await this.engines.list(this.id, true)
+    const { models, status, errorCode } = await this.engines.list(this.id, true)
     signal?.throwIfAborted()
     const info = cli[this.id]
     // WorkBuddy's local model catalog alone does not prove the account is signed in.
-    const loginRequired = !status.connected && !models.length && status.message?.includes(info.login)
+    const connected = status.connected && models.length > 0 && !errorCode
+    const limited = errorCode === 'engine_quota' || errorCode === 'engine_rate_limit'
+    const version = status.version ? ' · v' + status.version : ''
     return {
       providerId: this.id,
       checkedAt: new Date().toISOString(),
       models: this.models(models),
-      status: status.connected ? 'connected' : loginRequired ? 'auth_failed' : 'disconnected',
-      message: !status.available
+      status: connected ? 'connected' : limited ? 'rate_limited' : errorCode === 'engine_login' ? 'auth_failed' : 'disconnected',
+      message: errorCode === 'engine_missing' || (!status.available && !errorCode)
         ? '未安装 ' + info.name + '，请在终端执行 npm install -g ' + info.pkg
-        : status.connected
-          ? info.name + ' 已连接 · ' + models.length + ' 个模型'
+        : connected
+          ? info.name + ' 已连接' + version + ' · ' + models.length + ' 个模型'
           : (status.message ?? '请在终端运行 ' + info.login + ' 登录')
     }
   }

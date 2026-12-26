@@ -4,7 +4,7 @@ import { join } from 'node:path'
 import sharp from 'sharp'
 import { z } from 'zod'
 import type { BrainConfig, EngineCatalog, EngineStatus, EngineModel, EngineId, EngineSelection } from '@shared/types/domain'
-import { defaultBrain, defaultPlan, engineIdSchema, engineSelectionSchema, modelIdSchema } from '@shared/schemas/hunt'
+import { defaultBrain, defaultEngineSelection, defaultPlan, engineIdSchema, engineSelectionSchema, modelIdSchema } from '@shared/schemas/hunt'
 import { SettingsRepository } from '../../../database/repositories/SettingsRepository'
 import { AITurnScheduler } from './AITurnScheduler'
 import { CodexStructuredEngine, type HuntCodex } from './CodexStructuredEngine'
@@ -22,6 +22,7 @@ import {
 
 const saved = z.strictObject({ engineId: engineIdSchema, selections: z.record(engineIdSchema, engineSelectionSchema) })
 const ids = engineIdSchema.options
+type Catalog = EngineCatalog & { errorCode?: EngineError['code'] }
 const offlineModels: Record<EngineId, [string, string][]> = {
   'codex-chatgpt': [['gpt-offline', 'Codex 示例']],
   'doubao-cli': [
@@ -45,7 +46,8 @@ export class StructuredEngineRegistry {
   readonly scheduler: AITurnScheduler
   private engines = new Map<EngineId, StructuredEngine>()
   private cache = new Map<EngineId, { expires: number; models: EngineModel[] }>()
-  private pending = new Map<EngineId, Promise<EngineCatalog>>()
+  private pending = new Map<EngineId, Promise<Catalog>>()
+  private entries = new Map<EngineId, string | undefined>()
   private states = {} as Record<EngineId, EngineStatus>
   private catalogErrors = new Map<EngineId, EngineError>()
   private vision = new Map<string, EngineModel['visionSupport']>()
@@ -65,11 +67,11 @@ export class StructuredEngineRegistry {
         this.register({
           id,
           models: async () =>
-            offlineModels[id].map(([id, name]) => ({
-              id,
+            offlineModels[id].map(([modelId, name]) => ({
+              id: modelId,
               name,
               efforts: ['low', 'medium', 'high'],
-              defaultEffort: 'medium',
+              defaultEffort: id === 'workbuddy-cli' ? '' : 'medium',
               visionSupport: 'unknown'
             })),
           // Deterministic Electron fixture. No CLI, account access or budget reservation.
@@ -104,22 +106,38 @@ export class StructuredEngineRegistry {
         this.states[id] = { available: true, connected: true, modelsCount: offlineModels[id].length, message: '离线测试' }
       }
     } else {
-      this.register(new CodexStructuredEngine(codex))
+      const engine = new CodexStructuredEngine(codex)
+      this.register(engine)
+      codex.onChanged?.(() => {
+        if (this.engines.get(engine.id) === engine) this.syncStatus(engine)
+      })
       this.register(new DoubaoCliEngine())
       this.register(new WorkBuddyCliEngine())
     }
   }
   register(engine: StructuredEngine) {
     this.engines.set(engine.id, engine)
-    this.cache.delete(engine.id)
-    this.catalogErrors.delete(engine.id)
-    const info = engine.status?.() ?? {}
-    this.states[engine.id] = {
+    this.syncStatus(engine, true)
+  }
+  private syncStatus(engine: StructuredEngine, registering = false) {
+    const { id } = engine
+    const state = this.states[id]
+    // The resolved entry identifies the installation locally. Never expose it through IPC.
+    const { entry, ...info } = engine.status?.() ?? {}
+    if (!registering && state.version === info.version && this.entries.get(id) === entry) return
+    this.entries.set(id, entry)
+    this.cache.delete(id)
+    this.catalogErrors.delete(id)
+    for (const key of this.vision.keys()) if (key.startsWith(id + ':')) this.vision.delete(key)
+    // Codex reports its first version while the initial listModels is still awaiting initialize.
+    const codexChanged = !registering && id === 'codex-chatgpt'
+    if (!codexChanged || state.version) this.pending.delete(id)
+    this.states[id] = codexChanged ? { ...state, version: info.version, modelsCount: 0 } : {
       available: true,
       connected: false,
       modelsCount: 0,
       ...info,
-      message: info.available === false ? '未安装 CLI，请检查 PATH' : '尚未检查 · ' + hint(engine.id)
+      message: info.available === false ? '未安装 CLI，请检查 PATH' : '尚未检查 · ' + hint(id)
     }
   }
   available(id: EngineId) {
@@ -132,9 +150,10 @@ export class StructuredEngineRegistry {
     const candidates = models.filter((m) => m.visionSupport !== 'unsupported')
     const model = modelId === 'auto'
       ? candidates.find((m) => m.isDefault) ?? candidates[0]
-      : candidates.find((m) => m.id === modelId)
-    if (!model) throw new EngineError('engine_vision')
-    return this.resolve({ engineId, modelId: model.id, effort: model.defaultEffort })
+      : models.find((m) => m.id === modelId)
+    if (!model) throw new EngineError(modelId === 'auto' ? 'engine_vision' : 'engine_unavailable')
+    if (model.visionSupport === 'unsupported') throw new EngineError('engine_vision')
+    return engineSelectionSchema.parse({ engineId, modelId: model.id, effort: model.defaultEffort })
   }
   get config(): BrainConfig {
     let value
@@ -157,8 +176,8 @@ export class StructuredEngineRegistry {
       engineId: value?.engineId ?? defaultBrain.engineId,
       selections: value?.selections ?? {
         'codex-chatgpt': defaultBrain,
-        'doubao-cli': { engineId: 'doubao-cli', modelId: 'auto', effort: 'medium' },
-        'workbuddy-cli': { engineId: 'workbuddy-cli', modelId: 'auto', effort: 'medium' }
+        'doubao-cli': defaultEngineSelection('doubao-cli'),
+        'workbuddy-cli': defaultEngineSelection('workbuddy-cli')
       },
       statuses
     }
@@ -199,32 +218,37 @@ export class StructuredEngineRegistry {
       message: account?.connected ? (usage?.limitReached ? '额度已用完' : '已登录') : hint('codex-chatgpt')
     }
   }
-  private catalog(id: EngineId): EngineCatalog {
+  private catalog(id: EngineId): Catalog {
     return {
       status: this.states[id],
+      errorCode: this.catalogErrors.get(id)?.code,
       models: (this.cache.get(id)?.models ?? []).map((m) => ({
         ...m,
         visionSupport: this.vision.get(id + ':' + m.id) ?? m.visionSupport
       }))
     }
   }
-  async list(id: EngineId, force = false): Promise<EngineCatalog> {
+  async list(id: EngineId, force = false): Promise<Catalog> {
     if (this.settings.getAISettings().runMode === 'local-only')
-      return { models: [], status: { ...this.states[id], connected: false, message: new EngineError('local_only').message } }
+      return { models: [], errorCode: 'local_only', status: { ...this.states[id], connected: false, message: new EngineError('local_only').message } }
+    const engine = this.engines.get(id)!
+    this.syncStatus(engine)
     const inflight = this.pending.get(id)
     if (inflight) return inflight
     if (!force && (this.cache.get(id)?.expires ?? 0) > Date.now()) return this.catalog(id)
-    const engine = this.engines.get(id)!
-    const job = (async () => {
+    // Publish the job before invoking the engine, including synchronous failures and initialization events.
+    const job: Promise<Catalog> = Promise.resolve().then(async () => {
       try {
         const models = await engine.models()
+        // A CLI may have been replaced while the metadata process was running.
+        if (this.pending.get(id) === job) this.syncStatus(engine)
+        if (this.pending.get(id) !== job) return this.list(id)
         if (!models.length) throw new EngineError('engine_unavailable')
         this.catalogErrors.delete(id)
         this.cache.set(id, { models, expires: Date.now() + 360000 })
-        const connected = this.offline || id === 'doubao-cli' || this.states[id].connected
+        const connected = this.offline || engine.catalogConfirmsAuth === true || this.states[id].connected
         this.states[id] = {
           ...this.states[id],
-          ...engine.status?.(),
           available: true,
           connected,
           modelsCount: models.length,
@@ -237,16 +261,17 @@ export class StructuredEngineRegistry {
                 : hint(id)
         }
       } catch (error) {
+        if (this.pending.get(id) !== job) return this.pending.get(id) ?? this.catalog(id)
         this.cache.delete(id)
         this.catalogErrors.set(id, this.failure(id, engineFailure(error)))
       }
       return this.catalog(id)
-    })()
+    })
     this.pending.set(id, job)
     try {
       return await job
     } finally {
-      this.pending.delete(id)
+      if (this.pending.get(id) === job) this.pending.delete(id)
     }
   }
   private failure(id: EngineId, error: EngineError) {
@@ -262,17 +287,14 @@ export class StructuredEngineRegistry {
   async resolve(selection: EngineSelection): Promise<EngineSelection> {
     this.assertCloud()
     const { engineId, modelId, effort } = engineSelectionSchema.parse(selection)
-    let models = this.catalog(engineId).models
-    if (modelId === 'auto') {
-      const catalog = await this.list(engineId)
-      models = catalog.models
-      if (!models.length) throw this.catalogErrors.get(engineId) ?? new EngineError('engine_unavailable')
-    }
+    const { models } = await this.list(engineId)
+    if (modelId === 'auto' && !models.length) throw this.catalogErrors.get(engineId) ?? new EngineError('engine_unavailable')
     const model = modelId === 'auto' ? (models.find((m) => m.isDefault) ?? models[0]) : models.find((m) => m.id === modelId)
     const actual = model?.id ?? modelId
     if (model?.visionSupport === 'unsupported' || this.vision.get(engineId + ':' + actual) === 'unsupported')
       throw new EngineError('engine_vision')
-    return { engineId, modelId: actual, effort: model && !model.efforts.length ? '' : effort }
+    const normalized = model && (!effort || !model.efforts.includes(effort)) ? model.defaultEffort : effort
+    return { engineId, modelId: actual, effort: normalized }
   }
   turns(id: EngineId, onModel: (model: string) => void): StructuredTurns {
     const engine = this.engines.get(id)!

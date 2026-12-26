@@ -3,6 +3,7 @@ import type { MuseAgentCapabilities } from '@shared/types/domain'
 import type { CodexAppServerManager, CodexProtocolMessage } from '../ai/codex/CodexAppServerManager'
 import type { MuseToolExecutionContext, MuseToolRegistry } from './MuseToolRegistry'
 import { MUSE_AGENT_INSTRUCTIONS } from './museAgentInstructions'
+import { isDynamicToolsUnsupported } from '../ai/codex/codexProtocolErrors'
 
 interface BridgeThreadInput { modelId: string; workspacePath: string }
 interface BridgeTurnInput {
@@ -50,6 +51,7 @@ export class CodexToolBridge {
       this.dynamicToolsSupported = true; this.unavailableReason = null
       return { threadId: result.thread.id, toolsEnabled: true }
     } catch (error) {
+      if (!isDynamicToolsUnsupported(error)) throw error
       this.dynamicToolsSupported = false
       this.unavailableReason = `当前 Codex Runtime 暂不支持 Muse 操作工具：${error instanceof Error ? error.message : String(error)}`
       const result = await this.manager.protocolRequest<{ thread: { id: string } }>('thread/start', this.threadParams(input, false), 30_000)
@@ -108,13 +110,13 @@ export class CodexToolBridge {
     return {
       model: input.modelId, cwd: input.workspacePath, approvalPolicy: 'never', sandbox: 'read-only', ephemeral: false,
       environments: [], serviceName: 'muse_visual_library_agent', baseInstructions: MUSE_AGENT_INSTRUCTIONS,
-      developerInstructions: this.developerInstructions(), config: museAgentFeatureConfig(),
+      developerInstructions: this.developerInstructions(withTools), config: museAgentFeatureConfig(),
       ...(withTools ? { dynamicTools: this.registry.specs().map((tool) => ({ type: 'function', name: `muse_${tool.name}`, description: tool.description, inputSchema: tool.inputSchema, deferLoading: false })) } : {})
     }
   }
 
-  private developerInstructions(): string {
-    return this.dynamicToolsSupported ? 'Use only tools whose names start with muse_ for application tasks. Do not use shell, files, source code, browser, apps, or coding tools.' :
+  private developerInstructions(withTools = this.dynamicToolsSupported): string {
+    return withTools ? 'Use only tools whose names start with muse_ for application tasks. Do not use shell, files, source code, browser, apps, or coding tools.' :
       'Muse operation tools are unavailable in this runtime. Do not guess library facts or claim to have changed anything; explain the capability limitation.'
   }
 

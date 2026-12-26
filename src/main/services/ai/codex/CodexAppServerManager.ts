@@ -1,9 +1,10 @@
 import { CodexTurnScheduler, type TurnPriority } from './CodexTurnScheduler'
 import { EventEmitter } from 'node:events'
-import { copyFile, mkdir, readdir, stat } from 'node:fs/promises'
+import { mkdir } from 'node:fs/promises'
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process'
 import { createInterface } from 'node:readline'
-import { dirname, join } from 'node:path'
+import { CodexRuntimeResolver, type CodexRuntime } from './codexRuntimeResolver'
+import { isCodexServiceError } from './codexProtocolErrors'
 import type { AIModelInfo, CodexAccountState, CodexLoginStartResult, CodexUsageState } from '@shared/types/domain'
 import { MuseError } from '../../../errors'
 import { logger, serializeError } from '../../../logger'
@@ -74,8 +75,12 @@ export class CodexAppServerManager {
   private readonly cancelledTurns = new Set<string>()
   private readonly completedTurns = new Map<string, TurnCompletion>()
   private readonly turnWaiters = new Map<string, { resolve(value: TurnCompletion): void; reject(error: Error): void }>()
+  private readonly resolver = new CodexRuntimeResolver({ warn: (message, error) => logger.debug(message, error) })
+  private readonly failedRuntimes = new Set<string>()
+  private status: 'stopped' | 'starting' | 'ready' = 'stopped'
   private starting: Promise<void> | null = null
   private runtimeVersion: string | null = null
+  private activeFingerprint: string | null = null
   private shuttingDown = false
   private serverRequestHandler: CodexServerRequestHandler | null = null
 
@@ -148,9 +153,12 @@ export class CodexAppServerManager {
         capabilities: { vision: true, structuredOutput: true, text: true, local: false },
         capabilitySource: 'reported' as const,
         isDefault: Boolean(model.isDefault),
-        defaultReasoningEffort: String(model.defaultReasoningEffort ?? 'low'),
+        defaultReasoningEffort: String(model.defaultReasoningEffort ?? ''),
         supportedReasoningEfforts: Array.isArray(model.supportedReasoningEfforts)
-          ? model.supportedReasoningEfforts.map((item) => String((item as Record<string, unknown>).reasoningEffort))
+          ? model.supportedReasoningEfforts.flatMap((item) => {
+              const value = typeof item === 'string' ? item : item?.reasoningEffort
+              return typeof value === 'string' && value ? [value] : []
+            })
           : []
       })) as AIModelInfo[]
   }
@@ -216,7 +224,7 @@ export class CodexAppServerManager {
       ephemeral: true,
       baseInstructions: input.baseInstructions,
       environments: [],
-      config: { features: { shell_tool: false, apps: false, browser_use: false, computer_use: false, plugins: false, multi_agent: false, image_generation: false } },
+      config: { features: { shell_tool: false, apps: false, browser_use: false, computer_use: false, plugins: false, multi_agent: false, multi_agent_v2: false, image_generation: false } },
       developerInstructions: (input.purpose === 'hunt-plan' ? 'Plan a visual search from the supplied reference images and request.'
         : input.purpose === 'prompt-brief' ? 'Synthesize structured image-generation prompts and a five-dimension visual breakdown from the supplied reference images and optional user focus.'
         : input.images ? 'Only classify the supplied localImage inputs.' : input.purpose ?? 'Parse only the supplied search sentence.') +
@@ -246,7 +254,7 @@ export class CodexAppServerManager {
         approvalPolicy: 'never',
         sandboxPolicy: { type: 'readOnly', networkAccess: false },
         model: input.modelId,
-        effort: input.effort,
+        ...(input.effort?.trim() ? { effort: input.effort.trim() } : {}),
         summary: 'none',
         outputSchema: input.outputSchema
       }, 15_000)
@@ -277,6 +285,7 @@ export class CodexAppServerManager {
       await new Promise<void>((resolve) => setTimeout(resolve, 25))
     }
     const child = this.process
+    this.status = 'stopped'
     this.process = null
     if (child && child.exitCode === null) {
       const exited = new Promise<void>((resolveExit) => child.once('exit', () => resolveExit()))
@@ -287,35 +296,104 @@ export class CodexAppServerManager {
   }
 
   private async ensureStarted(): Promise<void> {
-    if (this.process && !this.process.killed) return
-    this.starting ??= this.start().finally(() => { this.starting = null })
-    return this.starting
+    if (!this.shuttingDown && !this.starting && this.status !== 'ready') {
+      this.status = 'starting'
+      this.starting = this.start().finally(() => {
+        this.starting = null
+        if (this.status !== 'ready') this.status = 'stopped'
+      })
+    }
+    if (this.starting) await this.starting
+    if (this.shuttingDown || this.status !== 'ready' || !this.process || this.process.killed) {
+      throw new MuseError('CODEX_APP_SERVER_UNAVAILABLE', 'Codex App Server 不可用')
+    }
   }
 
   private async start(): Promise<void> {
-    const binary = await resolveCodexBinary(this.options)
-    this.shuttingDown = false
-    this.process = spawn(binary, ['app-server', '--stdio'], {
+    const candidates = await this.resolver.resolve(this.options)
+    let lastError: unknown
+    for (const candidate of candidates) {
+      if (this.shuttingDown) break
+      if (this.failedRuntimes.has(candidate.fingerprint)) continue
+      try {
+        await this.resolver.assertUnchanged(candidate)
+        if (this.shuttingDown) break
+        const child = await this.initialize(candidate)
+        if (this.process !== child || child.killed || this.shuttingDown) {
+          throw new MuseError('CODEX_INITIALIZE_ERROR', 'Codex App Server 初始化期间已退出')
+        }
+      } catch (error) {
+        const child = this.process
+        if (child) this.disconnect(child, error instanceof Error ? error : new Error(String(error)))
+        if (this.shuttingDown) throw error
+        if (error instanceof MuseError && error.code === 'CODEX_RPC_ERROR' && isCodexServiceError(error)) {
+          throw new MuseError('CODEX_INITIALIZE_ERROR', error.message, error.details)
+        }
+        this.failedRuntimes.add(candidate.fingerprint)
+        lastError = error
+        logger.warn('Codex runtime failed to initialize', { binary: candidate.binary, ...serializeError(error) })
+        continue
+      }
+      const changed = this.runtimeVersion !== candidate.version || this.activeFingerprint !== candidate.fingerprint
+      this.activeFingerprint = candidate.fingerprint
+      this.runtimeVersion = candidate.version
+      this.status = 'ready'
+      if (changed || lastError) this.events.emit('changed')
+      return
+    }
+    throw lastError ?? new MuseError('CODEX_RUNTIME_MISSING', '未找到可启动的完整官方 Codex runtime，请安装或更新 Codex / ChatGPT Desktop')
+  }
+
+  private async initialize(candidate: CodexRuntime): Promise<ChildProcessWithoutNullStreams> {
+    const child = spawn(candidate.binary, ['app-server', '--stdio'], {
       cwd: this.options.userDataPath,
       env: process.env,
       windowsHide: true,
       stdio: ['pipe', 'pipe', 'pipe']
     })
-    createInterface({ input: this.process.stdout }).on('line', (line) => this.handleLine(line))
-    this.process.stderr.setEncoding('utf8')
-    this.process.stderr.on('data', (chunk) => logger.debug('Codex App Server', { message: String(chunk).trim() }))
-    this.process.once('exit', (code, signal) => {
-      const unexpected = !this.shuttingDown
-      this.process = null
-      this.rejectAll(new MuseError('CODEX_APP_SERVER_CRASH', `Codex App Server 已退出 (${code ?? signal ?? 'unknown'})`))
-      if (unexpected) { logger.error('Codex App Server exited', { code, signal }); this.events.emit('changed') }
+    this.process = child
+    const onError = (error: Error) => this.disconnect(child, error)
+    child.once('error', onError)
+    child.once('exit', (code, signal) => {
+      if (this.process !== child) return
+      this.disconnect(child, new MuseError('CODEX_APP_SERVER_CRASH', `Codex App Server 已退出 (${code ?? signal ?? 'unknown'})`))
     })
-    const initialized = await this.request<{ userAgent?: string }>('initialize', {
+    child.stdin.on('error', onError)
+    child.stdout.on('error', onError)
+    child.stderr.on('error', onError)
+    const lines = createInterface({ input: child.stdout })
+    lines.on('error', onError)
+    lines.on('line', (line) => {
+      if (this.process === child) this.handleLine(line)
+    })
+    child.stderr.setEncoding('utf8')
+    child.stderr.on('data', (chunk) => logger.debug('Codex App Server', { message: String(chunk).trim() }))
+    const initialized = await this.request<object>('initialize', {
       clientInfo: { name: 'muse_visual_library', title: 'Muse', version: '0.1.0' },
       capabilities: { experimentalApi: true, requestAttestation: false }
-    })
+    }, 12_000)
+    if (!initialized || typeof initialized !== 'object' || Array.isArray(initialized) ||
+        this.process !== child || !child.stdin.writable || child.killed || this.shuttingDown) {
+      throw new MuseError('CODEX_INITIALIZE_ERROR', 'Codex App Server 初始化失败')
+    }
     this.write({ method: 'initialized', params: {} })
-    this.runtimeVersion = initialized.userAgent?.match(/(?:Codex Desktop|codex(?:-cli|_cli_rs)?)[\s\/]v?([^\s/]+)/i)?.[1] ?? initialized.userAgent ?? null
+    return child
+  }
+
+  private disconnect(child: ChildProcessWithoutNullStreams, error: Error) {
+    if (this.process !== child) return
+    this.process = null
+    this.rejectAll(error)
+    if (child.exitCode === null && !child.signalCode && !child.killed) {
+      try { child.kill() } catch (cause) { logger.warn('Codex child cleanup failed', serializeError(cause)) }
+    }
+    if (this.status === 'ready') {
+      this.status = 'stopped'
+      if (!this.shuttingDown) {
+        logger.error('Codex App Server disconnected', serializeError(error))
+        this.events.emit('changed')
+      }
+    }
   }
 
   private handleLine(line: string): void {
@@ -326,8 +404,10 @@ export class CodexAppServerManager {
       const waiter = this.pending.get(message.id)
       if (!waiter) return
       clearTimeout(waiter.timer); this.pending.delete(message.id)
-      if (message.error) waiter.reject(new MuseError('CODEX_RPC_ERROR', message.error.message, message.error.code === 429 ? 429 : message.error.data))
-      else waiter.resolve(message.result)
+      if (message.error) {
+        const { code, message: description, data } = message.error
+        waiter.reject(new MuseError('CODEX_RPC_ERROR', description, code >= 400 && code < 600 ? code : data))
+      } else waiter.resolve(message.result)
       return
     }
     if (message.method === 'item/completed') {
@@ -353,16 +433,22 @@ export class CodexAppServerManager {
         this.write({ id: message.id, error: { code: -32601, message: 'Muse client does not expose this server-requested tool' } })
         return
       }
+      const child = this.process
+      const reply = (response: object) => {
+        if (this.process === child) this.write({ id: message.id, ...response })
+      }
       void this.serverRequestHandler({ method: message.method, params: message.params, id: message.id }).then(
-        (result) => this.write({ id: message.id, result }),
-        (error) => this.write({ id: message.id, error: { code: -32000, message: error instanceof Error ? error.message : String(error) } })
+        (result) => reply({ result }),
+        (error) => reply({ error: { code: -32000, message: error instanceof Error ? error.message : String(error) } })
       )
     }
   }
 
   private request<T = unknown>(method: string, params?: unknown, timeoutMs = 30_000): Promise<T> {
     if (this.shuttingDown) return Promise.reject(new MuseError('CODEX_APP_SERVER_UNAVAILABLE', 'Muse is shutting down the Codex App Server'))
-    if (!this.process?.stdin.writable) return Promise.reject(new MuseError('CODEX_APP_SERVER_UNAVAILABLE', 'Codex App Server 不可用'))
+    if (!this.process?.stdin.writable || (method !== 'initialize' && this.status !== 'ready')) {
+      return Promise.reject(new MuseError('CODEX_APP_SERVER_UNAVAILABLE', 'Codex App Server 不可用'))
+    }
     return new Promise<T>((resolveRequest, rejectRequest) => {
       const id = ++this.requestId
       const timer = setTimeout(() => { this.pending.delete(id); rejectRequest(new MuseError('CODEX_RPC_TIMEOUT', `${method} 超时`)) }, timeoutMs)
@@ -377,6 +463,7 @@ export class CodexAppServerManager {
     signal?.throwIfAborted()
     const completed = this.completedTurns.get(turnId)
     if (completed) return Promise.resolve(completed)
+    if (this.status !== 'ready') return Promise.reject(new MuseError('CODEX_APP_SERVER_CRASH', 'Codex App Server 已退出'))
     return new Promise((resolveTurn, rejectTurn) => {
       const abort = (): void => { this.turnWaiters.delete(turnId); rejectTurn(new MuseError('AI_CANCELLED', 'Codex 图片识别已取消')) }
       signal?.addEventListener('abort', abort, { once: true })
@@ -409,46 +496,4 @@ export class CodexAppServerManager {
   }
 }
 
-async function resolveCodexBinary(options: CodexManagerOptions): Promise<string> {
-  const explicit = process.env.MUSE_CODEX_BINARY?.trim()
-  const candidates = [
-    explicit,
-    join(options.resourcesPath, 'codex', process.platform === 'win32' ? 'codex.exe' : 'codex'),
-    process.platform === 'win32' ? join(process.env.USERPROFILE ?? '', '.codex', 'plugins', '.plugin-appserver', 'codex.exe') : null,
-    options.projectRoot ? join(options.projectRoot, 'vendor', 'codex', `${process.platform}-${process.arch}`, process.platform === 'win32' ? 'codex.exe' : 'codex') : null,
-    options.projectRoot ? join(options.projectRoot, '.qa-codex.exe') : null
-  ].filter((value): value is string => Boolean(value))
-  for (const candidate of candidates) if (await runtimeIsComplete(candidate)) return candidate
-  if (process.platform !== 'win32') return 'codex'
-
-  const programFiles = process.env.ProgramFiles || 'C:\\Program Files'
-  const packagesRoot = join(programFiles, 'WindowsApps')
-  let packages: string[] = []
-  try { packages = await readdir(packagesRoot) } catch { /* handled below */ }
-  const matches = packages.filter((name) => /^OpenAI\.Codex_.*_x64__2p2nqsd0c76g0$/i.test(name)).sort().reverse()
-  for (const name of matches) {
-    const source = join(packagesRoot, name, 'app', 'resources', 'codex.exe')
-    if (!await runtimeIsComplete(source)) continue
-    const destinationRoot = join(options.userDataPath, 'codex-runtime', name)
-    const destination = join(destinationRoot, 'codex.exe')
-    await mkdir(destinationRoot, { recursive: true })
-    for (const executable of codexRuntimeExecutables()) {
-      const sourceExecutable = join(dirname(source), executable)
-      const destinationExecutable = join(destinationRoot, executable)
-      if (await exists(sourceExecutable) && !await exists(destinationExecutable)) await copyFile(sourceExecutable, destinationExecutable)
-    }
-    return destination
-  }
-  throw new MuseError('CODEX_RUNTIME_MISSING', '未找到完整的官方 Codex App Server runtime，请安装或更新 Codex / ChatGPT Desktop')
-}
-
-async function exists(path: string): Promise<boolean> { try { await stat(path); return true } catch { return false } }
-async function runtimeIsComplete(binary: string): Promise<boolean> {
-  if (!await exists(binary)) return false
-  if (process.platform !== 'win32') return true
-  return exists(join(dirname(binary), 'codex-code-mode-host.exe'))
-}
-function codexRuntimeExecutables(): string[] {
-  return ['codex.exe', 'codex-code-mode-host.exe', 'codex-command-runner.exe', 'codex-windows-sandbox-setup.exe']
-}
 function numberOrNull(value: unknown): number | null { return typeof value === 'number' && Number.isFinite(value) ? value : null }

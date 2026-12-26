@@ -459,28 +459,41 @@ export function registerIpc(dependencies: IpcDependencies): void {
   handle(IPC.desktop.inspectLibraryHealth, z.undefined(), () => dependencies.libraryHealth.inspect())
   handle(IPC.desktop.cleanupOrphanThumbnails, z.undefined(), () => dependencies.libraryHealth.cleanupOrphanThumbnails())
   handle(IPC.desktop.compactDatabase, z.undefined(), () => dependencies.libraryHealth.compactDatabase())
-  ipcMain.handle(IPC.desktop.backupLibrary, async () => {
+  handle(IPC.desktop.getBackupInfo, z.undefined(), () => dependencies.libraryTransfer.getBackupInfo())
+  handle(IPC.desktop.backupLibrary, z.enum(['full', 'incremental']).default('full'), async mode => {
     const selected = await dialog.showOpenDialog({
-      title: '选择 Muse Library 备份保存位置',
+      title: mode === 'incremental' ? '选择新增素材备份保存位置' : '选择 Muse Library 备份保存位置',
       buttonLabel: '备份到这里',
       properties: ['openDirectory', 'createDirectory']
     })
     if (selected.canceled || !selected.filePaths[0]) return null
-    try { return await dependencies.libraryTransfer.backupTo(selected.filePaths[0]) }
-    catch (error) {
-      logger.error('Library backup failed', serializeError(error))
-      throw toPublicError(error)
+    const parent = selected.filePaths[0]
+    try {
+      return await dependencies.libraryTransfer.backupTo(parent, mode)
+    } catch (error) {
+      if (!(error instanceof MuseError) || error.code !== 'NO_TARGET_BASELINE') throw error
+      const choice = await dialog.showMessageBox({
+        type: 'question', title: '首次备份到此位置', message: error.message,
+        detail: '选择一份已有完整备份，只导出其中没有的素材。也可以在此位置创建完整备份。',
+        buttons: ['选择已有完整备份作为参照', '改为备份整个 Library', '取消'],
+        defaultId: 0, cancelId: 2, noLink: true
+      })
+      if (choice.response === 1) return dependencies.libraryTransfer.backupTo(parent, 'full')
+      if (choice.response !== 0) return null
+      const referencePath = await dependencies.libraryLocation.chooseExisting('reference')
+      if (!referencePath) return null
+      return dependencies.libraryTransfer.backupTo(parent, 'incremental', { referencePath })
     }
   })
   ipcMain.handle(IPC.desktop.mergeLibrary, async () => {
-    const selected = await dependencies.libraryLocation.chooseExisting()
+    const selected = await dependencies.libraryLocation.chooseExisting('merge')
     if (!selected) return null
     if (selected === dependencies.library.root) throw new Error('不能把当前 Library 合并到自身')
     const confirmation = await dialog.showMessageBox({
       type: 'question',
       title: '增量合并 Library',
       message: '把这份 Library 合并到当前 Library？',
-      detail: `来源：\n${selected}\n\nMuse 会按图片内容去重：已有图片不会再次复制，只合并收藏、标签、分组、网页来源和较新的 AI 数据；新图片才会加入。开始前会自动备份当前数据库。`,
+      detail: `来源：\n${selected}\n\nMuse 会按图片内容去重：重复素材会合并备注、收藏、标签、分组、网页来源和较新的 AI 数据，并修复缺失的原图。开始前会自动备份当前数据库。`,
       buttons: ['开始合并', '取消'],
       defaultId: 0,
       cancelId: 1,
@@ -497,7 +510,7 @@ export function registerIpc(dependencies: IpcDependencies): void {
     }
   })
   ipcMain.handle(IPC.desktop.openExistingLibrary, async () => {
-    const selected = await dependencies.libraryLocation.chooseExisting()
+    const selected = await dependencies.libraryLocation.chooseExisting('open')
     if (!selected) return { switched: false }
     const validation = validateExistingLibrary(selected)
     if (!validation.valid) throw new Error(validation.message)

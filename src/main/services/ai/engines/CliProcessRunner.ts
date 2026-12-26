@@ -1,37 +1,15 @@
 import { spawn } from 'node:child_process'
-import { existsSync, readFileSync, mkdirSync, lstatSync } from 'node:fs'
+import { mkdirSync, lstatSync } from 'node:fs'
 import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir, homedir } from 'node:os'
-import { delimiter, isAbsolute, join } from 'node:path'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
 import sharp from 'sharp'
 import { EngineError, engineFailure, type Turn } from './StructuredEngine'
+import { locate, type Cli } from './cliLocator'
+export { locate, type Cli } from './cliLocator'
 
-export type Cli = 'doubao' | 'codebuddy' | 'opencli'
-const packages = { opencli: '@jackwener/opencli', doubao: '@bytedance/doubao-cli', codebuddy: '@tencent-ai/codebuddy-code' }
-const entries = { opencli: 'dist/src/main.js', doubao: 'scripts/run.cjs', codebuddy: 'bin/codebuddy' }
-export function locate(name: Cli) {
-  const paths = [
-    ...(process.env.PATH ?? '').split(delimiter),
-    join(homedir(), 'AppData/Roaming/npm'),
-    join(homedir(), '.agent-reach/tools/npm-global')
-  ]
-    .map((p) => p.replace(/^"|"$/g, ''))
-    .filter((p) => isAbsolute(p))
-  const node = paths.map((p) => join(p, process.platform === 'win32' ? 'node.exe' : 'node')).find((p) => existsSync(p))
-  if (!node) return
-  for (const root of paths) {
-    const dir = join(root, 'node_modules', packages[name])
-    const entry = join(dir, entries[name])
-    if (!existsSync(entry)) continue
-    try {
-      const pkg = JSON.parse(readFileSync(join(dir, 'package.json'), 'utf8'))
-      if (pkg.name === packages[name]) return { node, entry, version: String(pkg.version).match(/^[\d.]+/)?.[0] }
-    } catch {
-      /* not an installed official package */
-    }
-  }
-}
+const outputLimit = 8 * 1024 * 1024
 export async function isolated<T>(cb: (dir: string) => Promise<T>) {
   const dir = await mkdtemp(join(tmpdir(), 'muse-ai-'))
   try {
@@ -55,6 +33,8 @@ export interface CliSession {
 }
 interface Options {
   cwd: string
+  env?: Record<string, string>
+  mergeStderrOnSuccess?: boolean
   failure?: (stdout: string, stderr: string) => Error
   beforeStart?: () => void
   signal?: AbortSignal
@@ -100,6 +80,7 @@ export class CliProcessRunner {
       // Never use a batch shim: schema, paths and model IDs are independent argv entries.
       const child = spawn(command.node, [command.entry, ...args], {
         cwd: host,
+        env: options.env ? { ...process.env, ...options.env } : process.env,
         shell: false,
         windowsHide: true,
         detached: process.platform !== 'win32',
@@ -146,13 +127,15 @@ export class CliProcessRunner {
         if (!stopping) finish(engineFailure(error))
       })
       child.stdin.on('error', () => {})
-      child.stderr.on('data', (d) => {
-        err = (err + d.toString()).slice(-4096)
+      child.stderr.setEncoding('utf8').on('data', (d: string) => {
+        if (stopping || finished) return
+        err = options.mergeStderrOnSuccess ? err + d : (err + d).slice(-4096)
+        if (err.length > outputLimit) void stop(new EngineError('engine_invalid'))
       })
       child.stdout.on('data', (d: Buffer) => {
         if (stopping || finished) return
         pending += decoder.write(d)
-        if (pending.length > 8 * 1024 * 1024) return void stop(new EngineError('engine_invalid'))
+        if (pending.length > outputLimit) return void stop(new EngineError('engine_invalid'))
         if (!session) return
         try {
           let end: number
@@ -178,6 +161,7 @@ export class CliProcessRunner {
         if (stopping) return
         pending += decoder.end()
         if (code !== 0 || session) finish(options.failure?.(pending, err) ?? engineFailure(err + ' ' + pending))
+        else if (options.mergeStderrOnSuccess && err) finish(undefined, pending ? pending + '\n' + err : err)
         else finish()
       })
       signal?.addEventListener('abort', abort, { once: true })

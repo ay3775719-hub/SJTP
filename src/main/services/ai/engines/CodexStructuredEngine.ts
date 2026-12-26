@@ -5,7 +5,7 @@ import type { CodexAppServerManager } from '../codex/CodexAppServerManager'
 import type { StructuredEngine, BatchTurn, TextTurn, EngineModel } from './StructuredEngine'
 import { modelIdSchema, effortSchema } from '@shared/schemas/hunt'
 export type HuntCodex = Pick<CodexAppServerManager, 'runBatchTurn' | 'runStructuredTextTurn'> &
-  Partial<Pick<CodexAppServerManager, 'account' | 'usage' | 'scheduler'>> & {
+  Partial<Pick<CodexAppServerManager, 'account' | 'usage' | 'scheduler' | 'getRuntimeVersion' | 'onChanged'>> & {
     listModels(): Promise<
       {
         id: string
@@ -19,20 +19,25 @@ export type HuntCodex = Pick<CodexAppServerManager, 'runBatchTurn' | 'runStructu
 export class CodexStructuredEngine implements StructuredEngine {
   readonly id = 'codex-chatgpt'
   constructor(private readonly codex: HuntCodex) {}
+  status() {
+    return { version: this.codex.getRuntimeVersion?.() ?? undefined }
+  }
   async models(): Promise<EngineModel[]> {
     const models = await this.codex.listModels()
     return models
       .filter((m) => modelIdSchema.safeParse(m.id).success)
-      .map((m) => ({
-        id: m.id,
-        name: m.name || m.id,
-        isDefault: m.isDefault,
-        visionSupport: 'direct',
-        efforts: m.supportedReasoningEfforts?.length
-          ? m.supportedReasoningEfforts.filter((x) => effortSchema.safeParse(x).success)
-          : ['low', 'medium'],
-        defaultEffort: m.defaultReasoningEffort || 'low'
-      }))
+      .map((m) => {
+        const efforts = (m.supportedReasoningEfforts ?? []).filter(x => x && effortSchema.safeParse(x).success)
+        const preferred = m.defaultReasoningEffort ?? ''
+        return {
+          id: m.id,
+          name: m.name || m.id,
+          isDefault: m.isDefault,
+          visionSupport: 'direct',
+          efforts,
+          defaultEffort: efforts.includes(preferred) ? preferred : efforts[0] ?? ''
+        }
+      })
   }
   runBatchTurn(input: BatchTurn) {
     // Library references must never reach the app server as original files.

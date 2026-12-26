@@ -8,6 +8,7 @@ import { useHuntStore, subscribeHunt } from './useHuntStore'
 import { useAssetStore } from '../../stores/useAssetStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { HuntWorkbench } from './HuntWorkbench'
+import { labelFor } from './HuntEnginePicker'
 
 const hunt = vi.hoisted(() => ({
   pickReferenceAssets: vi.fn(),
@@ -460,6 +461,55 @@ const pro = {
 const glm = { id: 'glm-5.3', name: 'GLM-5.3', efforts: ['low', 'high'], defaultEffort: 'low', visionSupport: 'direct' }
 const catalogStatus = { available: true, connected: true, message: '已登录' }
 const doubao = { engineId: 'doubao-cli', modelId: '5', effort: 'medium' }
+
+it('labels persistent effort, shows the duration hint when selected and prefixes the version once', async () => {
+  const modelId = 'gpt-6.3-astra'
+  const efforts = ['none', 'minimal', 'low', 'medium', 'high', 'xhigh', 'persistent']
+  expect(labelFor({ engineId: 'codex-chatgpt', modelId, effort: 'persistent' })).toBe('Codex · gpt-6.3-astra · 持续思考')
+  hunt.listEngineModels.mockResolvedValue({
+    models: [{ id: modelId, name: modelId, efforts, defaultEffort: 'low', visionSupport: 'direct' }],
+    status: { ...catalogStatus, version: '0.180.0-alpha.5.1' }
+  })
+  await mount()
+  await click(button('选择 AI 引擎与模型'))
+  await click(button(modelId))
+  const panel = document.querySelector('[data-engine-picker]')!
+  expect(panel.textContent).toContain(' · v0.180.0-alpha.5.1')
+  expect(panel.textContent).not.toContain('单轮耗时更长')
+  expect(panel.querySelectorAll('[aria-label="推理强度"] button')).toHaveLength(7)
+  await click(button('持续思考'))
+  expect(panel.textContent).toContain('持续思考适合复杂任务，单轮耗时更长')
+})
+
+it('uses the WorkBuddy model default until an explicit effort is selected and allows toggling it off', async () => {
+  const engineId = 'workbuddy-cli'
+  const selection = { engineId, modelId: glm.id, effort: '' } as const
+  const model = { ...glm, defaultEffort: '', efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'] }
+  hunt.listEngineModels.mockResolvedValue({ models: [model], status: catalogStatus })
+  hunt.setBrainConfig.mockResolvedValue({
+    engineId, selections: { [engineId]: selection }, statuses: { [engineId]: { ...catalogStatus, modelName: glm.name } }
+  })
+  await mount()
+  const picker = button('选择 AI 引擎与模型')
+  await click(picker)
+  await click(button('WorkBuddy'))
+  const pressed = () => document.querySelector('[aria-label="推理强度"] button[aria-pressed="true"]')
+  expect(pressed()).toBeNull()
+  await click(button(glm.name))
+  expect(pressed()).toBeNull()
+  await click(button('中'))
+  expect(pressed()).toBe(button('中'))
+  await click(button('高'))
+  expect(pressed()).toBe(button('高'))
+  await click(button('刷新模型'))
+  expect(pressed()).toBe(button('高'))
+  await click(button('高'))
+  expect(pressed()).toBeNull()
+  await click(button('应用设置'))
+  expect(hunt.setBrainConfig).toHaveBeenCalledWith(selection)
+  expect(picker.textContent).toBe('WorkBuddy · GLM-5.3')
+  expect(labelFor(selection, glm.name)).toBe('WorkBuddy · GLM-5.3')
+})
 
 it('uses a no-drag picker, preserves an existing task snapshot and isolates task overrides', async () => {
   hunt.listEngineModels.mockImplementation(async ({ engineId }) => ({

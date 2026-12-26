@@ -4,6 +4,7 @@ import { mkdir, rename, rm } from 'node:fs/promises'
 import { basename, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { nanoid } from 'nanoid'
 import type { TrashPurgeResult } from '@shared/types/domain'
+import { withLibraryFileLock } from '../filesystem/libraryFileLock'
 import type { LibraryDirectories } from '../filesystem/LibraryPaths'
 import { MuseError } from '../../errors'
 import { runTransaction } from '../../database/transaction'
@@ -34,6 +35,10 @@ export class TrashService {
   ) {}
 
   async empty(): Promise<TrashPurgeResult> {
+    return withLibraryFileLock(this.library, () => this.purge())
+  }
+
+  private async purge(): Promise<TrashPurgeResult> {
     const rows = this.db.prepare(`
       SELECT a.id,a.path AS original_path,a.size AS original_bytes,a.thumbnail_path AS asset_thumbnail_path,
         t.path AS thumbnail_path,t.bytes AS thumbnail_bytes

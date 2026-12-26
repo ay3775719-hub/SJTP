@@ -86,7 +86,8 @@ export const IPC = {
     inspectLibraryHealth: 'desktop:inspect-library-health',
     cleanupOrphanThumbnails: 'desktop:cleanup-orphan-thumbnails',
     compactDatabase: 'desktop:compact-database',
-    libraryTransferStatus: 'desktop:library-transfer-status', backupLibrary: 'desktop:backup-library', mergeLibrary: 'desktop:merge-library', openExistingLibrary: 'desktop:open-existing-library'
+    libraryTransferStatus: 'desktop:library-transfer-status', getBackupInfo: 'desktop:backup-info',
+    backupLibrary: 'desktop:backup-library', mergeLibrary: 'desktop:merge-library', openExistingLibrary: 'desktop:open-existing-library'
   },
   folders: {
     list: 'folders:list', create: 'folders:create', rename: 'folders:rename', remove: 'folders:remove',

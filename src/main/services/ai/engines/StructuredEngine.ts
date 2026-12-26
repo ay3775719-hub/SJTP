@@ -11,8 +11,9 @@ export interface StructuredTurns {
 }
 export interface StructuredEngine extends StructuredTurns {
   readonly id: EngineId
+  readonly catalogConfirmsAuth?: boolean
   models(): Promise<EngineModel[]>
-  status?(): Partial<EngineStatus>
+  status?(): Partial<EngineStatus> & { entry?: string }
 }
 export const errors = {
   engine_missing: '未安装对应 CLI，请先安装并确认 PATH。',

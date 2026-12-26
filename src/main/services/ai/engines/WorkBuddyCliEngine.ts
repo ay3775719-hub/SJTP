@@ -1,3 +1,4 @@
+import { stripVTControlCharacters } from 'node:util'
 import type { EngineModel, Turn, StructuredEngine } from './StructuredEngine'
 import { promptFor, protocolResult } from './StructuredEngine'
 import { CliProcessRunner, isolated, jpegBatch, locate } from './CliProcessRunner'
@@ -10,7 +11,7 @@ const presets = [
   'kimi-k3-1',
   'kimi-k2.8-preview',
   'minimax-m4',
-  'step-5-preview',
+  'step-5',
   'mimo-v2.6-pro',
   'deepseek-v4.1-flash',
   'glm-5.3-flash',
@@ -22,25 +23,25 @@ const presets = [
   'hy4flash-free',
   'minimax-m2.7'
 ]
+const names: Record<string, string> = {
+  'glm-': 'GLM-', 'kimi-': 'Kimi-', 'deepseek-': 'DeepSeek-',
+  'minimax-': 'MiniMax-', 'step-': 'Step-', 'mimo-': 'MiMo-'
+}
 export function workBuddyModels(help: string): EngineModel[] {
-  const ids =
-    help
-      .match(/--model\s+<model>[^\n]*?Currently supported:\s*\(([^)]+)\)/i)?.[1]
-      ?.split(',')
-      .map((x) => x.trim()) ?? []
-  return [...new Set([...ids, ...presets])]
-    .filter((id) => modelIdSchema.safeParse(id).success)
-    .map((id, index) => ({
-      id,
-      name: id.replace(/^glm-/, 'GLM-').replace(/^kimi-/, 'Kimi-'),
-      isDefault: index === 0,
-      efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
-      defaultEffort: 'medium',
-      visionSupport: 'unknown'
-    }))
+  const block = stripVTControlCharacters(help).match(/--model\s+<model>([\s\S]*?)(?=\r?\n[ \t]*-{1,2}[a-z?]|$)/i)?.[1]
+  const supported = block?.match(/Currently\s+supported:\s*\(([^)]+)\)/i)?.[1]
+  const ids = supported?.split(',').map(id => id.trim()).filter(id => modelIdSchema.safeParse(id).success)
+  return [...new Set(ids?.length ? ids : presets)].map((id, index) => ({
+    id,
+    name: id.replace(/^[a-z]+-/, prefix => names[prefix] ?? prefix),
+    isDefault: index === 0,
+    efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+    defaultEffort: '',
+    visionSupport: 'unknown'
+  }))
 }
 export function workBuddyRequest(input: Turn, images: Buffer[]) {
-  // CodeBuddy 2.186 exposes schema capture as a built-in tool. --tools "" disables it too.
+  // CodeBuddy 2.168.2+ includes the StructuredOutput tool. --tools "" disables it too.
   const args = [
     '-p',
     '--model',
@@ -73,10 +74,12 @@ export class WorkBuddyCliEngine implements StructuredEngine {
   constructor(private readonly runner = new CliProcessRunner()) {}
   status() {
     const info = locate('codebuddy')
-    return { available: !!info, version: info?.version }
+    return { available: !!info, version: info?.version, entry: info?.entry }
   }
   async models() {
-    const help = await isolated((cwd) => this.runner.run('codebuddy', ['--help'], { cwd, timeoutMs: 30000 }))
+    const help = await isolated((cwd) => this.runner.run('codebuddy', ['--help'], {
+      cwd, timeoutMs: 30000, env: { CODEBUDDY_SKIP_GIT_BASH_CHECK: '1' }, mergeStderrOnSuccess: true
+    }))
     return workBuddyModels(help)
   }
   runStructuredTextTurn(input: Turn) {

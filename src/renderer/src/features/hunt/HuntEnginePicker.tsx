@@ -1,6 +1,6 @@
 import { useEffect, useState } from 'react'
 import { ArrowClockwise, CaretDown, Check, Eye, MagnifyingGlass, SlidersHorizontal } from '@phosphor-icons/react'
-import { defaultBrain, engineNames, engineIdSchema, modelIdSchema } from '@shared/schemas/hunt'
+import { defaultBrain, defaultEngineSelection, engineNames, engineIdSchema, modelIdSchema } from '@shared/schemas/hunt'
 import type { EngineCatalog, EngineId, EngineModel, EngineSelection, HuntTask } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
@@ -16,7 +16,8 @@ const levels: Record<string, string> = {
   high: '高',
   xhigh: '极高',
   max: '最高',
-  ultra: '超高'
+  ultra: '超高',
+  persistent: '持续思考'
 }
 const labels = { direct: '支持图片', relay: '支持图片', unknown: '视觉待验证', unsupported: '仅文本' }
 export function labelFor(value: EngineSelection, name?: string) {
@@ -106,9 +107,7 @@ function Panel({ initial, onChoose, close, editingTask }: Props & { initial: Eng
     search('')
     setError('')
     reload(0)
-    select(
-      id === initial.engineId ? initial : (config?.selections[id] ?? { engineId: id, modelId: 'auto', effort: 'medium' })
-    )
+    select(id === initial.engineId ? initial : (config?.selections[id] ?? defaultEngineSelection(id)))
   }
   const choose = (m: EngineModel) => {
     select({ engineId, modelId: m.id, effort: m.defaultEffort })
@@ -178,7 +177,7 @@ function Panel({ initial, onChoose, close, editingTask }: Props & { initial: Eng
                 id: modelId,
                 name: model?.name ?? modelId,
                 efforts: model?.efforts ?? [],
-                defaultEffort: effort,
+                defaultEffort: model?.defaultEffort ?? effort,
                 visionSupport: support
               }
             ]
@@ -285,7 +284,8 @@ function Panel({ initial, onChoose, close, editingTask }: Props & { initial: Eng
               key={v}
               disabled={busy}
               aria-pressed={effort === v}
-              onClick={() => select({ ...selected, effort: v })}
+              title={model.defaultEffort === '' && effort === v ? '再次点击恢复模型默认强度' : undefined}
+              onClick={() => select({ ...selected, effort: model.defaultEffort === '' && effort === v ? '' : v })}
             >
               {levels[v] ?? v}
             </button>
@@ -328,6 +328,7 @@ function Panel({ initial, onChoose, close, editingTask }: Props & { initial: Eng
         </p>
       )}
       <p className={s.pickerHint}>
+        {effort === 'persistent' && '持续思考适合复杂任务，单轮耗时更长。'}
         {editingTask
           ? '仅更新本任务。已完成的评分会保留，剩余条目使用新设置。'
           : onChoose

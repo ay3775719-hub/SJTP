@@ -130,6 +130,51 @@ it.for(['doubao-cli', 'workbuddy-cli'] as const)('runs four gallery previews thr
   expect(repository.getQueuePause()).toMatchObject({ paused: true, reason: code })
 })
 
+it('distinguishes an authenticated catalog from quota, throttling and empty results', async (t) => {
+  const f = await huntFixture(t)
+  const engines = f.service.engines
+  const { CliStructuredAIProvider } = await import('./CliStructuredAIProvider')
+  const id = 'doubao-cli'
+  const models = vi.fn()
+    .mockResolvedValueOnce([{ id: '9', name: 'Pro', efforts: [], defaultEffort: '', visionSupport: 'unknown' }])
+    .mockRejectedValueOnce(new EngineError('engine_quota'))
+    .mockRejectedValueOnce(new EngineError('engine_rate_limit'))
+    .mockResolvedValueOnce([])
+  engines.register({
+    id, models, catalogConfirmsAuth: true, status: () => ({ version: '2.39.2' }),
+    runBatchTurn: f.batch, runStructuredTextTurn: f.codex.runStructuredTextTurn
+  })
+  const provider = new CliStructuredAIProvider(id, engines)
+  expect(await provider.testConnection()).toMatchObject({ status: 'connected', message: '豆包 CLI 已连接 · v2.39.2 · 1 个模型' })
+  for (const message of ['额度已用完', '短时并发限流']) {
+    const limited = await provider.testConnection()
+    expect(limited).toMatchObject({ status: 'rate_limited', models: [], message: expect.stringContaining(message) })
+    expect(limited.message).not.toContain('已连接')
+  }
+  expect(await provider.testConnection()).toMatchObject({ status: 'disconnected', models: [] })
+  expect(f.batch).not.toHaveBeenCalled()
+})
+
+it('keeps WorkBuddy help independent of authentication and distinguishes retired models from text-only ones', async (t) => {
+  const f = await huntFixture(t)
+  const engines = f.service.engines
+  const { CliStructuredAIProvider } = await import('./CliStructuredAIProvider')
+  const id = 'workbuddy-cli'
+  engines.register({
+    id, models: async () => [
+      { id: 'text', name: 'Text', efforts: [], defaultEffort: '', visionSupport: 'unsupported' },
+      { id: 'step-5', name: 'Step-5', efforts: ['medium'], defaultEffort: '', visionSupport: 'unknown' }
+    ],
+    runBatchTurn: f.batch, runStructuredTextTurn: f.codex.runStructuredTextTurn
+  })
+  const provider = new CliStructuredAIProvider(id, engines)
+  expect(await provider.testConnection()).toMatchObject({ status: 'disconnected', message: expect.stringContaining('登录待验证') })
+  await expect(engines.galleryModel(id, 'step-5-preview')).rejects.toMatchObject({ code: 'engine_unavailable' })
+  await expect(engines.galleryModel(id, 'text')).rejects.toMatchObject({ code: 'engine_vision' })
+  await expect(engines.galleryModel(id, 'auto')).resolves.toEqual({ engineId: id, modelId: 'step-5', effort: '' })
+  expect(f.batch).not.toHaveBeenCalled()
+})
+
 it('reports missing or logged-out CLIs without accepting a secret or guessing a second engine', async (t) => {
   const f = await huntFixture(t)
   const engines = f.service.engines

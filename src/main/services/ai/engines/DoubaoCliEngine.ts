@@ -18,20 +18,30 @@ export function parseDoubaoModels(output: string): EngineModel[] {
   const row = z.object({
     id: modelIdSchema,
     name: z.string().min(1).max(160),
-    efforts: z.array(effortSchema).default([]),
-    default_effort: effortSchema.optional(),
+    efforts: z.array(z.unknown()).default([]),
+    default_effort: effortSchema.nullish().catch(null),
     is_default: z.boolean().optional()
   })
-  const parsed = z.object({ models: z.array(row) }).safeParse(protocolResult(output))
+  const parsed = z.object({ models: z.array(z.unknown()) }).safeParse(protocolResult(output))
   if (!parsed.success) throw new EngineError('engine_invalid')
-  return parsed.data.models.map((m) => ({
-    id: m.id,
-    name: m.name,
-    efforts: m.efforts,
-    defaultEffort: m.default_effort ?? m.efforts[0] ?? '',
-    isDefault: m.is_default,
-    visionSupport: 'unknown'
-  }))
+  const models: EngineModel[] = []
+  for (const value of parsed.data.models) {
+    const result = row.safeParse(value)
+    if (!result.success) continue
+    const m = result.data
+    const efforts = m.efforts.filter((x): x is string => !!x && effortSchema.safeParse(x).success)
+    const preferred = m.default_effort ?? ''
+    models.push({
+      id: m.id,
+      name: m.name,
+      efforts,
+      defaultEffort: efforts.includes(preferred) ? preferred : efforts[0] ?? '',
+      isDefault: m.is_default,
+      visionSupport: 'unknown'
+    })
+  }
+  if (!models.length) throw new EngineError('engine_invalid')
+  return models
 }
 type Send = (message: object) => void
 const call = z.object({
@@ -144,10 +154,11 @@ export class DoubaoSession {
 }
 export class DoubaoCliEngine implements StructuredEngine {
   readonly id = 'doubao-cli'
+  readonly catalogConfirmsAuth = true
   constructor(private readonly runner = new CliProcessRunner()) {}
   status() {
     const info = locate('doubao')
-    return { available: !!info, version: info?.version }
+    return { available: !!info, version: info?.version, entry: info?.entry }
   }
   async models() {
     return parseDoubaoModels(

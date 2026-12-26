@@ -58,7 +58,7 @@ Existing Libraries using `muse.sqlite3` remain supported.
 
 ## Library backup, migration and incremental merge
 
-Muse stores originals and all organization state inside one Library. Use **Settings → Library 备份与迁移 → 备份整个 Library** before moving to another computer. The backup contains:
+Muse stores originals and all organization state inside one Library. Use **Settings → Library 备份与同步 → 备份整个 Library** before moving to another computer. The backup contains:
 
 - original image files;
 - the SQLite snapshot with folders, folder membership, tags, favorites, Smart Collections, AI metadata, web provenance and local embeddings;
@@ -66,7 +66,13 @@ Muse stores originals and all organization state inside one Library. Use **Setti
 
 On the other computer, install Muse and choose **打开已有 Library** when you want to replace the current Library completely. Managed absolute paths are rebased automatically when the Library is moved to another directory or drive. Cache and nested historical backups are intentionally not copied.
 
-For ongoing work on two computers, create a fresh full backup on one computer, move that backup to the other computer, then choose **Settings → Library 备份与同步 → 合并另一份 Library**. Muse compares the SHA-256 content hash of every original image, copies only new images, and merges folders, tags, favorites, ratings, sources and AI metadata for duplicates. The same Library can be merged repeatedly: already imported images and relationships are skipped, and Muse creates a database restore point under `backups/` before each merge.
+Choose **只备份新增素材** and select a destination. Muse checks completed backups directly inside that folder. Each drive has independent history. If a package disappears, the next increment includes its uncovered originals. A legacy v1 full backup is recognized automatically when it shares active, available images with this Library. At a new location you can choose an existing full backup as a reference, make a full backup there, or cancel. Keep the reference accessible for subsequent checks.
+
+Full backups include the trash. Increments contain only new active originals and their associated folders, tags, notes, video durations, AI data, sources and available thumbnails. Missing or empty originals and trashed assets remain eligible after restoration. Changes to existing photos, deletions and Library-wide settings require a fresh full backup.
+
+Keep the full backup and subsequent increments. Open the full Library first, then merge each increment in order. An increment is a self-contained merge source, and cannot be opened as a Library. Muse checks both the v2 manifest and the internal database marker and ignores unfinished exports.
+
+To add a backup to an existing Library on another computer, choose **Settings → Library 备份与同步 → 合并另一份 Library**. Muse compares the SHA-256 content hash of every original image, copies new images, repairs missing originals, and merges notes, folders, tags, favorites, ratings, sources and AI metadata for duplicates. The same Library can be merged repeatedly: already imported images and relationships are skipped, and Muse creates a database restore point under `backups/` before each merge.
 
 Repeat the same process in the other direction when you want to bring the combined changes back. Do not open the same SQLite Library from two computers at the same time through a cloud-synced folder.
 

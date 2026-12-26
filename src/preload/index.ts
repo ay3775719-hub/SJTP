@@ -139,7 +139,8 @@ const api: MuseAPI = {
     openLibraryFolder: () => ipcRenderer.invoke(IPC.desktop.openLibraryFolder),
     getPlatform: () => ipcRenderer.invoke(IPC.desktop.getPlatform),
     libraryTransferStatus: () => ipcRenderer.invoke(IPC.desktop.libraryTransferStatus),
-    backupLibrary: () => ipcRenderer.invoke(IPC.desktop.backupLibrary),
+    getBackupInfo: () => ipcRenderer.invoke(IPC.desktop.getBackupInfo),
+    backupLibrary: (mode = 'full') => ipcRenderer.invoke(IPC.desktop.backupLibrary, mode),
     mergeLibrary: () => ipcRenderer.invoke(IPC.desktop.mergeLibrary),
     openExistingLibrary: () => ipcRenderer.invoke(IPC.desktop.openExistingLibrary)
   },

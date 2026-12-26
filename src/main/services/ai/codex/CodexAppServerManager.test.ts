@@ -23,11 +23,11 @@ function fixture(message: string, info?: unknown) {
     request,
     waitForTurn: async () => ({ status: 'failed', error: { message, codexErrorInfo: info } })
   })
-  const run = (imageDetail?: 'auto' | 'low', purpose?: string) =>
+  const run = (imageDetail?: 'auto' | 'low', purpose?: string, effort = 'high') =>
     manager.runBatchTurn({
       purpose,
       modelId: 'test',
-      effort: 'high',
+      effort,
       workspacePath: tmpdir(),
       baseInstructions: 'test',
       prompt: 'test',
@@ -39,6 +39,15 @@ function fixture(message: string, info?: unknown) {
     (request.mock.calls.find(([method]) => method === 'turn/start')![1] as { input: unknown[] }).input.at(-1)
   return { run, usage, localImage, manager, request }
 }
+
+it.each(['', '   ', 'persistent'])('isolates structured threads and sends only nonempty effort %j', async effort => {
+  const f = fixture('offline')
+  await expect(f.run('auto', undefined, effort)).rejects.toThrow()
+  const params = (name: string) => f.request.mock.calls.find(([method]) => method === name)![1]
+  expect(params('thread/start')).toMatchObject({ config: { features: { multi_agent: false, multi_agent_v2: false } } })
+  if (effort.trim()) expect(params('turn/start')).toHaveProperty('effort', effort)
+  else expect(params('turn/start')).not.toHaveProperty('effort')
+})
 
 it('instructs Codex to synthesize prompts instead of classifying the references', async () => {
   const f = fixture('offline')

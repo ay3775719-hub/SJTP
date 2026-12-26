@@ -30,3 +30,16 @@ export function ensureLibrary(root: string): LibraryDirectories {
   mkdirSync(directories.backups, { recursive: true })
   return directories
 }
+
+/** Stored paths may come from either Windows or POSIX. Never follow an exported absolute path. */
+export function managedName(path: string): string {
+  const name = path.split(/[\\/]/).pop()
+  if (!name || name === '.' || name === '..' || name.includes(':')) throw new Error('无效的受管文件名')
+  return name
+}
+
+export function thumbnailPrefix(id: string): string {
+  const prefix = id.slice(0, 2)
+  if (!/^[a-zA-Z0-9_-]+$/.test(prefix)) throw new Error('无效的缩略图目录')
+  return prefix
+}

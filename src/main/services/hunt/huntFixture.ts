@@ -146,7 +146,7 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10, vi
       input.beforeTurn?.()
       return result({ ...defaultPlan('山'), suggestedTags: ['山'] })
     }),
-    listModels: async () => [{ id: 'test', isDefault: true }]
+    listModels: async () => [{ id: 'test', isDefault: true, supportedReasoningEfforts: ['low', 'medium', 'high'] }]
   }
   const opencli: HuntProvider = { ...provider }
   const emit = vi.fn()

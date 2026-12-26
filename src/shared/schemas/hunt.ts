@@ -21,6 +21,10 @@ export const engineListSchema = z.strictObject({ engineId: engineIdSchema, force
 export type EngineId = z.infer<typeof engineIdSchema>
 export type EngineSelection = z.infer<typeof engineSelectionSchema>
 export const defaultBrain: EngineSelection = { engineId: 'codex-chatgpt', modelId: 'auto', effort: 'low' }
+export function defaultEngineSelection(engineId: EngineId): EngineSelection {
+  if (engineId === defaultBrain.engineId) return defaultBrain
+  return { engineId, modelId: 'auto', effort: engineId === 'workbuddy-cli' ? '' : 'medium' }
+}
 
 export const huntUrl = z
   .string()

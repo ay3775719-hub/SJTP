@@ -584,7 +584,17 @@ export interface LibraryStats {
   trash: number
 }
 
+export type LibraryBackupMode = 'full' | 'incremental'
+export interface LibraryBackupInfo {
+  last: { targetName: string; mode: LibraryBackupMode | 'reference'; createdAt: string } | null
+  pendingCount: number
+  pendingBytes: number
+  missingCount: number
+}
+
 export interface LibraryBackupResult {
+  mode: LibraryBackupMode
+  missingCount: number
   path: string
   createdAt: string
   assetCount: number
@@ -596,6 +606,7 @@ export interface LibraryMergeResult {
   sourcePath: string
   safetyBackupPath: string
   addedAssetCount: number
+  repairedAssetCount: number
   duplicateAssetCount: number
   updatedAssetCount: number
   addedFolderCount: number

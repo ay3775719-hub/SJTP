@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { Archive, ArrowClockwise, CheckCircle, Cloud, Cpu, FolderOpen, HardDrives, Key, LockKey, Pause, Play, PlugsConnected, SignOut, Sparkle, X } from '@phosphor-icons/react'
 import { PAUSE_REASON, queueEngineName } from './StatusBars'
-import type { AIQueueStatus, AIProviderId, AIRunMode, LibraryBackupResult, LibraryMergeResult, WebCollectorStatus } from '@shared/types/domain'
+import type { AIQueueStatus, AIProviderId, AIRunMode, LibraryBackupInfo, LibraryBackupMode, LibraryBackupResult, LibraryMergeResult, WebCollectorStatus } from '@shared/types/domain'
 import { useAIStore } from '../../stores/useAIStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { museApi } from '../../api/client'
@@ -109,17 +109,40 @@ export function AISettingsDialog(): React.JSX.Element | null {
 
 function LibraryTransferSettings(): React.JSX.Element {
   const [libraryPath, setLibraryPath] = useState('')
-  const [busy, setBusy] = useState<'backup' | 'merge' | 'switch' | null>(null)
+  const [busy, setBusy] = useState<LibraryBackupMode | 'merge' | 'switch' | null>(null)
   const [result, setResult] = useState<LibraryBackupResult | null>(null)
   const [mergeResult, setMergeResult] = useState<LibraryMergeResult | null>(null)
   const [error, setError] = useState<string | null>(null)
   const [notice, setNotice] = useState<string | null>(null)
   useEffect(() => { void museApi.desktop.getLibraryPath().then(setLibraryPath) }, [])
-  const backup = async (): Promise<void> => {
-    setBusy('backup'); setError(null)
-    try { setResult(await museApi.desktop.backupLibrary()) }
-    catch (reason) { setError(reason instanceof Error ? reason.message : String(reason)) }
-    finally { setBusy(null) }
+  const [info, setInfo] = useState<LibraryBackupInfo | null>(null)
+  const [revision, setRevision] = useState(0)
+  useEffect(() => {
+    let timer: ReturnType<typeof setTimeout>
+    const unsubscribe = museApi.app.onLibraryChanged(({ kind }) => {
+      if (!['asset:created', 'asset:deleted', 'asset:restored'].includes(kind)) return
+      clearTimeout(timer)
+      timer = setTimeout(() => setRevision(value => value + 1), 500)
+    })
+    return () => { clearTimeout(timer); unsubscribe() }
+  }, [])
+  useEffect(() => {
+    if (busy) return
+    let active = true
+    void museApi.desktop.getBackupInfo().then(value => { if (active) setInfo(value) })
+      .catch(() => { if (active) setError('无法读取备份记录，请检查当前图库是否可访问。') })
+    return () => { active = false }
+  }, [busy, revision])
+  const backup = async (mode: LibraryBackupMode): Promise<void> => {
+    setBusy(mode); setError(null); setNotice(null); setResult(null); setMergeResult(null)
+    try {
+      const response = await museApi.desktop.backupLibrary(mode)
+      if (response) setResult(response)
+    } catch (reason) {
+      const message = reason instanceof Error ? reason.message : String(reason)
+      if (message.includes('NO_NEW_ASSETS')) setNotice('此位置没有可备份的新增素材。')
+      else setError(message.replace(/^Error invoking remote method '[^']+': Error: /, '').replace(/^[A-Z_]+: /, ''))
+    } finally { setBusy(null) }
   }
   const openExisting = async (): Promise<void> => {
     setBusy('switch'); setError(null); setNotice(null)
@@ -134,7 +157,7 @@ function LibraryTransferSettings(): React.JSX.Element {
     finally { setBusy(null) }
   }
   const mergeLibrary = async (): Promise<void> => {
-    setBusy('merge'); setError(null); setNotice(null); setMergeResult(null)
+    setBusy('merge'); setResult(null); setError(null); setNotice(null); setMergeResult(null)
     try {
       const response = await museApi.desktop.mergeLibrary()
       if (response) setMergeResult(response)
@@ -144,19 +167,29 @@ function LibraryTransferSettings(): React.JSX.Element {
     } finally { setBusy(null) }
   }
   return <section className="library-transfer-settings">
-    <div className="visual-index-settings-title"><div><HardDrives size={17} /><span><strong>Library 备份与同步</strong><small>两台电脑可反复增量合并，重复照片不会再次导入</small></span></div><em className="ready">本地完整保存</em></div>
+    <div className="visual-index-settings-title"><div><HardDrives size={17} /><span><strong>Library 备份与同步</strong><small>首次完整备份，以后可以只导出新增图片</small></span></div><em className="ready">本地保存</em></div>
     <div className="library-current-path" title={libraryPath}><span>当前 Library</span><strong>{libraryPath || '正在读取…'}</strong></div>
     <div className="library-transfer-actions">
-      <button className="visual-index-primary" disabled={busy !== null} onClick={() => void backup()}><Archive size={15} />{busy === 'backup' ? '正在备份…' : '备份整个 Library'}</button>
+      <button className="visual-index-primary" disabled={busy !== null} onClick={() => void backup('full')}><Archive size={15} />{busy === 'full' ? '正在完整备份…' : '备份整个 Library'}</button>
+      <button disabled={busy !== null} onClick={() => void backup('incremental')}><Archive size={15} />{busy === 'incremental' ? '正在备份新增素材…' : '只备份新增素材'}</button>
+    </div>
+    <div aria-live="polite">
+      <p className="library-transfer-hint">{!info ? '正在统计素材…' : !info.last
+        ? '点击「只备份新增素材」，Muse 会在所选位置自动查找已有完整备份。'
+        : <>上次备份至「{info.last.targetName}」· {info.last.mode === 'reference' ? '参考备份' : info.last.mode === 'full' ? '完整备份' : '新增备份'} · {new Date(info.last.createdAt).toLocaleString('zh-CN')}<br />
+          <strong>{info.pendingCount ? `可备份 ${info.pendingCount} 张新增图片 · 原图约 ${formatBytes(info.pendingBytes)}` : '暂无可备份的新增图片'}</strong></>}</p>
+      {!!info?.missingCount && <p className="library-transfer-hint">缺少 {info.missingCount} 张原图，找回后可补备份。</p>}
+    </div>
+    <p className="library-transfer-hint">新增备份只包含新图及其资料，不包含旧图的修改。各位置独立统计，缺失的备份包会在下次备份时补齐素材。请保留完整备份和之后的每一份新增备份。恢复时先打开完整库，再按顺序合并新增备份。</p>
+    <div className="library-transfer-actions">
       <button disabled={busy !== null} onClick={() => void mergeLibrary()}><ArrowClockwise size={15} />{busy === 'merge' ? '正在合并…' : '合并另一份 Library'}</button>
       <button disabled={busy !== null} onClick={() => void openExisting()}><FolderOpen size={15} />{busy === 'switch' ? '正在选择…' : '打开已有 Library'}</button>
       <button onClick={() => void museApi.desktop.openLibraryFolder()}><FolderOpen size={15} />打开当前文件夹</button>
     </div>
-    {result && <div className="library-backup-result"><CheckCircle size={16} weight="fill" /><span><strong>备份完成 · {result.assetCount.toLocaleString('zh-CN')} 项素材 · {result.folderCount.toLocaleString('zh-CN')} 个分组</strong><small>{formatBytes(result.bytes)} · {result.path}</small></span></div>}
-    {mergeResult && <div className="library-backup-result"><CheckCircle size={16} weight="fill" /><span><strong>合并完成 · 新增 {mergeResult.addedAssetCount.toLocaleString('zh-CN')} 张 · 跳过重复 {mergeResult.duplicateAssetCount.toLocaleString('zh-CN')} 张</strong><small>新增 {mergeResult.addedFolderCount} 个分组、{mergeResult.addedTagCount} 个标签{mergeResult.failureCount ? ` · ${mergeResult.failureCount} 张原图缺失` : ''}</small></span></div>}
+    {result && <div className="library-backup-result"><CheckCircle size={16} weight="fill" /><span><strong>{result.mode === 'full' ? '完整备份' : '新增备份'}完成 · {(result.assetCount - (result.mode === 'full' ? result.missingCount : 0)).toLocaleString('zh-CN')} 项素材 · {result.folderCount.toLocaleString('zh-CN')} 个分组{result.missingCount > 0 && ` · 缺少 ${result.missingCount} 张原图`}</strong><small>{formatBytes(result.bytes)} · {result.path}</small></span></div>}
+    {mergeResult && <div className="library-backup-result"><CheckCircle size={16} weight="fill" /><span><strong>合并完成 · 新增 {mergeResult.addedAssetCount.toLocaleString('zh-CN')} 张 · 重复 {mergeResult.duplicateAssetCount.toLocaleString('zh-CN')} 张{mergeResult.repairedAssetCount > 0 && ` · 修复 ${mergeResult.repairedAssetCount} 张缺失原图`}</strong><small>新增 {mergeResult.addedFolderCount} 个分组、{mergeResult.addedTagCount} 个标签{mergeResult.failureCount ? ` · ${mergeResult.failureCount} 张原图缺失` : ''}</small></span></div>}
     {notice && <p className="library-transfer-notice">{notice}</p>}
     {error && <p className="settings-error">{error}</p>}
-    <p className="library-transfer-hint">日常在两台电脑之间更新时，选择“合并另一份 Library”；只有需要完全切换资料库时才选择“打开已有 Library”。</p>
     <div className="local-privacy"><LockKey size={16} /><span>合并按原图内容识别重复项，并保留两边的收藏、标签、分组、来源与 AI 数据。开始前会自动保存当前数据库恢复点；不会上传到云端。</span></div>
   </section>
 }
@@ -191,7 +224,7 @@ function VisualIndexSettings(): React.JSX.Element {
   </section>
 }
 
-function formatBytes(bytes: number): string { return bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB` }
+function formatBytes(bytes: number): string { return bytes >= 1024 ** 3 ? `${(bytes / 1024 ** 3).toFixed(1)} GB` : bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB` }
 
 function queuePauseCopy(reason: AIQueueStatus['pauseReason']): string {
   if (reason === 'restart_checkpoint') return '上次识别尚未完成，请确认后继续使用额度。'
