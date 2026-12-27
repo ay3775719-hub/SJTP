@@ -146,7 +146,7 @@ export function PreviewOverlay(): React.JSX.Element | null {
       {isVideo
         ? <video key={asset.id} ref={videoRef} className="preview-video" crossOrigin="anonymous"
           src={asset.previewUrl} controls playsInline autoPlay loop tabIndex={0} aria-label={asset.filename}
-          onError={() => showNotice('无法播放此视频', 'error')} />
+          onError={() => showNotice('本机无法预览，原件已保留。请检查文件或换用支持该编码的播放器。', 'error')} />
         : <ImageViewer key={asset.id} asset={asset} onActions={receiveActions} />}
       <button className="preview-arrow right" onClick={() => moveFocus(1)} aria-label="下一张"><ArrowRight size={25} /></button>
     </div>

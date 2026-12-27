@@ -3,7 +3,7 @@ import { HardDrives } from '@phosphor-icons/react'
 import type { LibraryHealthReport } from '@shared/types/domain'
 import { museApi } from '../../api/client'
 
-type HealthAction = 'inspect' | 'cleanup' | 'compact'
+type HealthAction = 'inspect' | 'compact'
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
@@ -23,10 +23,6 @@ export function LibraryHealthSettings(): React.JSX.Element {
     setMessage('')
     setError('')
     try {
-      if (action === 'cleanup') {
-        const result = await museApi.desktop.cleanupOrphanThumbnails()
-        setMessage(`已清理 ${result.removedCount} 个孤儿缩略图，释放 ${formatBytes(result.freedBytes)}`)
-      }
       if (action === 'compact') {
         const result = await museApi.desktop.compactDatabase()
         setMessage(`数据库压缩完成，压缩前 ${formatBytes(result.beforeBytes)}，压缩后 ${formatBytes(result.afterBytes)}，释放 ${formatBytes(result.freedBytes)}`)
@@ -43,14 +39,12 @@ export function LibraryHealthSettings(): React.JSX.Element {
       <button type="button" className="visual-index-primary" disabled={busy !== null} onClick={() => void run('inspect')}>
         {busy === 'inspect' ? '正在检查…' : '检查素材库健康'}
       </button>
-      <button type="button" disabled={busy !== null || !report?.orphanThumbnailCount} onClick={() => void run('cleanup')}>
-        {busy === 'cleanup' ? '正在清理…' : '清理孤儿缩略图'}
-      </button>
       <button type="button" disabled={busy !== null} onClick={() => void run('compact')}>
         {busy === 'compact' ? '正在压缩…' : '压缩数据库 (VACUUM)'}
       </button>
     </div>
     {report && <div aria-live="polite">
+      {report.orphanThumbnailCount > 0 && <p>未引用文件已保留。请退出 Muse 后使用 Windows 离线工具 recover_muse.py 检查和隔离。</p>}
       <dl className="visual-index-model library-health-metrics">
         <dt>缺失原图</dt><dd>{report.missingOriginalCount}</dd>
         <dt>孤儿缩略图</dt><dd>{report.orphanThumbnailCount} 个 · {formatBytes(report.orphanThumbnailBytes)}</dd>

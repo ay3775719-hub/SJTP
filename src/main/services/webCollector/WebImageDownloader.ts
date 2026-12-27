@@ -72,7 +72,10 @@ export class WebImageDownloader {
       controller.enqueue(chunk)
     } })
     try {
-      await pipeline(Readable.fromWeb(response.body.pipeThrough(limiter) as never), createWriteStream(provisional, { flags: 'wx' }))
+      // Fetch resolves at the headers. Bound the body separately so a stalled stream
+      // cannot keep the collection queue and its partial file open indefinitely.
+      await pipeline(Readable.fromWeb(response.body.pipeThrough(limiter) as never),
+        createWriteStream(provisional, { flags: 'wx' }), { signal: AbortSignal.timeout(this.timeoutMs) })
       const header = Buffer.alloc(32), file = await open(provisional, 'r')
       try { await file.read(header, 0, header.length, 0) } finally { await file.close() }
       const format = detectFormat(header)

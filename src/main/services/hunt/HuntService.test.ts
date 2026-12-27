@@ -290,6 +290,22 @@ it.for(['keep_group', 'smart_pick', 'stage_all'] as const)(
   }
 )
 
+it('retains real video for review without analyzing a placeholder when local decoding fails', async (t) => {
+  const f = await huntFixture(t)
+  f.extractVideo.mockRejectedValue(new Error('unsupported codec'))
+  const { taskId } = f.service.submitExtensionGroup('video', {
+    ...groupPayload('video'),
+    taskId: (await f.service.createAndStart({ mode: 'current_page' })).id,
+    items: [{ mediaType: 'video', position: 0, mediaUrl: f.origin + '/clip.mp4' }]
+  })
+  await f.service.idle(taskId)
+  const item = f.service.getTaskDetail(taskId).items[0]!
+  expect(item).toMatchObject({ state: 'review', width: 96, height: 64, durationMs: 1000 })
+  expect(item.reason).toContain('本机无法预览')
+  expect(await f.service.mediaPath(item.id)).toMatch(/\.mp4$/)
+  expect(f.batch).not.toHaveBeenCalled()
+})
+
 it.for(['mp4', 'webm'])('streams %s and analyzes its extracted poster before video import', async (ext, t) => {
   const f = await huntFixture(t)
   const r = f.service.submitExtensionGroup('video', {
@@ -432,7 +448,7 @@ it.for(['range/full', 'range/ignored', 'hop/5'])('retries a video 403 with a ful
     expect(headers.cookie).toBeUndefined()
   }
   const detail = f.service.getTaskDetail(taskId)
-  expect(detail).toMatchObject({ state: 'completed', items: [{ state: 'imported', bytes: 16 }] })
+  expect(detail).toMatchObject({ state: 'completed', items: [{ state: 'imported', bytes: (await stat('scripts/fixtures/sample-96x64.mp4')).size }] })
   expect(f.assets.get(detail.items[0]!.assetId!)?.mediaType).toBe('video')
 })
 

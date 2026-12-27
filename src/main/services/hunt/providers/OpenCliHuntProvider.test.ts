@@ -4,7 +4,7 @@ import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
 import { CliProcessRunner } from '../../ai/engines/CliProcessRunner'
 import { delimiter } from 'node:path'
-import { mkdir, writeFile, readdir, symlink, truncate } from 'node:fs/promises'
+import { mkdir, readFile, writeFile, readdir, symlink, truncate } from 'node:fs/promises'
 import sharp from 'sharp'
 import { HuntRepository } from '../../../database/repositories/HuntRepository'
 import { HuntStagingService } from '../HuntStagingService'
@@ -133,7 +133,7 @@ it.for(['instagram', 'xiaohongshu'] as const)(
       const prefix = platform === 'instagram' ? 'Test' : 'abc123'
       const dir = join(args[args.indexOf(platform === 'instagram' ? '--path' : '--output') + 1]!, prefix)
       await mkdir(dir)
-      await writeFile(join(dir, prefix + '_02.mp4'), Buffer.from('000000106674797069736f6d30303030', 'hex'))
+      await writeFile(join(dir, prefix + '_02.mp4'), await readFile('scripts/fixtures/sample-96x64.mp4'))
       await sharp({ create: { width: 27, height: 27, channels: 3, background: 'red' } })
         .jpeg()
         .toFile(join(dir, prefix + '_01.jpg'))
@@ -398,7 +398,7 @@ it.for(['xiaohongshu', 'instagram'] as const)('skips %s videos before local stag
     if (args[1] === 'note') return ok([])
     const dir = join(args[args.indexOf(platform === 'instagram' ? '--path' : '--output') + 1]!, 'post')
     await mkdir(dir)
-    await writeFile(join(dir, 'post_01.mp4'), Buffer.from('000000106674797069736f6d30303030', 'hex'))
+    await writeFile(join(dir, 'post_01.mp4'), await readFile('scripts/fixtures/sample-96x64.mp4'))
     if (videoOnly) return ok([{ index: 1, type: 'video', status: 'success' }])
     await sharp({ create: { width: 64, height: 64, channels: 3, background: 'red' } }).jpeg().toFile(join(dir, 'post_02.jpg'))
     return ok([{ index: 1, type: 'video', status: 'success' }, { index: 2, type: 'image', status: 'success' }])
@@ -432,7 +432,7 @@ it('keeps local media paired by input index and deletes filtered and over-limit 
     const staged = []
     for (const item of items) {
       const path = join(dir, new URL(item.mediaUrl).pathname.slice(1))
-      if (item.mediaType === 'video') await writeFile(path, Buffer.from('000000106674797069736f6d30303030', 'hex'))
+      if (item.mediaType === 'video') await writeFile(path, await readFile('scripts/fixtures/sample-96x64.mp4'))
       else await sharp({ create: { width: 100 + item.position, height: 80, channels: 3, background: 'blue' } }).jpeg().toFile(path)
       staged.push(await staging.stageLocalFile(taskId, item, path, signal))
     }

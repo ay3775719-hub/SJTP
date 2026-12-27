@@ -58,6 +58,8 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10, vi
     .toBuffer()
   const requests: import('node:http').IncomingHttpHeaders[] = []
   const media = new Map<string, Buffer>()
+  const mp4 = await readFile('scripts/fixtures/sample-96x64.mp4')
+  const webm = await readFile('scripts/fixtures/sample-96x64.webm')
   const server = createServer((req, res) => {
     requests.push(req.headers)
     const image = media.get(req.url ?? '')
@@ -71,10 +73,10 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10, vi
       const mode = req.url.slice('/range/'.length)
       if (req.headers.range !== 'bytes=0-' || mode === 'denied')
         return res.writeHead(403, { 'Content-Type': 'text/html' }).end('Forbidden')
-      const video = Buffer.from('000000106674797069736f6d30303030', 'hex')
+      const video = mp4
       res.setHeader('Content-Type', 'application/octet-stream')
       if (mode === 'ignored') return res.writeHead(200).end(video)
-      if (mode !== 'missing') res.setHeader('Content-Range', mode === 'fragment' ? 'bytes 0-15/32' : 'bytes 0-15/16')
+      if (mode !== 'missing') res.setHeader('Content-Range', mode === 'fragment' ? 'bytes 0-15/32' : `bytes 0-${video.length - 1}/${video.length}`)
       res.writeHead(206)
       // Chunked transfer can be shorter than the advertised complete range.
       res.write(mode === 'short' ? video.subarray(0, 12) : video)
@@ -83,13 +85,13 @@ export async function huntFixture(t: TestContext, rateLimitRetryDelayMs = 10, vi
     if (req.url === '/redirect') return res.writeHead(302, { Location: '/binary' }).end()
     if (req.url === '/binary' || req.url === '/nomime' || req.url === '/fake') {
       if (req.url !== '/nomime') res.setHeader('Content-Type', 'application/octet-stream')
-      return res.end(req.url === '/fake' ? posterPng : Buffer.from('000000106674797069736f6d30303030', 'hex'))
+      return res.end(req.url === '/fake' ? posterPng : mp4)
     }
     const ext = req.url!.split('.').pop()
     if (ext === 'webm')
-      res.writeHead(200, { 'Content-Type': 'video/webm' }).end(Buffer.from('1a45dfa39f4282847765626d', 'hex'))
+      res.writeHead(200, { 'Content-Type': 'video/webm' }).end(webm)
     else if (ext === 'mp4')
-      res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(Buffer.from('\x00\x00\x00\x10ftypisom0000'))
+      res.writeHead(200, { 'Content-Type': 'video/mp4' }).end(mp4)
     else if (ext === 'denied') res.writeHead(403).end()
     else res.writeHead(200, { 'Content-Type': 'image/png' }).end(posterPng)
   })

@@ -75,6 +75,45 @@ describe('SQLite performance settings and migration', () => {
 })
 
 describe('managed videos and captured frames', () => {
+  it('rejects empty videos before poster fallback and continues the batch', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'muse-empty-'))
+    cleanup.push(root)
+    const library = ensureLibrary(root)
+    const database = new DatabaseService(library.database)
+    try {
+      const assets = new AssetRepository(database.db, path => path)
+      const empty = ['mp4', 'mov', 'webm'].map(ext => join(root, '空文件.' + ext))
+      for (const path of empty) await writeFile(path, '')
+      const valid = join(root, '中文 名称.png')
+      await sharp({ create: { width: 32, height: 32, channels: 3, background: 'red' } }).png().toFile(valid)
+      const result = await new AssetImporter(library, assets).import([...empty, valid])
+      expect(result.failures.map(row => row.path)).toEqual(empty)
+      expect(result.imported.map(row => row.filename)).toEqual(['中文 名称.png'])
+      expect(assets.list().total).toBe(1)
+      expect(await readdir(library.originals)).toHaveLength(1)
+    } finally { database.close() }
+  })
+
+  it('rolls back the row and managed files together if reading the inserted asset fails', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'muse-readback-'))
+    cleanup.push(root)
+    const library = ensureLibrary(root)
+    const database = new DatabaseService(library.database)
+    try {
+      const assets = new AssetRepository(database.db, path => path)
+      const input = join(root, '回读.png')
+      await sharp({ create: { width: 24, height: 32, channels: 3, background: 'blue' } }).png().toFile(input)
+      const importer = new AssetImporter(library, assets)
+      vi.spyOn(assets, 'get').mockImplementationOnce(() => { throw new Error('readback fault') })
+      const result = await importer.import([input])
+      expect(result.failures[0]?.message).toBe('readback fault')
+      expect(assets.list().total).toBe(0)
+      expect(await readdir(library.originals)).toEqual([])
+      expect((await readdir(library.thumbnails, { recursive: true })).filter(p => p.endsWith('.webp'))).toEqual([])
+      expect((await importer.import([input])).imported).toHaveLength(1)
+    } finally { database.close() }
+  })
+
   it('imports a video poster with metadata, uses its image for analysis, and exports the original bytes', async () => {
     const root = await mkdtemp(join(tmpdir(), 'muse-video-library-'))
     cleanup.push(root)
@@ -85,7 +124,7 @@ describe('managed videos and captured frames', () => {
       const folders = new FolderRepository(database.db)
       const first = folders.create('视频素材')
       const second = folders.create('精选')
-      const original = Buffer.from('video bytes for the injected extractor')
+      const original = await readFile('scripts/fixtures/sample-96x64.mp4')
       const input = join(root, 'sample.MP4')
       await writeFile(input, original)
       const posterPng = await sharp({ create: { width: 160, height: 90, channels: 3, background: '#3164A0' } }).png().toBuffer()
@@ -154,10 +193,20 @@ describe('managed videos and captured frames', () => {
       const assets = new AssetRepository(database.db, (path) => path)
       const input = join(root, `unsupported.${extension}`)
       await writeFile(input, 'undecodable video')
+      const bad = await new AssetImporter(library, assets).import([input])
+      expect(bad.failures[0]?.message).toContain('视频容器损坏')
+      expect(await readdir(library.originals)).toEqual([])
+      const bytes = await readFile('scripts/fixtures/sample-96x64.' + extension)
+      await writeFile(input, bytes.subarray(0, bytes.length - 1))
+      const short = await new AssetImporter(library, assets).import([input])
+      expect(short.failures[0]?.message).toContain('视频容器损坏')
+      expect(await readdir(library.originals)).toEqual([])
+      await writeFile(input, bytes)
       const result = await new AssetImporter(library, assets).import([input])
       expect(result.failures).toEqual([])
       const video = result.imported[0]!
-      expect(video).toMatchObject({ mimeType, mediaType: 'video', width: 640, height: 360, durationMs: 0 })
+      expect(result.previewUnavailable).toBe(1)
+      expect(video).toMatchObject({ mimeType, mediaType: 'video', width: 96, height: 64, durationMs: extension === 'mov' ? 1000 : 779 })
       expect(await sharp(await readFile(video.thumbnailUrl)).metadata()).toMatchObject({ format: 'webp', width: 640, height: 360 })
     } finally { database.close() }
   })

@@ -616,12 +616,15 @@ export const useAssetStore = create<AssetState>((set, get) => ({
   }
 }))
 
-function showImportResult(result: { imported: Asset[]; duplicateIds: string[]; failures: Array<{ path: string; message: string }> }): void {
+function showImportResult(result: { previewUnavailable?: number; imported: Asset[]; duplicateIds: string[]; failures: Array<{ path: string; message: string }> }): void {
   if (!result.imported.length && !result.duplicateIds.length && !result.failures.length) return
   const parts: string[] = []
   if (result.duplicateIds.length) parts.push(`${result.duplicateIds.length} 项已存在`)
   if (result.failures.length) parts.push(`${result.failures.length} 项失败`)
-  if (result.imported.length) showNotice(`已导入 ${result.imported.length} 项素材`, result.failures.length ? 'info' : 'success', parts.join(' · ') || undefined)
+  const videoFailure = result.failures.find(f => /^视频(容器|检查工具)/.test(f.message))
+  if (videoFailure) parts.push(videoFailure.message)
+  if (result.previewUnavailable) parts.push(`${result.previewUnavailable} 个视频本机无法预览，已保留原件`)
+  if (result.imported.length) showNotice(`已导入 ${result.imported.length} 项素材`, result.failures.length || result.previewUnavailable ? 'info' : 'success', parts.join(' · ') || undefined)
   else if (result.duplicateIds.length && !result.failures.length) showNotice('所选素材已经在 Muse 中', 'info')
   else showNotice('没有导入素材', 'error', parts.join(' · '))
 }

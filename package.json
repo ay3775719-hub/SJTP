@@ -13,9 +13,9 @@
     "build:native-host": "node scripts/build-native-host.mjs",
     "dist": "npm run build && electron-builder",
     "prepare:codex-runtime": "node scripts/prepare-codex-runtime.mjs",
-    "dist:win": "npm run prepare:codex-runtime && npm run build:native-host && npm run build && npm run build:extension && electron-builder --win nsis portable",
+    "dist:win": "node scripts/prepare-ffprobe.mjs && npm run prepare:codex-runtime && npm run build:native-host && npm run build && npm run build:extension && electron-builder --win nsis portable",
     "dist:mac": "npm run build && electron-builder --mac dmg",
-    "pack": "npm run build:native-host && npm run build && electron-builder --dir",
+    "pack": "node scripts/prepare-ffprobe.mjs && npm run build:native-host && npm run build && electron-builder --dir",
     "typecheck": "tsc --noEmit -p tsconfig.node.json && tsc --noEmit -p tsconfig.web.json",
     "test": "vitest run --config vitest.config.ts && npm run test:services",
     "test:e2e": "node --test scripts/e2e-electron.mjs",
@@ -88,6 +88,14 @@
         "portable"
       ],
       "extraResources": [
+        {
+          "from": "scripts/recover_muse.py",
+          "to": "recover_muse.py"
+        },
+        {
+          "from": "release/ffprobe",
+          "to": "ffprobe"
+        },
         {
           "from": "release/native-host",
           "to": "native-host"

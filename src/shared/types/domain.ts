@@ -709,6 +709,7 @@ export interface ImportProgress {
 }
 
 export interface ImportResult {
+  previewUnavailable?: number
   imported: Asset[]
   duplicateIds: string[]
   failures: Array<{ path: string; message: string }>

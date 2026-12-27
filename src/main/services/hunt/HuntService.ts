@@ -77,6 +77,10 @@ const kind = (items: HuntSubmission['items']) =>
 const mediaOnly = (i: HuntItem) => i.role === 'media'
 
 function stagedFields(item: HuntItem, data: StagedMedia, task: HuntTask): Partial<HuntItem> {
+  if (data.previewUnavailable) {
+    const { previewUnavailable: _, ...fields } = data
+    return { ...fields, state: 'review', decision: 'review', reason: '本机无法预览，原件已暂存，请手动确认', errorMessage: null }
+  }
   const reason = mediaOnly(item) ? localRejection({ ...item, ...data }, task.plan!) : null
   const state = reason ? (task.savePolicy === 'stage_all' ? 'review' : 'rejected') : 'staged'
   return { ...data, state, reason, errorMessage: null, decision: reason ? 'reject' : null }

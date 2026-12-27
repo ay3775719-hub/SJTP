@@ -39,28 +39,20 @@ const button = (label: string): HTMLButtonElement =>
   [...container.querySelectorAll('button')].find((element) => element.textContent === label)!
 const metrics = (): string[] => [...container.querySelectorAll('dd')].map((element) => element.textContent ?? '')
 
-it('checks the library and refreshes all metrics after cleanup and VACUUM', async () => {
+it('checks the library and refreshes all metrics after VACUUM without online deletion', async () => {
   desktop.inspectLibraryHealth.mockResolvedValueOnce(report)
-    .mockResolvedValueOnce({ ...report, orphanThumbnailCount: 0, orphanThumbnailBytes: 0 })
     .mockResolvedValueOnce({ ...report, orphanThumbnailCount: 0, orphanThumbnailBytes: 0, databaseBytes: 4096, reclaimableDbBytes: 0 })
-  desktop.cleanupOrphanThumbnails.mockResolvedValue({ removedCount: 2, freedBytes: 2048 })
   desktop.compactDatabase.mockResolvedValue({ beforeBytes: 8192, afterBytes: 4096, freedBytes: 4096 })
 
-  expect(button('清理孤儿缩略图').disabled).toBe(true)
   await act(async () => button('检查素材库健康').click())
   expect(metrics()).toEqual(['1', '2 个 · 2.0 KB', '8.0 KB · 可回收 4.0 KB', '7'])
   expect(container.querySelector('details li')?.textContent).toBe('missing.png')
-  expect(button('清理孤儿缩略图').disabled).toBe(false)
-
-  await act(async () => button('清理孤儿缩略图').click())
-  expect(desktop.cleanupOrphanThumbnails).toHaveBeenCalledOnce()
-  expect(button('清理孤儿缩略图').disabled).toBe(true)
-  expect(metrics()[1]).toBe('0 个 · 0 B')
-  expect(container.querySelector('[role="status"]')?.textContent).toBe('已清理 2 个孤儿缩略图，释放 2.0 KB')
+  expect(container.textContent).toContain('recover_muse.py')
+  expect(desktop.cleanupOrphanThumbnails).not.toHaveBeenCalled()
 
   await act(async () => button('压缩数据库 (VACUUM)').click())
   expect(desktop.compactDatabase).toHaveBeenCalledOnce()
-  expect(desktop.inspectLibraryHealth).toHaveBeenCalledTimes(3)
+  expect(desktop.inspectLibraryHealth).toHaveBeenCalledTimes(2)
   expect(metrics()[2]).toBe('4.0 KB · 可回收 0 B')
   expect(container.querySelector('[role="status"]')?.textContent).toContain('释放 4.0 KB')
 })

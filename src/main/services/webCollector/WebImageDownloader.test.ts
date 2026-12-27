@@ -1,17 +1,40 @@
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { extname, join } from 'node:path'
 import sharp from 'sharp'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WebImageDownloader } from './WebImageDownloader'
 
 const roots: string[] = []
 
 afterEach(async () => {
+  vi.restoreAllMocks()
   await Promise.all(roots.splice(0).map((root) => rm(root, { recursive: true, force: true })))
 })
 
 describe('WebImageDownloader compatibility normalization', () => {
+  it('cancels a stalled body after headers, removes the partial file and allows retry', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'muse-web-stall-'))
+    roots.push(root)
+    const bytes = await sharp({ create: { width: 16, height: 16, channels: 3, background: 'red' } }).png().toBuffer()
+    const cancel = vi.fn()
+    const body = new ReadableStream<Uint8Array>({
+      start(controller) { controller.enqueue(bytes.subarray(0, 16)) },
+      cancel
+    })
+    const headers = { 'content-type': 'image/png' }
+    vi.spyOn(globalThis, 'fetch')
+      .mockResolvedValueOnce(new Response(body, { headers }))
+      .mockResolvedValueOnce(new Response(new Uint8Array(bytes), { headers }))
+    const url = 'https://1.1.1.1/image.png'
+    await expect(new WebImageDownloader(root, 4096, 60).download(url, url, 'interrupted'))
+      .rejects.toMatchObject({ code: 'download_failed' })
+    expect(cancel).toHaveBeenCalledOnce()
+    expect(await readdir(root)).toEqual([])
+    const result = await new WebImageDownloader(root).download(url, url, 'interrupted')
+    expect(await readFile(result.path)).toEqual(bytes)
+  }, 3000)
+
   it('normalizes an opaque static WebP upload to a high-quality JPG', async () => {
     const root = await mkdtemp(join(tmpdir(), 'muse-web-downloader-'))
     roots.push(root)

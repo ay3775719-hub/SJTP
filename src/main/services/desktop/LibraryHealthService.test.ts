@@ -25,7 +25,7 @@ async function createLibrary() {
 }
 
 describe('Library health and maintenance', () => {
-  it('reports missing active originals, keeps restorable thumbnails, and cleans only unreferenced files', async () => {
+  it('reports missing active originals, keeps restorable thumbnails, and refuses to delete unowned files', async () => {
     const { root, library, database, assets, importer, health, dispose } = await createLibrary()
     try {
       const paths = await Promise.all(['present', 'missing', 'trashed'].map(async (name) => {
@@ -60,9 +60,8 @@ describe('Library health and maintenance', () => {
         totalAssets: 2, missingOriginalCount: 1, missingOriginals: [{ assetId: missing!.id, filename: missing!.filename }],
         orphanThumbnailCount: 1, orphanThumbnailBytes: 6, unanalyzedAiCount: 2
       })
-      expect(await health.cleanupOrphanThumbnails()).toEqual({ removedCount: 1, freedBytes: 6 })
-      expect(await health.cleanupOrphanThumbnails()).toEqual({ removedCount: 0, freedBytes: 0 })
-      await expect(stat(orphan)).rejects.toMatchObject({ code: 'ENOENT' })
+      await expect(health.cleanupOrphanThumbnails()).rejects.toThrow('离线恢复工具')
+      expect(await readFile(orphan, 'utf8')).toBe('orphan')
       expect(await readFile(assetOnly, 'utf8')).toBe('asset reference')
       expect(await readFile(outside, 'utf8')).toBe('keep')
       for (const { path } of valid) expect((await stat(path)).isFile()).toBe(true)
@@ -77,13 +76,13 @@ describe('Library health and maintenance', () => {
         await writeFile(published, 'in progress')
         await unlink(published)
       })
-      expect(await health.cleanupOrphanThumbnails()).toEqual({ removedCount: 0, freedBytes: 0 })
+      expect((await health.inspect()).orphanThumbnailCount).toBe(0)
       await publishing
       await rmdir(library.thumbnails)
       await symlink(library.originals, library.thumbnails, process.platform === 'win32' ? 'junction' : 'dir')
       const original = join(library.originals, 'original.png')
       await writeFile(original, 'original')
-      expect(await health.cleanupOrphanThumbnails()).toEqual({ removedCount: 0, freedBytes: 0 })
+      expect((await health.inspect()).orphanThumbnailCount).toBe(0)
       expect(await readFile(original, 'utf8')).toBe('original')
       expect(database.db.prepare('PRAGMA quick_check').get()).toEqual({ quick_check: 'ok' })
     } finally { await dispose() }

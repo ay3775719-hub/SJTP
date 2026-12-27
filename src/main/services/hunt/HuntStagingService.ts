@@ -11,7 +11,7 @@ import type { HuntItem, HuntPlan, HuntMedia } from '@shared/types/domain'
 import type { HuntRepository } from '../../database/repositories/HuntRepository'
 import { isWithin, type LibraryDirectories } from '../filesystem/LibraryPaths'
 import { assertPublicHttpUrl, publicPageOrigin, WebImageDownloader } from '../webCollector/WebImageDownloader'
-import type { VideoMetadataExtractor } from '../assets/videoMetadata'
+import { inspectVideo, type VideoMetadataExtractor } from '../assets/videoMetadata'
 
 export class AuthRequired extends Error {}
 export interface DownloadOptions {
@@ -238,12 +238,13 @@ export class HuntStagingService {
       let width: number,
         height: number,
         durationMs: number | null = null
+      let previewUnavailable = false
       let image: Buffer | string
       if (video) {
         file = join(dir, name + '.' + videoExtension(data.header, data.mime))
         await rename(part, file)
-        const meta = await this.extractVideo(file)
-        if (!Number.isFinite(meta.durationMs) || meta.durationMs <= 0) throw Error('视频无法解码或缺少有效时长')
+        const meta = await inspectVideo(file, this.extractVideo, deadline)
+        previewUnavailable = meta.previewUnavailable
         width = meta.width
         height = meta.height
         durationMs = meta.durationMs
@@ -272,6 +273,7 @@ export class HuntStagingService {
         width,
         height,
         durationMs,
+        ...(previewUnavailable ? { previewUnavailable } : {}),
         bytes: size,
         hash,
         cacheKey: basename(file),

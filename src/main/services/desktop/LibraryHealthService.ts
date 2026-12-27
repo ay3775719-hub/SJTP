@@ -1,5 +1,5 @@
 import { statSync } from 'node:fs'
-import { lstat, readdir, realpath, stat, unlink } from 'node:fs/promises'
+import { lstat, readdir, realpath, stat } from 'node:fs/promises'
 import { join, relative, resolve } from 'node:path'
 import type { DatabaseSync } from 'node:sqlite'
 import type { DatabaseCompactResult, LibraryHealthReport, OrphanCleanupResult } from '@shared/types/domain'
@@ -54,24 +54,8 @@ export class LibraryHealthService {
   }
 
   async cleanupOrphanThumbnails(): Promise<OrphanCleanupResult> {
-    return withLibraryFileLock(this.library, async () => {
-      const result: OrphanCleanupResult = { removedCount: 0, freedBytes: 0 }
-      const root = await this.thumbnailRoot()
-      if (!root) return result
-      for (const { path } of await this.orphanThumbnails(root)) {
-        if (!isWithin(this.library.thumbnails, path)) continue
-        try {
-          const canonicalPath = await realpath(path)
-          if (!isWithin(root, canonicalPath) || normalizedPath(canonicalPath) !== normalizedPath(join(root, relative(this.library.thumbnails, path)))) continue
-          const file = await lstat(canonicalPath)
-          if (!file.isFile()) continue
-          await unlink(canonicalPath)
-          result.removedCount += 1
-          result.freedBytes += file.size
-        } catch (error) { ignoreMissing(error) }
-      }
-      return result
-    })
+    // Older renderers can still call this IPC. Unreferenced files alone are not proof of ownership.
+    throw new MuseError('LIBRARY_BUSY', '请退出 Muse 后使用离线恢复工具检查，未移动或删除文件')
   }
 
   async compactDatabase(): Promise<DatabaseCompactResult> {
