@@ -1,5 +1,6 @@
 import { HuntCollectorPicker } from './HuntCollectorPicker'
 import { collectorNames, defaultCollector, defaultBrain } from '@shared/schemas/hunt'
+import { manualReviewOnly } from '@shared/huntPolicy'
 import { HuntEnginePicker, labelFor, taskEngine } from './HuntEnginePicker'
 import { useEffect, useState } from 'react'
 import {
@@ -28,7 +29,7 @@ import { museApi } from '../../api/client'
 import { showNotice } from '../../stores/useNoticeStore'
 import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { taskTab, useHuntStore, type HuntTab } from './useHuntStore'
-import { platforms, policies } from './huntPresentation'
+import { platforms, policies, policyChoice, policyPatch } from './huntPresentation'
 import { PerformanceFields, SavePolicyField, type Tuning } from './HuntFields'
 import { HuntBatchActions, useHuntFolders } from './HuntBatchActions'
 import { HuntReviewSheet } from './HuntReviewSheet'
@@ -115,6 +116,19 @@ function TaskEnginePicker({ task }: { task: HuntDetail }) {
     />
   )
 }
+function ManualReviewAction({ task }: { task: HuntDetail }) {
+  const { loading, updateTaskConfig } = useHuntStore()
+  if (!task.plan) return null
+  if (manualReviewOnly(task)) return <span className={s.muted}>已跳过 AI，直接人工审核</span>
+  const paused = task.state === 'paused'
+  if (!paused && task.state !== 'running') return null
+  return (
+    <button type="button" className={paused ? s.button : s.setupLink} disabled={loading}
+      onClick={() => void updateTaskConfig(task.id, policyPatch('manual_review'))}>
+      {paused ? '转人工并继续' : '跳过 AI，转人工审核'}
+    </button>
+  )
+}
 function PauseNotice({ task }: { task: HuntDetail }) {
   const { loading, updateTaskConfig, resumeTask } = useHuntStore()
   const budget = ['budget_reached', 'turn_cap'].includes(task.pauseReason ?? '')
@@ -166,6 +180,7 @@ function PauseNotice({ task }: { task: HuntDetail }) {
       <WarningCircle size={19} />
       <span>{text}</span>
       {/^(engine_|codex_|user$)/.test(task.pauseReason ?? '') && <TaskEnginePicker task={task} />}
+      <ManualReviewAction task={task} />
       {budget && task.turnsUsed < task.turnCap && (
         <button className={s.button} disabled={loading} onClick={() => void resumeTask(task.id)}>
           继续任务
@@ -184,7 +199,9 @@ function PauseNotice({ task }: { task: HuntDetail }) {
 function Settings({ task }: { task: HuntDetail }) {
   const { batchSize, concurrency, targetGroups } = task.config
   const [fields, update] = useState<Tuning>({ batchSize, concurrency, targetGroups, turnCap: task.turnCap })
-  const [policy, setPolicy] = useState(task.savePolicy)
+  const [policy, setPolicy] = useState(() => policyChoice(task))
+  const manual = manualReviewOnly(task)
+  const willResume = task.state === 'paused' && task.plan && !manual && policy === 'manual_review'
   const { updateTaskConfig, loading } = useHuntStore()
   return (
     <form
@@ -196,7 +213,7 @@ function Settings({ task }: { task: HuntDetail }) {
             batchSize: fields.batchSize,
             concurrency: fields.concurrency,
             turnCap: fields.turnCap,
-            savePolicy: policy
+            ...policyPatch(policy, task)
           })
         )
           showNotice('任务设置已更新', 'success')
@@ -212,9 +229,9 @@ function Settings({ task }: { task: HuntDetail }) {
         </div>
       )}
       <PerformanceFields live value={fields} onChange={update} />
-      <SavePolicyField value={policy} onChange={setPolicy} />
+      <SavePolicyField value={policy} onChange={setPolicy} disabled={task.state !== 'draft' && manual} />
       <button className={s.button} type="submit" disabled={loading}>
-        应用设置
+        {willResume ? '应用并继续' : '应用设置'}
       </button>
     </form>
   )
@@ -296,6 +313,7 @@ function Detail({ task }: { task: HuntDetail }) {
   const visualReady = useHuntStore((state) => state.capabilities?.visualIndex?.ready)
   const savedCount = Object.keys(task.checkpoint?.localPrefilter?.skipped ?? {}).length
   const activeAssetSet = new Set(task.activeAssetIds)
+  const manual = manualReviewOnly(task)
   const a = task.stats
   const metrics = [
     ['已发现', a.discoveredGroups + ' 组'],
@@ -312,6 +330,7 @@ function Detail({ task }: { task: HuntDetail }) {
           <div className={s.row}>
             <Status task={task} />
             <Badge variant="secondary">{modes[task.mode]}</Badge>
+            {manual && <Badge variant="secondary">人工审核 · 跳过 AI</Badge>}
             {task.mode !== 'current_page' && (
               <Badge variant="secondary">{collectorNames[task.config.collector ?? defaultCollector]}</Badge>
             )}
@@ -357,19 +376,24 @@ function Detail({ task }: { task: HuntDetail }) {
           ))}
         </dl>
         <Progress value={a.completedGroups} max={a.discoveredGroups || task.config.targetGroups} aria-label="已处理组数" />
-        <div className={s.between}>
-          <span className={s.muted}>
+        <div className={s.between + ' ' + s.muted}>
+          <span>
             AI 轮次{' '}
             <strong>
               {task.turnsUsed} / {task.turnCap}
             </strong>
           </span>
-          <span className={s.muted}>
-            {policies[task.savePolicy]} · 每批 {task.config.batchSize} 项 · 并发 {task.config.concurrency}
+          <span>
+            {!manual && policies[task.savePolicy] + ' · '}每批 {task.config.batchSize} 项 · 并发 {task.config.concurrency}
           </span>
+          {task.state !== 'paused' && <ManualReviewAction task={task} />}
         </div>
         {savedCount > 0 && (
-          <div className={s.row}><Badge variant="secondary">本地预筛已省去 {savedCount} 项 AI 精筛</Badge></div>
+          <div className={s.row}>
+            <Badge variant="secondary">
+              {manual ? `本地预筛发现 ${savedCount} 项近似素材` : `本地预筛已省去 ${savedCount} 项 AI 精筛`}
+            </Badge>
+          </div>
         )}
         {task.config.localPrefilter !== false && !visualReady && (
           <span className={s.muted}>
@@ -387,7 +411,7 @@ function Detail({ task }: { task: HuntDetail }) {
             </CollapsibleTrigger>
             <CollapsibleContent>
               <Settings
-                key={[task.config.batchSize, task.config.concurrency, task.turnCap, task.savePolicy].join('-')}
+                key={[task.config.batchSize, task.config.concurrency, task.turnCap, policyChoice(task)].join('-')}
                 task={task}
               />
             </CollapsibleContent>
@@ -549,6 +573,7 @@ export function HuntWorkbench() {
                           <span className={s.muted}>{modes[t.mode]}</span>
                         </span>
                         <strong title={t.title}>{t.title}</strong>
+                        {manualReviewOnly(t) && <span className={s.muted}>人工审核 · 跳过 AI</span>}
                         <span className={s.snapshot} title={taskEngine(t)}>
                           {taskEngine(t)}
                         </span>

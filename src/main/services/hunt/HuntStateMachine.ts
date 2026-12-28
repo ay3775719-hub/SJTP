@@ -1,7 +1,9 @@
 import type { HuntTask, HuntItem, HuntGroup } from '@shared/types/domain'
+import { manualReviewOnly } from '@shared/huntPolicy'
 
 export function isSilentExtensionTask(task: HuntTask): boolean {
-  return task.mode === 'current_page' && task.config.skipEvaluation === true && task.requestKey.startsWith('extension-')
+  return task.mode === 'current_page' && task.config.skipEvaluation === true &&
+    !manualReviewOnly(task) && task.requestKey.startsWith('extension-')
 }
 
 type State = HuntTask['state']

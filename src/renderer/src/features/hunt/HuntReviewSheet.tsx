@@ -21,6 +21,7 @@ export function HuntReviewSheet({
 }) {
   const { loading, review, rescueItems, rejectItems, openPost, error } = useHuntStore()
   const analysis = item.analysis
+  const hasEvaluation = item.score != null || !!analysis
   const canRescue = item.state === 'review' || item.state === 'rejected'
   const processing = useRef(false)
   const sheet = useRef<HTMLElement>(null)
@@ -161,40 +162,42 @@ export function HuntReviewSheet({
             </div>
             {item.state === 'cache_missing' && <p className={s.alert}>暂存缓存已清理，请打开原帖重新采集。</p>}
             {item.errorMessage && <p className={s.error}>{item.errorMessage}</p>}
-            <div className={s.section}>
-              <div className={s.between}>
-                <h3>AI 匹配理由</h3>
-                <Badge>{match(item)}</Badge>
+            {hasEvaluation ? (
+              <div className={s.section}>
+                <div className={s.between}>
+                  <h3>AI 匹配理由</h3>
+                  <Badge>{match(item)}</Badge>
+                </div>
+                {item.reason ? (
+                  <ul className={s.reasons}>
+                    {item.reason
+                      .split(/[，；;\n]+/)
+                      .filter(Boolean)
+                      .map((reason, i) => (
+                        <li key={i}>{reason}</li>
+                      ))}
+                  </ul>
+                ) : (
+                  <p className={s.muted}>暂无匹配理由</p>
+                )}
+                <div className={s.row}>
+                  <span className={s.muted}>风险标记</span>
+                  {risks(item).length
+                    ? risks(item).map((label) => (
+                        <Badge key={label} variant="warning">
+                          {label}
+                        </Badge>
+                      ))
+                    : item.flags
+                      ? '未发现风险'
+                      : '尚未评估'}
+                </div>
               </div>
-              {item.reason ? (
-                <ul className={s.reasons}>
-                  {item.reason
-                    .split(/[，；;\n]+/)
-                    .filter(Boolean)
-                    .map((reason, i) => (
-                      <li key={i}>{reason}</li>
-                    ))}
-                </ul>
-              ) : (
-                <p className={s.muted}>暂无匹配理由</p>
-              )}
-              <div className={s.row}>
-                <span className={s.muted}>风险标记</span>
-                {risks(item).length
-                  ? risks(item).map((label) => (
-                      <Badge key={label} variant="warning">
-                        {label}
-                      </Badge>
-                    ))
-                  : item.flags
-                    ? '未发现风险'
-                    : '尚未评估'}
-              </div>
-            </div>
-            <div className={s.section}>
-              <h3>AI 描述</h3>
-              <p className={s.muted}>{analysis?.description || '暂无分析结果'}</p>
-              {analysis && (
+            ) : item.reason && <p className={s.muted}>{item.reason}</p>}
+            {analysis && (
+              <div className={s.section}>
+                <h3>AI 描述</h3>
+                <p className={s.muted}>{analysis.description}</p>
                 <dl className={s.attributes}>
                   <dt>主体</dt>
                   <dd>{analysis.primaryObject.value}</dd>
@@ -203,8 +206,8 @@ export function HuntReviewSheet({
                   <dt>风格</dt>
                   <dd>{analysis.primaryStyle.value}</dd>
                 </dl>
-              )}
-            </div>
+              </div>
+            )}
           </div>
         </ScrollArea>
         {error && (

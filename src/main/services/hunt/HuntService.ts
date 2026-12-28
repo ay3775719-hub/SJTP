@@ -1,4 +1,5 @@
 import { OpenCliHuntProvider, checkOpenCliSupport } from './providers/OpenCliHuntProvider'
+import { manualReviewOnly } from '@shared/huntPolicy'
 import { collectorIdSchema, defaultCollector, defaultBrain } from '@shared/schemas/hunt'
 import type { CollectorId, CollectorStatus, EngineSelection, EngineId } from '@shared/types/domain'
 import type { HuntCodex } from '../ai/engines/CodexStructuredEngine'
@@ -401,10 +402,11 @@ export class HuntService {
     this.imports.rejectItems(ids)
   }
   approveGroup(id: string) {
+    const onlyPending = manualReviewOnly(this.repo.getTask(this.repo.getGroup(id).taskId))
     return this.rescueItems(
       this.repo
         .groupItems(id)
-        .filter((i) => mediaOnly(i) && ['review', 'rejected'].includes(i.state))
+        .filter((i) => mediaOnly(i) && (i.state === 'review' || (!onlyPending && i.state === 'rejected')))
         .map((i) => i.id)
     )
   }
@@ -464,7 +466,7 @@ export class HuntService {
     if ('taskId' in input) {
       const task = this.repo.getTask(input.taskId)
       if (task.state !== 'draft' || !task.plan) throw Error('请先确认已生成的草案')
-      this.updateTaskConfig(task.id, { autoRun: true })
+      await this.updateTaskConfig(task.id, { autoRun: true })
       return this.start(task.id)
     }
     const existing = input.requestKey && this.repo.findTask(input.requestKey)
@@ -532,15 +534,59 @@ export class HuntService {
     await Promise.all(items.map((item) => this.staging.remove(item)))
     await provider.dispose(id).catch(() => undefined)
   }
-  updateTaskConfig(id: string, raw: HuntPatch) {
-    const patch = huntConfigPatch.parse(raw),
-      task = this.repo.getTask(id)
-    const { turnCap, savePolicy, folderId, createGroupSubfolders, mediaFilter, brain } = patch
+  async updateTaskConfig(id: string, raw: HuntPatch) {
+    const patch = huntConfigPatch.parse(raw)
+    let task = this.repo.getTask(id)
+    const manual = manualReviewOnly(task)
+    const { brain } = patch
     if (!brain) delete patch.brain // Explicit undefined over IPC must preserve the task snapshot.
+    if (!patch.savePolicy) delete patch.savePolicy
     if (patch.localPrefilter === undefined) delete patch.localPrefilter
+    if (patch.skipEvaluation === undefined) {
+      delete patch.skipEvaluation
+      if (patch.savePolicy && (patch.savePolicy !== task.savePolicy || (task.state === 'draft' && manual)))
+        patch.skipEvaluation = false
+    }
     if (brain && !['draft', 'paused', 'failed'].includes(task.state)) {
       throw new MuseError('HUNT_ENGINE_LOCKED', '请先暂停任务再切换 AI 引擎')
     }
+    const nextManual = manualReviewOnly({
+      ...task, savePolicy: patch.savePolicy ?? task.savePolicy, config: { ...task.config, ...patch }
+    })
+    if (patch.skipEvaluation && !nextManual) throw Error('跳过 AI 识别时请选择人工审核')
+    if (manual && !nextManual && task.state !== 'draft') throw Error('任务启动后不能取消人工审核')
+    const switching = !manual && nextManual
+    if (switching && !['draft', 'planning', 'running', 'paused', 'failed'].includes(task.state))
+      throw Error('当前任务状态不支持切换为人工审核')
+
+    // A planning turn still owns the search plan. It reads the latest config when saving it.
+    const restart = switching && !!task.plan && (task.state === 'running' || task.state === 'paused')
+    if (restart) {
+      // Pin both fields even when the caller only supplied the flag. Other edits can arrive during idle().
+      patch.savePolicy = 'stage_all'
+      const state = task.state
+      const idle = this.scheduler.idle(id)
+      this.scheduler.cancel(id)
+      await idle
+      task = this.repo.getTask(id)
+      if (task.state !== state || manualReviewOnly(task)) return task
+    }
+    try {
+      this.persistTaskConfig(task, patch, restart)
+    } catch (error) {
+      // A failed config transaction must not leave a running task without a writer.
+      if (restart && task.state === 'running') this.pause(id, 'config_update_failed')
+      throw error
+    }
+    if (restart && task.state === 'paused') return this.resumeTask(id)
+    if (restart) this.scheduler.enqueue(id)
+    this.emit({ type: 'task', taskId: id })
+    return this.repo.getTask(id)
+  }
+
+  private persistTaskConfig(task: HuntTask, patch: HuntPatch, resetWork: boolean) {
+    const { id } = task
+    const { turnCap, savePolicy, folderId, createGroupSubfolders, mediaFilter, brain } = patch
     runTransaction(this.deps.db, () => {
       let checkpoint: HuntTask['checkpoint'] | undefined
       if (brain) {
@@ -570,9 +616,8 @@ export class HuntService {
         config: { ...task.config, ...patch },
         plan: task.plan && applyPlan(task.plan, patch)
       })
+      if (resetWork) this.repo.resetWork(id)
     })
-    this.emit({ type: 'task', taskId: id })
-    return this.repo.getTask(id)
   }
 
   submitExtensionGroup(requestId: string, raw: HuntSubmission): HuntReceipt {
@@ -758,9 +803,11 @@ export class HuntService {
         }
         task = this.transition(id, 'running')
       }
-      if (!directImport(task)) this.engines.assertCloud()
+      if (!directImport(task) && !manualReviewOnly(task)) this.engines.assertCloud()
       // Resume publication before any new network request can pause this task again.
       await this.publishEvaluated(id, signal)
+      signal.throwIfAborted()
+      if (manualReviewOnly(task)) await this.reviewStaged(task, signal)
       signal.throwIfAborted()
       const spaceName = task.checkpoint?.spaceName
       if (spaceName) {
@@ -770,7 +817,7 @@ export class HuntService {
       }
       await this.discover(task, signal)
       signal.throwIfAborted()
-      await this.covers(id, signal)
+      if (!manualReviewOnly(task)) await this.covers(id, signal)
       signal.throwIfAborted()
       await this.fetchGroups(id, signal)
       signal.throwIfAborted()
@@ -827,7 +874,7 @@ export class HuntService {
       if (excluded.size && [...postKeysFor(post)].some((value) => excluded.has(value))) return
       const group = runTransaction(this.deps.db, () => {
         const group = this.repo.createGroup(id, post)
-        if (post.coverUrl)
+        if (post.coverUrl && !manualReviewOnly(task))
           this.repo.createItem(id, group.id, { position: 0, mediaType: 'image', mediaUrl: post.coverUrl }, 'cover')
         return group
       })
@@ -928,9 +975,8 @@ export class HuntService {
 
   private saveStaged(item: HuntItem, data: StagedMedia, task: HuntTask, signal: AbortSignal) {
     this.repo.updateItem(item.id, { ...stagedFields(item, data, task), attempts: Math.max(1, item.attempts) })
-    // For single_best the winner still reuses an active hash in importItem.
-    // Eagerly attaching here would select by download order, before scoring.
-    if (mediaOnly(item) && task.savePolicy !== 'single_best' && task.config.dedupeAcrossTasks !== false)
+    // For manual review and single_best, only the eventual selection may attach a hash match.
+    if (mediaOnly(item) && !manualReviewOnly(task) && task.savePolicy !== 'single_best' && task.config.dedupeAcrossTasks !== false)
       this.imports.reuseInTransaction(item.id, signal)
   }
   private stagedEvent(item: HuntItem) {
@@ -1155,6 +1201,19 @@ export class HuntService {
     return current.config.localPrefilter === false ? pending() : prioritize(pending(), result.scores, current.savePolicy)
   }
 
+  private async reviewStaged(task: HuntTask, signal: AbortSignal) {
+    const staged = await this.prefilter(task, signal)
+    signal.throwIfAborted()
+    if (!staged.length) return
+    const changed = runTransaction(this.deps.db, () => {
+      const pending = staged.filter((item) => needsEvaluation(this.repo.getItem(item.id)))
+      for (const item of pending) this.repo.updateItem(item.id, { state: 'review', decision: 'review' })
+      return pending
+    })
+    for (const item of changed) this.emitItem(item)
+    for (const groupId of new Set(changed.map((item) => item.groupId))) this.refreshGroup(groupId)
+  }
+
   private async processMedia(id: string, signal: AbortSignal) {
     await this.stageItems(id, this.repo.listItems(id).filter(mediaOnly), signal)
     signal.throwIfAborted()
@@ -1162,7 +1221,9 @@ export class HuntService {
     // A resumed group's last pending download may have just failed a local filter.
     // It can now be ready even if there is nothing left for an AI batch.
     if (task.savePolicy === 'single_best' || directImport(task)) await this.publishEvaluated(id, signal)
-    if (directImport(task)) {
+    if (manualReviewOnly(task)) await this.reviewStaged(task, signal)
+    if (directImport(task) || manualReviewOnly(task)) {
+      signal.throwIfAborted()
       for (const group of this.repo.listGroups(id)) this.refreshGroup(group.id)
       return
     }
@@ -1182,11 +1243,15 @@ export class HuntService {
         const task = this.repo.getTask(id)
         const { results, modelId } = await this.evaluator.evaluate(images, task.plan!, turn)
         const attribution = { engineId: task.config.brain?.engineId ?? defaultBrain.engineId, modelId }
-        signal.throwIfAborted()
         // Persist the complete batch before any asynchronous import. A restart
         // replays only publication, never another paid turn for a saved decision.
-        runTransaction(this.deps.db, () => {
-          for (const r of results)
+        const savedIds = runTransaction(this.deps.db, () => {
+          signal.throwIfAborted()
+          const current = this.repo.getTask(id)
+          if (current.state !== 'running' || manualReviewOnly(current)) return []
+          const ids: string[] = []
+          for (const r of results) {
+            if (this.repo.getItem(r.itemId).state !== 'evaluating') continue
             this.repo.updateItem(r.itemId, {
               state: 'staged',
               decision: r.decision,
@@ -1195,12 +1260,11 @@ export class HuntService {
               flags: r.flags,
               analysis: r.analysis && { ...r.analysis, attribution }
             })
+            ids.push(r.itemId)
+          }
+          return ids
         })
-        await this.publishEvaluated(
-          id,
-          signal,
-          results.map((r) => r.itemId)
-        )
+        if (savedIds.length) await this.publishEvaluated(id, signal, savedIds)
       },
       'settle-in-flight'
     )

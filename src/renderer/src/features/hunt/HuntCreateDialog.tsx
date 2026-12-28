@@ -14,7 +14,7 @@ import { useVisualSimilarityStore } from '../../stores/useVisualSimilarityStore'
 import { flattenFolderTree } from '../sidebar/folderTree'
 import { useHuntStore } from './useHuntStore'
 import { PerformanceFields, SavePolicyField, type Tuning } from './HuntFields'
-import { platforms } from './huntPresentation'
+import { platforms, policyChoice, policyPatch, type PolicyChoice } from './huntPresentation'
 import s from './hunt.module.css'
 
 const choices: HuntPlatform[] = ['xiaohongshu', 'douyin', 'instagram']
@@ -176,7 +176,8 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
   const [prompt, setPrompt] = useState('')
   const [urls, setUrls] = useState('')
   const [selected, setSelected] = useState<HuntPlatform[]>(['xiaohongshu'])
-  const [policy, setPolicy] = useState<HuntConfig['savePolicy']>(initial?.savePolicy ?? 'keep_group')
+  const [policy, setPolicy] = useState<PolicyChoice>(() => initial ? policyChoice(initial) : 'keep_group')
+  const manual = policy === 'manual_review'
   const [media, setMedia] = useState<HuntConfig['mediaFilter']>(initial?.mediaFilter ?? 'all')
   const [folder, setFolder] = useState(initial?.folderId ?? createPreset?.folderId ?? '')
   const folderChanged = useRef(false)
@@ -247,7 +248,8 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
   const groups = mode === 'links' && links.length ? Math.min(links.length, target === 10 ? 30 : target) : target
   const mediaCount = Math.min(draft?.config.maxTotalItems ?? 120, groups * (perGroupLimit || 1))
   const planning = mode === 'keyword' || (draft?.prompt ?? prompt).trim() ? 1 : 0
-  const turns = Math.ceil(mediaCount / batchSize) + (mode === 'keyword' ? Math.ceil(groups / batchSize) : 0) + planning
+  const turns = manual ? planning
+    : Math.ceil(mediaCount / batchSize) + (mode === 'keyword' ? Math.ceil(groups / batchSize) : 0) + planning
   const bulkDownload = firstOnly && selectedCollector === 'opencli' && (mode === 'links'
     ? links.some((url) => URL.canParse(url) && ['xiaohongshu', 'instagram'].includes(platformForUrl(url)))
     : (draft?.platforms ?? selected).includes('xiaohongshu'))
@@ -264,7 +266,7 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
       dedupeAcrossTasks,
       localPrefilter,
       writeAiTags,
-      savePolicy: policy,
+      ...policyPatch(policy, draft),
       mediaFilter: media,
       folderId: folder || null,
       createGroupSubfolders: subfolders,
@@ -490,6 +492,11 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
               </label>
               <SavePolicyField value={policy} onChange={setPolicy} />
             </div>
+            {manual && (
+              <p className={s.muted} aria-live="polite">
+                {mode === 'links' ? '跳过 AI 识别，下载后直接待审核。' : 'AI 只负责规划搜索，采集完成后由你挑选入库。'}
+              </p>
+            )}
             <div className={s.section}>
               <div className={s.fields}>
                 <label>
@@ -522,7 +529,9 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                 <label htmlFor="hunt-first-only">
                   每帖仅抓首图（1 张）
                   <small className={s.tagHint} id="hunt-first-hint">
-                    {bulkDownload ? '仅暂存并评估首项，节省 AI 轮次' : '每个帖子只抓第 1 张，不下载其余图，极速省额度'}
+                    {manual
+                      ? '每个帖子仅暂存第 1 项供你审核'
+                      : bulkDownload ? '仅暂存并评估首项，节省 AI 轮次' : '每个帖子只抓第 1 张，不下载其余图，极速省额度'}
                   </small>
                 </label>
               </div>
@@ -549,7 +558,9 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                 <Switch id="hunt-ai-tags" checked={writeAiTags} onCheckedChange={setWriteAiTags} />
                 <label htmlFor="hunt-ai-tags">
                   同步将 AI 建议词写入手动标签
-                  <small className={s.tagHint}>关闭时 AI 词条仍可供搜索，不污染左侧标签栏</small>
+                  <small className={s.tagHint}>
+                    {manual ? '仅使用规划时生成的建议标签' : '关闭时 AI 词条仍可供搜索，不污染左侧标签栏'}
+                  </small>
                 </label>
               </div>
               <div className={s.toggle}>
@@ -564,7 +575,9 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                   <small id="hunt-prefilter-hint" className={s.tagHint}>
                     {visualIndex?.ready ? (
                       <>本地模型已就绪（已索引 {visualIndex.completed} / {visualIndex.totalEligible}），
-                        {dedupeAcrossTasks ? '自动跳过高度雷同图并优先评贴合样图的候选' : '仅优先评贴合样图的候选'}</>
+                        {manual
+                          ? dedupeAcrossTasks ? '高度相似的图片会标注原因，留待你审核' : '由你审核采集结果'
+                          : dedupeAcrossTasks ? '自动跳过高度雷同图并优先评贴合样图的候选' : '仅优先评贴合样图的候选'}</>
                     ) : (
                       <>本地视觉模型尚未准备，开启后将在模型就绪时生效 · <button type="button" className={s.setupLink}
                         onClick={() => useVisualSimilarityStore.getState().openSetup()}>去准备模型</button></>
@@ -597,8 +610,13 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                 {!draft && <HuntEnginePicker value={selection} onChoose={(brain, name) => setOverride({ brain, name })} />}
               </div>
               <p className={s.muted} aria-live="polite" aria-atomic="true">
-                {selection.engineId !== 'codex-chatgpt' && '建议每批 4 张。'}
-                按当前每批 {batchSize} 张、每组 {perGroupLimit || 1} 项估算，<strong>约需 {turns} 轮</strong>，不含重试。
+                {manual ? '仅计算规划轮次，' : (
+                  <>
+                    {selection.engineId !== 'codex-chatgpt' && '建议每批 4 张。'}
+                    按当前每批 {batchSize} 张、每组 {perGroupLimit || 1} 项估算，
+                  </>
+                )}
+                <strong>约需 {turns} 轮</strong>，不含重试。
               </p>
             </div>
             <div className={s.section}>

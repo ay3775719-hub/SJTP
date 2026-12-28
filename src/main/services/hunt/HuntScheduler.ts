@@ -21,6 +21,8 @@ export class HuntScheduler {
     this.jobs.set(id, job)
     job.done = new Promise<void>((resolve) => setImmediate(resolve))
       .then(async () => {
+        // An extension may enqueue more work while a cancelled writer is still draining.
+        if (prev) await prev.done
         do {
           job.rerun = false
           if (!controller.signal.aborted) await this.run(id, controller.signal)

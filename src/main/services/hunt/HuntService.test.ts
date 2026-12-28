@@ -18,14 +18,352 @@ async function references(f: Awaited<ReturnType<typeof huntFixture>>, count: num
   return result.imported.map((a) => a.id)
 }
 
+const manualPolicy = { savePolicy: 'stage_all', skipEvaluation: true } as const
+
+function localOnly(f: Awaited<ReturnType<typeof huntFixture>>) {
+  f.db.prepare("INSERT OR REPLACE INTO settings(key,value,updated_at) VALUES ('ai.settings',?,datetime('now'))")
+    .run(JSON.stringify({ runMode: 'local-only', providerId: 'codex-chatgpt' }))
+}
+
+it.for(['keyword', 'reference'])('manual review plans %s once without downloading covers or scoring media', async (mode, t) => {
+  const f = await huntFixture(t)
+  const input = mode === 'keyword' ? { prompt: '日照金山' } : { referenceAssetIds: await references(f, 1) }
+  const draft = await f.service.planPrompt({ ...input, ...manualPolicy, platforms: ['xiaohongshu'], turnCap: 1 })
+  expect(draft).toMatchObject({ state: 'draft', turnsUsed: 1 })
+  localOnly(f)
+  await f.service.createAndStart({ taskId: draft.id })
+  await f.service.idle(draft.id)
+  expect(f.service.getTaskDetail(draft.id)).toMatchObject({
+    state: 'completed', turnsUsed: 1, groups: [{ state: 'review', coverDecision: null }],
+    items: [{ role: 'media', state: 'review', decision: 'review', score: null, analysis: null }]
+  })
+  expect(f.requests).toHaveLength(1)
+  expect(f.codex.runStructuredTextTurn).toHaveBeenCalledTimes(mode === 'keyword' ? 1 : 0)
+  expect(f.batch.mock.calls.map(([input]) => input.purpose)).toEqual(mode === 'keyword' ? [] : ['hunt-plan'])
+  expect(await f.service.planPrompt({ prompt: '雪山', ...manualPolicy })).toMatchObject({
+    state: 'paused', pauseReason: 'local_only', turnsUsed: 0
+  })
+})
+
+it('manual review handles plain links locally, keeps near-duplicate hints and extracts video previews', async (t) => {
+  const f = await visualHuntFixture(t)
+  await f.seed()
+  localOnly(f)
+  f.media.set('/photo/0.jpg', f.jpeg)
+  f.provider.fetchGroupByUrl = async ({ pageUrl }) => pageUrl.endsWith('photo') ? groupPayload('photo') : {
+    ...groupPayload('video'), items: [{ position: 0, mediaUrl: f.origin + '/film.mp4', mediaType: 'video' }]
+  }
+  const task = await f.service.createAndStart({
+    links: ['https://example.com/photo', 'https://example.com/video'], ...manualPolicy
+  })
+  await f.service.idle(task.id)
+  const detail = f.service.getTaskDetail(task.id)
+  expect(detail).toMatchObject({
+    state: 'completed', turnsUsed: 0, stats: { review: 2, completedGroups: 2 },
+    items: [
+      { state: 'review', reason: expect.stringContaining('本地视觉去重') },
+      { state: 'review', durationMs: 3210, decision: 'review', previewCacheKey: expect.any(String) }
+    ]
+  })
+  for (const item of detail.items)
+    expect(f.emit).toHaveBeenCalledWith({ type: 'item', itemId: item.id, groupId: item.groupId, taskId: task.id })
+  expect(f.batch).not.toHaveBeenCalled()
+  expect(f.codex.runStructuredTextTurn).not.toHaveBeenCalled()
+})
+
+it('manual review keeps extension-looking tasks visible and defers hash reuse and metadata until approval', async (t) => {
+  const f = await huntFixture(t)
+  const seed = f.service.submitExtensionGroup('seed', groupPayload('seed'))
+  await f.service.idle(seed.taskId)
+  const assetId = f.service.getTaskDetail(seed.taskId).items[0]!.assetId!
+  const folderId = f.folders.create('入选').id
+  const task = await f.service.createAndStart({
+    mode: 'current_page', requestKey: 'extension-explicit', folderId, presetTags: ['获选'], ...manualPolicy
+  })
+  const submit = async (key: string) => {
+    const { groupId } = f.service.submitExtensionGroup(key, { ...groupPayload(key), taskId: task.id })
+    await f.service.idle(task.id)
+    return groupId
+  }
+  const group = await submit('again')
+  expect(f.service.listTasks()).toMatchObject([{ id: task.id, stats: { review: 1, imported: 0 } }])
+  expect(f.db.prepare('SELECT * FROM asset_sources').all()).toHaveLength(1)
+  expect(f.db.prepare('SELECT * FROM tags').all()).toHaveLength(0)
+  expect(f.assets.getMany([assetId])[0]?.folderIds).toEqual([])
+  await f.service.approveGroup(group)
+  expect(f.service.getTaskDetail(task.id).items[0]).toMatchObject({ state: 'imported', assetId })
+  expect(f.db.prepare('SELECT * FROM asset_sources').all()).toHaveLength(2)
+  expect(f.db.prepare('SELECT name FROM tags').all()).toEqual([{ name: '获选' }])
+  expect(f.assets.getMany([assetId])[0]?.folderIds).toEqual([folderId])
+  f.assets.softDelete([assetId])
+  const trashed = await submit('trashed')
+  expect(f.assets.isTrashed(assetId)).toBe(true)
+  await f.service.approveGroup(trashed)
+  expect(f.assets.isTrashed(assetId)).toBe(true)
+  expect(f.service.getTaskDetail(task.id).items[1]).toMatchObject({
+    state: 'review', errorMessage: expect.stringContaining('回收站')
+  })
+  const item = f.service.getTaskDetail(task.id).items[1]!
+  const retry = f.service.approveGroup(trashed)
+  f.service.rejectItems([item.id])
+  await retry
+  expect(f.service.getTaskDetail(task.id).items[1]).toMatchObject({ state: 'rejected', reason: '用户淘汰' })
+  expect(f.onExtensionCollected).toHaveBeenCalledTimes(1)
+})
+
+it('manual review group approval respects user rejections and suppresses auto analysis but keeps local indexing', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page', minLongEdge: 200, ...manualPolicy })
+  const { groupId } = f.service.submitExtensionGroup('pick', { ...groupPayload('pick', 2), taskId: task.id })
+  await f.service.idle(task.id)
+  const first = f.service.getTaskDetail(task.id).items[0]!
+  expect(first).toMatchObject({ state: 'review', reason: '尺寸过小' })
+  f.service.rejectItems([first.id])
+  await f.service.approveGroup(groupId)
+  expect(f.service.getTaskDetail(task.id).items.map((i) => i.state)).toEqual(['rejected', 'imported'])
+  expect(f.local).toHaveBeenCalledTimes(1)
+  expect(f.cloud).not.toHaveBeenCalled()
+  await f.service.rescueItems([first.id])
+  expect(f.service.getTaskDetail(task.id).stats.imported).toBe(2)
+})
+
+it.for(['group', 'selection'])('manual review rechecks each %s member rejected during import', async (scope, t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ mode: 'current_page', ...manualPolicy })
+  const { groupId } = f.service.submitExtensionGroup('reject-during', { ...groupPayload('reject-during', 2), taskId: task.id })
+  await f.service.idle(task.id)
+  const items = f.service.getTaskDetail(task.id).items
+  const approving = scope === 'group' ? f.service.approveGroup(groupId) : f.service.rescueItems(items.map((i) => i.id))
+  f.service.rejectItems([items[1]!.id])
+  await approving
+  expect(f.service.getTaskDetail(task.id).items.map((i) => i.state)).toEqual(['imported', 'rejected'])
+})
+
+it('manual review suppresses automatic cloud analysis on an unscored individual import', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ links: ['https://example.com/import'], ...manualPolicy, minLongEdge: 200 })
+  await f.service.idle(task.id)
+  await f.service.rescueItems([f.service.getTaskDetail(task.id).items[0]!.id])
+  expect(f.service.getTaskDetail(task.id).stats.imported).toBe(1)
+  expect(f.cloud).not.toHaveBeenCalled()
+  expect(f.local).toHaveBeenCalledTimes(1)
+})
+
+it('manual review clears the draft flag on ordinary policies and never mistakes a restored single_best for manual', async (t) => {
+  const f = await huntFixture(t)
+  const draft = await f.service.createAndStart({ mode: 'current_page', ...manualPolicy })
+  expect((await f.service.updateTaskConfig(draft.id, { savePolicy: 'keep_group' })).config.skipEvaluation).toBe(false)
+  for (const savePolicy of ['stage_all', 'single_best'] as const) {
+    const task = await f.service.createAndStart({
+      mode: 'current_page', savePolicy, skipEvaluation: savePolicy === 'single_best'
+    })
+    f.service.submitExtensionGroup(savePolicy, { ...groupPayload(savePolicy, 2), taskId: task.id })
+    await f.service.idle(task.id)
+    const detail = f.service.getTaskDetail(task.id)
+    expect(detail).toMatchObject({ savePolicy, turnsUsed: 1, stats: savePolicy === 'stage_all'
+      ? { review: 2, imported: 0 } : { imported: 1, rejected: 1 } })
+    expect(detail.items.map((item) => item.score)).toEqual([0.95, 0.95])
+  }
+})
+
+it('manual review resumes at the cover turn cap without a cloud account or a budget increase', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ prompt: '雪山', turnCap: 1, platforms: ['xiaohongshu'] })
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({ state: 'paused', pauseReason: 'turn_cap', turnsUsed: 1 })
+  localOnly(f)
+  await f.service.updateTaskConfig(task.id, manualPolicy)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed', pauseReason: null, turnsUsed: 1, turnCap: 1, stats: { review: 1, imported: 0 }
+  })
+  expect(f.batch).not.toHaveBeenCalled()
+})
+
+it('manual review publishes paid scores unchanged and recovers cached media after a restart', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({
+    mode: 'current_page', savePolicy: 'single_best', turnCap: 1, concurrency: 1, batchSize: 1
+  })
+  f.service.submitExtensionGroup('partial', { ...groupPayload('partial', 3), taskId: task.id })
+  await f.service.idle(task.id)
+  const paused = f.service.getTaskDetail(task.id)
+  expect(paused).toMatchObject({ state: 'paused', pauseReason: 'turn_cap' })
+  const [paid, pending, expired] = paused.items
+  expect(paid).toMatchObject({ score: 0.95, decision: 'accept', state: 'staged' })
+  const repo = new HuntRepository(f.db)
+  repo.updateTask(task.id, { state: 'running', savePolicy: 'stage_all', config: { ...paused.config, ...manualPolicy } })
+  repo.updateItem(pending!.id, { state: 'evaluating' })
+  repo.updateItem(expired!.id, { expiresAt: '2000-01-01' })
+  repo.recoverInterruptedTasks()
+  expect(repo.getTask(task.id).pauseReason).toBe('restart_checkpoint')
+  await f.service.cleanupExpiredCache()
+  localOnly(f)
+  f.service.resumeTask(task.id)
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({
+    state: 'completed', turnsUsed: 1, items: [
+      { state: 'review', score: 0.95, analysis: paid!.analysis, decision: 'accept' },
+      { state: 'review', score: null, decision: 'review', cacheKey: pending!.cacheKey },
+      { state: 'cache_missing', cacheKey: null }
+    ]
+  })
+  expect(f.requests).toHaveLength(3)
+  await expect(f.service.rescueItems([expired!.id])).rejects.toMatchObject({ code: 'HUNT_CACHE_MISSING' })
+})
+
+async function holdEvaluation(f: Awaited<ReturnType<typeof huntFixture>>, concurrency = 1) {
+  const { service } = f
+  const task = await service.createAndStart({
+    mode: 'current_page', savePolicy: 'stage_all', batchSize: 3, concurrency
+  })
+  let release!: () => void
+  const gate = new Promise<void>((resolve) => { release = resolve })
+  f.batch.mockImplementation(async (input) => {
+    input.beforeTurn?.()
+    await gate
+    return f.result({ results: input.images.map(({ assetId }) => ({ ...evaluation, itemId: assetId })) })
+  })
+  service.submitExtensionGroup('inflight', { ...groupPayload('inflight', 3 * concurrency), taskId: task.id })
+  await vi.waitFor(() => expect(f.batch).toHaveBeenCalledTimes(concurrency), { timeout: 3000 })
+  return { id: task.id, release, items: service.getTaskDetail(task.id).items }
+}
+
+it('manual review drains concurrent turns, preserves decisions and continues the remaining work once', async (t) => {
+  const f = await huntFixture(t)
+  const { id, release, items } = await holdEvaluation(f, 2)
+  const repo = new HuntRepository(f.db)
+  const pending = f.service.updateTaskConfig(id, manualPolicy)
+  try {
+    expect(f.batch.mock.calls.every(([input]) => input.signal?.aborted)).toBe(true)
+    expect(repo.getTask(id).config.skipEvaluation).toBe(false)
+    for (const item of items.slice(0, 2)) repo.updateItem(item.id, { state: 'review', decision: 'review' })
+    f.service.rejectItems([items[0]!.id])
+    await f.service.rescueItems([items[1]!.id])
+    await f.service.updateTaskConfig(id, { concurrency: 1 })
+  } finally {
+    release()
+    await pending
+    await f.service.idle(id)
+  }
+  const done = f.service.getTaskDetail(id)
+  expect(done).toMatchObject({
+    state: 'completed', turnsUsed: 2, config: { ...manualPolicy, concurrency: 1 },
+    stats: { review: 4, imported: 1, rejected: 1 }
+  })
+  expect(done.items[0]?.reason).toBe('用户淘汰')
+  expect(done.items.every((item) => item.score == null && !item.analysis)).toBe(true)
+  expect(f.requests).toHaveLength(6)
+})
+
+it('manual review keeps extension additions queued until the previous evaluation has drained', async (t) => {
+  const f = await huntFixture(t)
+  const { id, release } = await holdEvaluation(f)
+  const pending = f.service.updateTaskConfig(id, manualPolicy)
+  try {
+    f.service.submitExtensionGroup('during', { ...groupPayload('during'), taskId: id })
+    await new Promise<void>((resolve) => setImmediate(resolve))
+    expect(f.service.getTaskDetail(id).items[3]?.state).toBe('pending')
+  } finally {
+    release()
+    await pending
+    await f.service.idle(id)
+  }
+  expect(f.batch).toHaveBeenCalledTimes(1)
+  expect(f.service.getTaskDetail(id)).toMatchObject({ state: 'completed', stats: { review: 4 } })
+})
+
+it('does not overwrite a changed item even when an uncancelled evaluation returns', async (t) => {
+  const f = await huntFixture(t)
+  const { id, release, items } = await holdEvaluation(f)
+  const repo = new HuntRepository(f.db)
+  try {
+    for (const item of items) repo.updateItem(item.id, { state: 'review', decision: 'review' })
+    f.service.rejectItems([items[0]!.id])
+    await f.service.rescueItems([items[1]!.id])
+  } finally {
+    release()
+    await f.service.idle(id)
+  }
+  expect(f.service.getTaskDetail(id).items).toMatchObject([
+    { state: 'rejected', reason: '用户淘汰', score: null },
+    { state: 'imported', assetId: expect.any(String), score: null },
+    { state: 'review', decision: 'review', score: null }
+  ])
+})
+
+it.for(['stopped', 'archived', 'deleted'])('manual review never restarts a task %s while draining', async (action, t) => {
+  const f = await huntFixture(t)
+  const { id, release } = await holdEvaluation(f)
+  const pending = f.service.updateTaskConfig(id, manualPolicy)
+  try {
+    f.service.stopTask(id)
+    if (action === 'archived') f.service.archiveTask(id)
+    if (action === 'deleted') await f.service.deleteTask(id)
+  } finally {
+    release()
+    if (action === 'deleted') await expect(pending).rejects.toThrow('已删除')
+    else await pending
+    await f.service.idle(id)
+  }
+  if (action === 'deleted') expect(f.service.listTasks()).toEqual([])
+  else expect(f.service.getTaskDetail(id)).toMatchObject({ state: action, config: { skipEvaluation: false } })
+  expect(f.batch).toHaveBeenCalledTimes(1)
+})
+
+it('manual review leaves the task resumable if the selected folder disappears while draining', async (t) => {
+  const f = await huntFixture(t)
+  const folderId = f.folders.create('临时').id
+  const { id, release } = await holdEvaluation(f)
+  const pending = f.service.updateTaskConfig(id, { ...manualPolicy, folderId })
+  f.db.prepare('DELETE FROM folders WHERE id=?').run(folderId)
+  release()
+  await expect(pending).rejects.toThrow()
+  expect(f.service.getTaskDetail(id)).toMatchObject({
+    state: 'paused', config: { skipEvaluation: false }, items: Array(3).fill({ state: 'staged' })
+  })
+  await f.service.updateTaskConfig(id, manualPolicy)
+  await f.service.idle(id)
+  expect(f.service.getTaskDetail(id)).toMatchObject({ state: 'completed', stats: { review: 3 } })
+})
+
+it('manual review records a planning change, cannot switch back live or turn a normal task into direct import', async (t) => {
+  const f = await huntFixture(t)
+  const task = await f.service.createAndStart({ prompt: '雪山', platforms: ['xiaohongshu'] })
+  expect(task.state).toBe('planning')
+  await f.service.updateTaskConfig(task.id, manualPolicy)
+  await expect(f.service.updateTaskConfig(task.id, { skipEvaluation: false })).rejects.toThrow()
+  await f.service.idle(task.id)
+  expect(f.service.getTaskDetail(task.id)).toMatchObject({ state: 'completed', turnsUsed: 1, stats: { review: 1 } })
+  const other = await f.service.createAndStart({ mode: 'current_page' })
+  await expect(f.service.updateTaskConfig(other.id, { skipEvaluation: true })).rejects.toThrow()
+  expect(f.service.getTaskDetail(other.id).config.skipEvaluation).toBe(false)
+})
+
+it('manual review never hands a running task to direct import after another window changes the policy', async (t) => {
+  const f = await huntFixture(t)
+  const { id, release } = await holdEvaluation(f)
+  const pending = f.service.updateTaskConfig(id, { skipEvaluation: true })
+  try {
+    await f.service.updateTaskConfig(id, { savePolicy: 'smart_pick' })
+  } finally {
+    release()
+    await pending
+    await f.service.idle(id)
+  }
+  expect(f.service.getTaskDetail(id)).toMatchObject({
+    state: 'completed', config: manualPolicy, stats: { review: 3, imported: 0 }
+  })
+})
+
 it('hydrates historical prefilter settings and exposes only the visual index summary', async (t) => {
   const f = await visualHuntFixture(t)
   const task = await f.service.createAndStart({ mode: 'current_page' })
   expect(task.config.localPrefilter).toBe(true)
   f.db.prepare("UPDATE hunt_tasks SET config_json=json_remove(config_json, '$.localPrefilter') WHERE id=?").run(task.id)
-  expect(f.service.updateTaskConfig(task.id, { batchSize: 5 }).config.localPrefilter).toBe(true)
-  f.service.updateTaskConfig(task.id, { localPrefilter: false })
-  expect(f.service.updateTaskConfig(task.id, { localPrefilter: undefined }).config.localPrefilter).toBe(false)
+  expect((await f.service.updateTaskConfig(task.id, { batchSize: 5 })).config.localPrefilter).toBe(true)
+  await f.service.updateTaskConfig(task.id, { localPrefilter: false })
+  expect((await f.service.updateTaskConfig(task.id, { localPrefilter: undefined })).config.localPrefilter).toBe(false)
   expect(huntCreateSchema.safeParse({ mode: 'current_page', localPrefilter: 'no' }).success).toBe(false)
   await f.seed()
   expect((await f.service.getCapabilities()).visualIndex).toEqual({
@@ -88,7 +426,7 @@ it('discards cancelled inference and rechecks the task switch before recording a
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id)).toMatchObject({ state: 'paused', turnsUsed: 0, items: [{ decision: null }] })
   f.visual.embed.mockImplementationOnce(async () => {
-    f.service.updateTaskConfig(task.id, { localPrefilter: false })
+    await f.service.updateTaskConfig(task.id, { localPrefilter: false })
     return Float32Array.of(1, 0, 0, 0)
   })
   f.service.resumeTask(task.id)
@@ -210,7 +548,7 @@ it('snapshots folder references before planning and reuses the edited plan after
     config: { referenceAssetIds: ids }, state: 'paused', pauseReason: 'turn_cap', turnsUsed: 1
   })
   f.assets.softDelete(ids)
-  f.service.updateTaskConfig(task.id, { turnCap: 5, styleBrief: '低饱和雪景' })
+  await f.service.updateTaskConfig(task.id, { turnCap: 5, styleBrief: '低饱和雪景' })
   f.service.resumeTask(task.id)
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id).state).toBe('completed')
@@ -392,7 +730,7 @@ it('enforces turn budget including planning and resumes a staged batch after rai
   const task = await f.service.createAndStart({ prompt: '山', links: ['https://example.com/a'], turnCap: 1 })
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id)).toMatchObject({ turnsUsed: 1, state: 'paused', pauseReason: 'turn_cap' })
-  f.service.updateTaskConfig(task.id, { turnCap: 2 })
+  await f.service.updateTaskConfig(task.id, { turnCap: 2 })
   await f.service.resumeTask(task.id)
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id)).toMatchObject({ turnsUsed: 2, state: 'completed' })
@@ -574,7 +912,7 @@ it('persists edited draft keywords, criteria and preset tags before starting wit
   const f = await huntFixture(t)
   const discover = vi.spyOn(f.provider, 'discoverByKeyword')
   const draft = await f.service.planPrompt({ prompt: '山', platforms: ['xiaohongshu'], presetTags: ['冬季'] })
-  f.service.updateTaskConfig(draft.id, {
+  await f.service.updateTaskConfig(draft.id, {
     searchKeywords: ['雪山'],
     positiveCriteria: ['雪景'],
     negativeCriteria: ['室内'],
@@ -938,7 +1276,7 @@ it('uses the newly selected parent for later imports with automatic subfolders',
   await f.service.idle(task.id)
   const [a, b] = f.service.getTaskDetail(task.id).items
   await f.service.rescueItems([a!.id])
-  f.service.updateTaskConfig(task.id, { folderId: target })
+  await f.service.updateTaskConfig(task.id, { folderId: target })
   await f.service.rescueItems([b!.id])
   const group = f.service.getTaskDetail(task.id).groups[0]!
   expect(f.db.prepare('SELECT parent_id FROM folders WHERE id=?').get(group.folderId)?.parent_id).toBe(target)
@@ -973,12 +1311,12 @@ it('stops after one throttle retry and does not retry exhausted quota or spend b
   await f.service.idle(taskId)
   expect(f.service.getTaskDetail(taskId)).toMatchObject({ state: 'paused', pauseReason: 'engine_rate_limit', turnsUsed: 2 })
   expect(f.batch).toHaveBeenCalledTimes(2)
-  f.service.updateTaskConfig(taskId, { turnCap: 3 })
+  await f.service.updateTaskConfig(taskId, { turnCap: 3 })
   f.service.resumeTask(taskId)
   await f.service.idle(taskId)
   expect(f.service.getTaskDetail(taskId)).toMatchObject({ state: 'paused', pauseReason: 'turn_cap', turnsUsed: 3 })
   expect(f.batch).toHaveBeenCalledTimes(3)
-  f.service.updateTaskConfig(taskId, { turnCap: 6 })
+  await f.service.updateTaskConfig(taskId, { turnCap: 6 })
   f.batch.mockImplementationOnce(async (input) => {
     input.beforeTurn?.()
     throw Object.assign(Error('429'), { code: 'CODEX_USAGE_LIMIT' })
@@ -999,7 +1337,7 @@ it('cancels the retry timer and rejects changing a live task', async (t) => {
     ...groupPayload('cancel'), taskId: (await f.service.createAndStart({ mode: 'current_page' })).id
   })
   await vi.waitFor(() => expect(f.batch).toHaveBeenCalledTimes(1))
-  expect(() => f.service.updateTaskConfig(taskId, { brain: switchedBrain })).toThrow('请先暂停任务再切换 AI 引擎')
+  await expect(f.service.updateTaskConfig(taskId, { brain: switchedBrain })).rejects.toThrow('请先暂停任务再切换 AI 引擎')
   f.service.pauseTask(taskId)
   await f.service.idle(taskId)
   expect(f.service.getTaskDetail(taskId)).toMatchObject({ state: 'paused', pauseReason: 'user', turnsUsed: 1 })
@@ -1060,7 +1398,7 @@ it('publishes a completed batch while its sibling is running and switches engine
   const paused = service.getTaskDetail(task.id)
   expect(paused).toMatchObject({ state: 'paused', pauseReason: 'engine_rate_limit', turnsUsed: 3 })
   expect(paused.items.map((i) => i.state)).toEqual(['imported', 'staged'])
-  const changed = service.updateTaskConfig(task.id, { brain: switchedBrain })
+  const changed = await service.updateTaskConfig(task.id, { brain: switchedBrain })
   expect(changed.checkpoint).toMatchObject({ modelId: '5', requests: paused.checkpoint!.requests })
   service.resumeTask(task.id)
   await service.idle(task.id)
@@ -1082,7 +1420,7 @@ it('publishes a completed batch while its sibling is running and switches engine
     { provider: 'doubao-cli', model: 'actual-doubao' }
   ])
   expect(service.getDefaultBrain().engineId).toBe('codex-chatgpt')
-  expect(() => service.updateTaskConfig(task.id, { brain: switchedBrain })).toThrow()
+  await expect(service.updateTaskConfig(task.id, { brain: switchedBrain })).rejects.toThrow()
 })
 it('publishes a legacy scored item at resume without another turn and preserves its old attribution', async (t) => {
   const f = await huntFixture(t)
@@ -1100,7 +1438,7 @@ it('publishes a legacy scored item at resume without another turn and preserves 
   f.db
     .prepare("UPDATE hunt_items SET state='staged',analysis_json=? WHERE task_id=?")
     .run(JSON.stringify(evaluation.analysis), task.id)
-  const changed = service.updateTaskConfig(task.id, {
+  const changed = await service.updateTaskConfig(task.id, {
     brain: { ...switchedBrain, modelId: 'auto' },
     savePolicy: 'keep_group'
   })
@@ -1155,14 +1493,14 @@ it('keeps response-specific model IDs when parallel batches share one group and 
 it('allows only explicit task overrides, preserves auto resolution and checks model attribution on later rescue', async (t) => {
   const f = await huntFixture(t)
   const task = await f.service.createAndStart({ mode: 'current_page', savePolicy: 'stage_all' })
-  f.service.updateTaskConfig(task.id, { brain: { engineId: 'codex-chatgpt', modelId: 'auto', effort: 'high' } })
+  await f.service.updateTaskConfig(task.id, { brain: { engineId: 'codex-chatgpt', modelId: 'auto', effort: 'high' } })
   f.service.submitExtensionGroup('rescued', { ...groupPayload('rescued'), taskId: task.id })
-  expect(f.service.updateTaskConfig(task.id, { brain: undefined }).config.brain?.effort).toBe('high')
+  expect((await f.service.updateTaskConfig(task.id, { brain: undefined })).config.brain?.effort).toBe('high')
   await f.service.idle(task.id)
   expect(f.batch).toHaveBeenCalledWith(expect.objectContaining({ effort: 'high', modelId: 'test' }))
   const item = f.service.getTaskDetail(task.id).items[0]!
   f.db.prepare("UPDATE hunt_tasks SET state='failed' WHERE id=?").run(task.id)
-  f.service.updateTaskConfig(task.id, { brain: switchedBrain })
+  await f.service.updateTaskConfig(task.id, { brain: switchedBrain })
   await f.service.rescueItems([item.id])
   expect(f.db.prepare('SELECT provider,model FROM asset_ai_analysis').get()).toMatchObject({
     provider: 'codex-chatgpt',
@@ -1208,7 +1546,7 @@ it.for([true, false])('restores a silent video save with early reuse %s, includi
   f.onImported.mockClear()
   f.onExtensionCollected.mockClear()
   const second = submit('second')
-  if (!early) f.service.updateTaskConfig(second.taskId, { dedupeAcrossTasks: false })
+  if (!early) await f.service.updateTaskConfig(second.taskId, { dedupeAcrossTasks: false })
   expect(f.service.listTasks()).toEqual([])
   await f.service.idle(second.taskId)
   expect(f.service.getTaskDetail(second.taskId).items[0]).toMatchObject({
@@ -1375,11 +1713,11 @@ it('keeps a single-best policy snapshot across draft edits, reads and idempotent
   const f = await huntFixture(t)
   const options = { mode: 'current_page' as const, requestKey: 'policy-snapshot' }
   const task = await f.service.createAndStart(options)
-  f.service.updateTaskConfig(task.id, { savePolicy: 'single_best' })
-  f.service.updateTaskConfig(task.id, { batchSize: 4 })
+  await f.service.updateTaskConfig(task.id, { savePolicy: 'single_best' })
+  await f.service.updateTaskConfig(task.id, { batchSize: 4 })
   expect((await f.service.createAndStart(options)).savePolicy).toBe('single_best')
   expect(f.service.listTasks()[0]).toMatchObject({ savePolicy: 'single_best', config: { savePolicy: 'single_best' } })
-  expect(f.service.updateTaskConfig(task.id, { savePolicy: 'stage_all' })).toMatchObject({
+  expect(await f.service.updateTaskConfig(task.id, { savePolicy: 'stage_all' })).toMatchObject({
     savePolicy: 'stage_all', config: { savePolicy: 'stage_all' }
   })
 })
@@ -1415,7 +1753,7 @@ it('settles only once on resume after a manual rescue has already filled the pos
   const paused = f.service.getTaskDetail(task.id)
   expect(paused).toMatchObject({ state: 'paused', items: [{ state: 'review' }, { state: 'staged' }] })
   await f.service.rescueItems([paused.items[0]!.id])
-  f.service.updateTaskConfig(task.id, { savePolicy: 'single_best', turnCap: 2 })
+  await f.service.updateTaskConfig(task.id, { savePolicy: 'single_best', turnCap: 2 })
   f.service.resumeTask(task.id)
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id)).toMatchObject({
@@ -1434,7 +1772,7 @@ it('resumes an unfinished single-best post without publishing early or evaluatin
   expect(f.service.getTaskDetail(task.id)).toMatchObject({
     state: 'paused', stats: { imported: 0 }, items: [{ state: 'staged', score: 0.95 }, { state: 'staged', score: null }]
   })
-  f.service.updateTaskConfig(task.id, { turnCap: 2 })
+  await f.service.updateTaskConfig(task.id, { turnCap: 2 })
   f.service.resumeTask(task.id)
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id)).toMatchObject({
@@ -1708,7 +2046,7 @@ it('never rediscovers a deleted link when resuming with cross-task deduplication
   const before = f.service.getTaskDetail(task.id)
   expect(before.state).toBe('paused')
   await f.service.deleteGroup(before.groups[0]!.id)
-  f.service.updateTaskConfig(task.id, { turnCap: 5 })
+  await f.service.updateTaskConfig(task.id, { turnCap: 5 })
   await f.service.resumeTask(task.id)
   await f.service.idle(task.id)
   expect(f.service.getTaskDetail(task.id).groups.map((g) => g.pageUrl)).toEqual(['https://example.com/keep'])

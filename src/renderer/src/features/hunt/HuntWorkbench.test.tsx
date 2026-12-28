@@ -35,7 +35,8 @@ const hunt = vi.hoisted(() => ({
   onEvent: vi.fn()
 }))
 const createFolder = vi.hoisted(() => vi.fn())
-vi.mock('../../api/client', () => ({ museApi: { hunt, folders: { create: createFolder } } }))
+const openExternal = vi.hoisted(() => vi.fn())
+vi.mock('../../api/client', () => ({ museApi: { hunt, folders: { create: createFolder }, desktop: { openExternal } } }))
 let root: Root
 let detail: HuntDetail
 let initialAssets: ReturnType<typeof useAssetStore.getState>
@@ -460,7 +461,8 @@ it('shows restart recovery, lets a user tune a running task and renders cache ex
     batchSize: 8,
     concurrency: 2,
     turnCap: 40,
-    savePolicy: 'keep_group'
+    savePolicy: 'keep_group',
+    skipEvaluation: false
   })
   await click(button('展开第 01 组'))
   await click(document.querySelector('[data-hunt-item="vid1"]'))
@@ -782,6 +784,194 @@ it('selects single best independently of first-only and recalculates estimated t
   await type(document.querySelector('textarea')!, '山间日出')
   await click(button('一键规划并开跑'))
   expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({ savePolicy: 'single_best', perGroupLimit: 1 }))
+})
+
+const manualPolicy = { savePolicy: 'stage_all', skipEvaluation: true } as const
+function setManualTask() {
+  detail = { ...detail, savePolicy: 'stage_all', config: { ...detail.config, ...manualPolicy } }
+}
+
+it('creates a manual keyword hunt with one planning turn and no synthetic policy on the wire', async () => {
+  await mount()
+  await click(button('新建找图任务'))
+  const dialog = document.querySelector('[role=dialog]')!
+  expect([...input('保存策略').querySelectorAll('option')].map((option) => option.textContent)).toEqual([
+    '整组保留', '单张精选（每帖最佳 1 张）', '智能精选', '全部暂存', '人工审核（跳过 AI 识别）'
+  ])
+  await changeSelect('保存策略', 'manual_review')
+  await type(input('画面需求'), '雪山')
+  expect(dialog.textContent).toContain('AI 只负责规划搜索，采集完成后由你挑选入库。')
+  expect(dialog.textContent).toContain('约需 1 轮')
+  await click(button('一键规划并开跑'))
+  expect(hunt.createAndStart).toHaveBeenCalledWith(expect.objectContaining({ ...manualPolicy, mode: 'keyword' }))
+})
+
+it('estimates only planning for manual link hunts, including zero turns without extra criteria', async () => {
+  await mount()
+  await click(button('新建找图任务'))
+  await act(async () => {
+    button('多链接批量抓整组').dispatchEvent(new MouseEvent('mousedown', { bubbles: true, button: 0 }))
+  })
+  await type(input('作品链接'), 'https://example.com/post')
+  await changeSelect('保存策略', 'manual_review')
+  const dialog = document.querySelector('[role=dialog]')!
+  expect(dialog.textContent).toContain('跳过 AI 识别，下载后直接待审核。')
+  expect(dialog.textContent).toContain('约需 0 轮')
+  await type(input('补充筛选要求'), '仅横图')
+  expect(dialog.textContent).toContain('约需 1 轮')
+  await click(button('先生成方案草案'))
+  expect(hunt.planPrompt).toHaveBeenCalledWith(expect.objectContaining({ ...manualPolicy, mode: 'links' }))
+})
+
+it('restores the manual draft selection and explicitly re-enables evaluation for ordinary staging', async () => {
+  detail.state = 'draft'
+  setManualTask()
+  await mount()
+  await click(button('查看草案'))
+  expect(input('保存策略').value).toBe('manual_review')
+  await changeSelect('保存策略', 'stage_all')
+  expect(document.querySelector('[role=dialog]')?.textContent).toContain('约需 18 轮')
+  await click(button('确认并启动'))
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith(detail.id, expect.objectContaining({
+    savePolicy: 'stage_all', skipEvaluation: false
+  }))
+  expect(hunt.createAndStart).toHaveBeenCalledWith({ taskId: detail.id })
+})
+
+it.each(['running', 'paused'] as const)('switches a planned %s task in a single update without adding turns', async (state) => {
+  detail.state = state
+  detail.pauseReason = state === 'paused' ? 'turn_cap' : null
+  detail.turnsUsed = detail.turnCap
+  detail.savePolicy = detail.config.savePolicy = 'stage_all'
+  hunt.updateTaskConfig.mockImplementationOnce(async () => {
+    setManualTask()
+    detail.state = 'running'
+    detail.pauseReason = null
+    return detail
+  })
+  await mount()
+  await click(button('性能与策略'))
+  expect(input('保存策略').value).toBe('stage_all')
+  const action = button(state === 'running' ? '跳过 AI，转人工审核' : '转人工并继续')
+  if (state === 'paused') expect(action.closest('[data-hunt-pause]')).toBeTruthy()
+  else expect(action.parentElement?.textContent).toContain('AI 轮次')
+  await click(action)
+  expect(hunt.updateTaskConfig).toHaveBeenCalledTimes(1)
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith(detail.id, manualPolicy)
+  expect(hunt.resumeTask).not.toHaveBeenCalled()
+  expect(document.querySelector('nav')?.textContent).toContain('人工审核 · 跳过 AI')
+  expect(document.querySelector('section')?.textContent).toContain('人工审核 · 跳过 AI')
+  expect(document.body.textContent).toContain('已跳过 AI，直接人工审核')
+  expect(document.body.textContent).not.toMatch(/跳过 AI，转人工审核|转人工并继续/)
+  expect(input('保存策略').value).toBe('manual_review')
+  expect(input('保存策略').disabled).toBe(true)
+  await type(input('并发数'), '1')
+  await click(button('应用设置'))
+  expect(hunt.updateTaskConfig).toHaveBeenLastCalledWith(detail.id, expect.objectContaining({
+    ...manualPolicy, concurrency: 1
+  }))
+})
+
+it('does not offer the resume shortcut before planning but remembers a manual preference in settings', async () => {
+  detail.plan = null
+  await mount()
+  expect(document.body.textContent).not.toMatch(/跳过 AI，转人工审核|转人工并继续/)
+  await click(button('性能与策略'))
+  await changeSelect('保存策略', 'manual_review')
+  await click(button('应用设置'))
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith(detail.id, expect.objectContaining(manualPolicy))
+  expect(hunt.resumeTask).not.toHaveBeenCalled()
+})
+
+it('makes a paused task restart explicit before applying manual review from settings', async () => {
+  await mount()
+  await click(button('性能与策略'))
+  await changeSelect('保存策略', 'manual_review')
+  await click(button('应用并继续'))
+  expect(hunt.updateTaskConfig).toHaveBeenCalledTimes(1)
+  expect(hunt.updateTaskConfig).toHaveBeenCalledWith(detail.id, expect.objectContaining(manualPolicy))
+  expect(hunt.resumeTask).not.toHaveBeenCalled()
+})
+
+it('keeps the manual indicator and local similarity count visible after the task finishes', async () => {
+  setManualTask()
+  detail.state = 'completed'
+  detail.checkpoint = { localPrefilter: { policyVersion: 'v1', skipped: { vid1: { kind: 'near_duplicate' } } } }
+  await mount()
+  expect(document.body.textContent).toContain('已跳过 AI，直接人工审核')
+  expect(document.body.textContent).toContain('本地预筛发现 1 项近似素材')
+  expect(document.body.textContent).not.toMatch(/跳过 AI，转人工审核|转人工并继续|已省去 1 项 AI 精筛/)
+})
+
+it('keeps video controls, dimensions and local notes without empty AI panels for unscored reviews', async () => {
+  detail.items = [{ ...detail.items[0]!, state: 'review', score: null, analysis: null, flags: null,
+    width: 1920, height: 1080, reason: '本机无法预览，原件已暂存，请手动确认' }]
+  await mount()
+  await click(button('一键审核'))
+  const sheet = document.querySelector('[role=dialog]')!
+  expect(sheet.textContent).not.toMatch(/AI 匹配理由|暂无评分|风险标记|尚未评估|AI 描述|暂无分析结果/)
+  expect(sheet.textContent).toContain('本机无法预览，原件已暂存，请手动确认')
+  expect(sheet.textContent).toContain('1920 × 1080 · 0:15')
+  expect(sheet.querySelector('video[controls]')?.getAttribute('src')).toBe('muse://local/hunt-media/vid1')
+  await click(button('立即入库'))
+  expect(hunt.rescueItems).toHaveBeenCalledWith(['vid1'])
+  await click(button('展开第 01 组'))
+  expect(document.querySelector('[data-hunt-item="vid1"]')?.textContent).not.toContain('暂无评分')
+})
+
+it('counts only pending reviews for a manual group while retaining individual recovery', async () => {
+  setManualTask()
+  detail.items.push({ ...detail.items[0]!, id: 'pending', state: 'review' })
+  await mount()
+  expect(button('整组入库').title).toContain('待审核')
+  expect(button('整组入库').title).not.toContain('已淘汰')
+  await click(button('第 01 组更多操作'))
+  await click(button('整组入库（1）'))
+  expect(hunt.approveGroup).toHaveBeenCalledWith('group1')
+  detail = { ...detail, items: [detail.items[0]!] }
+  await act(async () => { await useHuntStore.getState().refreshTasks() })
+  await click(button('第 01 组更多操作'))
+  expect(document.body.textContent).not.toContain('整组入库')
+  await escape()
+  await click(button('展开第 01 组'))
+  await click(button('单独入库 #01'))
+  expect(hunt.rescueItems).toHaveBeenCalledWith(['vid1'])
+})
+
+it.each([
+  ['该作品仅含视频，已按仅图片过滤', '已跳过 · 仅含视频'],
+  ['该作品仅含图片，已按仅视频过滤', '已跳过 · 仅含图片']
+])('keeps only post and delete actions for a filtered empty group (%s)', async (errorMessage, hint) => {
+  const pageUrl = 'https://example.com/post'
+  detail.groups = [{ ...detail.groups[0]!, state: 'rejected', pageUrl, errorMessage }]
+  detail.items = []
+  hunt.deleteGroup.mockResolvedValue({ taskId: detail.id, trashedAssetIds: [] })
+  await mount()
+  expect(document.body.textContent).toContain(hint)
+  expect(document.body.textContent).toContain('日照金山')
+  expect(document.querySelector('[aria-label="展开第 01 组"], [aria-label="第 01 组更多操作"]')).toBeNull()
+  await click(button('打开原帖'))
+  expect(openExternal).toHaveBeenCalledWith(pageUrl)
+  await click(button('删除第 01 组'))
+  expect(hunt.deleteGroup).toHaveBeenCalledWith('group1', false)
+})
+
+it('keeps real failures, other rejections and nonempty groups expandable', async () => {
+  const filtered = '该作品仅含视频，已按仅图片过滤'
+  const group = detail.groups[0]!
+  detail.groups = [
+    { ...group, state: 'rejected', errorMessage: filtered },
+    { ...group, id: 'failed', ordinal: 1, state: 'failed', errorMessage: '下载失败' },
+    { ...group, id: 'rejected', ordinal: 2, state: 'rejected', errorMessage: '历史去重' }
+  ]
+  await mount()
+  expect(document.body.textContent).not.toContain('已跳过 ·')
+  await click(button('展开第 01 组'))
+  expect(document.querySelector('[data-hunt-item="vid1"]')).toBeTruthy()
+  await click(button('展开第 02 组'))
+  expect(document.body.textContent).toContain('下载失败')
+  await click(button('展开第 03 组'))
+  expect(document.body.textContent).toContain('历史去重')
 })
 
 it('keeps draft group limits and the first-only switch in sync without changing the policy', async () => {

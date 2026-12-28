@@ -31,6 +31,13 @@ interface Props {
 
 const rescuable = (item: HuntItem) => item.state === 'review' || item.state === 'rejected'
 
+function filteredHint(group: HuntGroup, items: HuntItem[]) {
+  if (group.state !== 'rejected' || items.length) return null
+  if (group.errorMessage === '该作品仅含视频，已按仅图片过滤') return '已跳过 · 仅含视频'
+  if (group.errorMessage === '该作品仅含图片，已按仅视频过滤') return '已跳过 · 仅含图片'
+  return null
+}
+
 export function HuntGroupCard({ task, group, items, folders, activeAssetSet }: Props) {
   const [open, setOpen] = useState(false)
   const metaId = useId()
@@ -88,6 +95,24 @@ export function HuntGroupCard({ task, group, items, folders, activeAssetSet }: P
   }
   const number = '第 ' + String(group.ordinal + 1).padStart(2, '0') + ' 组'
   const count = (state: string) => items.filter((i) => i.state === state).length
+  const title = group.title || group.author || '未命名作品'
+  const hint = filteredHint(group, items)
+  const actions = (
+    <HuntGroupActions number={number} task={task} group={group} folders={folders}
+      activeImportedCount={activeImportedCount} eligibleCount={eligible.length}
+      reviewCount={count('review')} filtered={!!hint} onSelectAll={selectAll} />
+  )
+  if (hint) return (
+    <div className={s.filteredGroup}>
+      <span>{number}</span>
+      <span className={s.truncate} title={title}>{title}</span>
+      <Badge variant="outline">{platforms[group.provider]}</Badge>
+      <span>{hint}</span>
+      <div className={s.row + ' ' + s.groupActions} role="group" aria-label={number + '操作'}>
+        {actions}
+      </div>
+    </div>
+  )
   const coverage = { complete: '完整', partial: '部分', unknown: '已获取' }[group.coverage]
   return (
     <Collapsible open={open} onOpenChange={setOpen} className={s.group}>
@@ -98,8 +123,8 @@ export function HuntGroupCard({ task, group, items, folders, activeAssetSet }: P
             <span className={s.stack}>
               <span className={s.row}>
                 <span className={s.muted}>{number}</span>
-                <strong className={s.truncate} title={group.title}>
-                  {group.title || group.author || '未命名作品'}
+                <strong className={s.truncate} title={title}>
+                  {title}
                 </strong>
                 <Badge variant="outline">{platforms[group.provider]}</Badge>
                 {group.mediaKind === 'image' ? (
@@ -147,11 +172,7 @@ export function HuntGroupCard({ task, group, items, folders, activeAssetSet }: P
               </button>
               <button type="button" className={s.ghost} disabled={loading} onClick={clearSelection}>取消</button>
             </>
-          ) : (
-            <HuntGroupActions number={number} task={task} group={group} folders={folders}
-              activeImportedCount={activeImportedCount} eligibleCount={eligible.length}
-              hasReview={count('review') > 0} onSelectAll={selectAll} />
-          )}
+          ) : actions}
         </div>
       </div>
       <CollapsibleContent className={s.groupContent}>
@@ -169,7 +190,7 @@ export function HuntGroupCard({ task, group, items, folders, activeAssetSet }: P
                   <button type="button" data-hunt-item={item.id} className={s.tileBody} onClick={() => review(item.id)}>
                     <Preview item={item} />
                     {!commonState && <span className={s.corner}><ItemState item={item} /></span>}
-                    <span className={s.caption}><span>#{num}</span>{match(item)}</span>
+                    <span className={s.caption}><span>#{num}</span>{item.score != null && match(item)}</span>
                     {!commonRisk && riskLabels[index] && <span className={s.risk}>{riskLabels[index]}</span>}
                   </button>
                   {rescuable(item) && (

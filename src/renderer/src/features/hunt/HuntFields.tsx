@@ -1,5 +1,5 @@
 import type { HuntConfig } from '@shared/types/domain'
-import { policies } from './huntPresentation'
+import { policies, type PolicyChoice } from './huntPresentation'
 import s from './hunt.module.css'
 
 export type Tuning = Pick<HuntConfig, 'batchSize' | 'concurrency' | 'targetGroups' | 'turnCap'>
@@ -43,15 +43,18 @@ export function PerformanceFields({
 }
 export function SavePolicyField({
   value,
-  onChange
+  onChange,
+  disabled = false
 }: {
-  value: HuntConfig['savePolicy']
-  onChange: (v: HuntConfig['savePolicy']) => void
+  value: PolicyChoice
+  onChange: (v: PolicyChoice) => void
+  disabled?: boolean
 }) {
   return (
     <label>
       保存策略
-      <select aria-label="保存策略" value={value} onChange={(e) => onChange(e.target.value as HuntConfig['savePolicy'])}>
+      <select aria-label="保存策略" value={value} disabled={disabled}
+        onChange={(e) => onChange(e.target.value as PolicyChoice)}>
         {Object.entries(policies).map(([id, name]) => (
           <option value={id} key={id}>
             {name}

@@ -1,6 +1,7 @@
 import { useRef, useState } from 'react'
 import { ArrowSquareOut, CheckSquare, DotsThree, DownloadSimple, Trash } from '@phosphor-icons/react'
 import type { HuntGroup, HuntTask } from '@shared/types/domain'
+import { manualReviewOnly } from '@shared/huntPolicy'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '../../components/ui/dialog'
 import { Popover, PopoverContent, PopoverTrigger } from '../../components/ui/popover'
 import { showNotice } from '../../stores/useNoticeStore'
@@ -16,12 +17,13 @@ interface Props {
   folders: FolderTreeRow[]
   activeImportedCount: number
   eligibleCount: number
-  hasReview: boolean
+  reviewCount: number
+  filtered: boolean
   onSelectAll(): void
 }
 
 export function HuntGroupActions({
-  number, task, group, folders, activeImportedCount, eligibleCount, hasReview, onSelectAll
+  number, task, group, folders, activeImportedCount, eligibleCount, reviewCount, filtered, onSelectAll
 }: Props) {
   const { approveGroup, assignGroupFolder, deleteGroup, openPost, loading } = useHuntStore()
   const [menu, setMenu] = useState(false)
@@ -29,6 +31,9 @@ export function HuntGroupActions({
   const [confirm, setConfirm] = useState(false)
   const trigger = useRef<HTMLButtonElement>(null)
   const locked = task.state === 'planning' || task.state === 'running'
+  const manual = manualReviewOnly(task)
+  const approveCount = manual ? reviewCount : eligibleCount
+  const approveHint = manual ? '仅将本组待审核的条目入库' : '将本组待审核和已淘汰的条目一起入库'
   const override = task.checkpoint?.groupFolders?.[group.id]
   const taskFolderLabel = folders.find((row) => row.folder.id === task.folderId)?.pathLabel
   const destination = override === undefined ? 'inherit' :
@@ -58,11 +63,27 @@ export function HuntGroupActions({
     showNotice('已删除' + number + (count ? '，已将 ' + count + ' 项素材移入回收站' : ''), 'success')
   }
 
+  const deleteButton = (
+    <button type="button" className={s.groupIcon + ' ' + s.deleteGroup} aria-label={'删除' + number}
+      title={locked ? '请先暂停任务再删除分组' : '删除整组'}
+      disabled={locked || loading} onClick={() => activeImportedCount ? setConfirm(true) : void remove(false)}>
+      <Trash size={16} />
+    </button>
+  )
+  if (filtered) return (
+    <>
+      <button type="button" className={s.groupIcon} aria-label="打开原帖" title="打开原帖"
+        onClick={() => void openPost(group.pageUrl)}>
+        <ArrowSquareOut size={16} />
+      </button>
+      {deleteButton}
+    </>
+  )
+
   return (
     <>
-      {hasReview && (
-        <button type="button" className={s.button} disabled={loading} onClick={approve}
-          title="将本组待审核和已淘汰的条目一起入库">
+      {reviewCount > 0 && (
+        <button type="button" className={s.button} disabled={loading} onClick={approve} title={approveHint}>
           整组入库
         </button>
       )}
@@ -95,25 +116,21 @@ export function HuntGroupActions({
             </select>
           </label>
           {eligibleCount > 0 && (
-            <>
-              <button type="button" disabled={loading} onClick={() => { setMenu(false); onSelectAll() }}>
-                <CheckSquare size={15} />全选未入库（{eligibleCount}）
-              </button>
-              <button type="button" disabled={loading} onClick={approve}>
-                <DownloadSimple size={15} />整组入库（{eligibleCount}）
-              </button>
-            </>
+            <button type="button" disabled={loading} onClick={() => { setMenu(false); onSelectAll() }}>
+              <CheckSquare size={15} />全选未入库（{eligibleCount}）
+            </button>
+          )}
+          {approveCount > 0 && (
+            <button type="button" disabled={loading} onClick={approve} title={approveHint}>
+              <DownloadSimple size={15} />整组入库（{approveCount}）
+            </button>
           )}
           <button type="button" onClick={() => { setMenu(false); void openPost(group.pageUrl) }}>
             <ArrowSquareOut size={15} />打开原帖
           </button>
         </PopoverContent>
       </Popover>
-      <button type="button" className={s.groupIcon + ' ' + s.deleteGroup} aria-label={'删除' + number}
-        title={locked ? '请先暂停任务再删除分组' : '删除整组'}
-        disabled={locked || loading} onClick={() => activeImportedCount ? setConfirm(true) : void remove(false)}>
-        <Trash size={16} />
-      </button>
+      {deleteButton}
       {adding && (
         <HuntFolderDialog
           description={'创建后仅用于' + number + '，本组已入库素材会同步归入。'}

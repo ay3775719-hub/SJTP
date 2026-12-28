@@ -314,6 +314,9 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       const policy = dialog.getByLabel('保存策略', { exact: true })
       const firstOnly = dialog.getByRole('switch', { name: '每帖仅抓首图（1 张）', exact: true })
       assert.equal(await firstOnly.getAttribute('aria-checked'), 'false')
+      await policy.selectOption({ label: '人工审核（跳过 AI 识别）' })
+      await dialog.getByText(/约需 1 轮/).waitFor()
+      await dialog.getByText('AI 只负责规划搜索，采集完成后由你挑选入库。').waitFor()
       await policy.selectOption({ label: '单张精选（每帖最佳 1 张）' })
       await dialog.getByText(/约需 18 轮/).waitFor()
       await capture('single-best')
@@ -335,6 +338,7 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       assert.equal(draft.config.collector,'ego-browser')
       assert.equal(draft.savePolicy, 'single_best')
       assert.equal(draft.config.savePolicy, 'single_best')
+      assert.equal(draft.config.skipEvaluation, false)
       assert.equal(draft.config.perGroupLimit, 1)
       assert.equal(draft.config.localPrefilter, false)
       assert.equal((await page.evaluate(() => window.muse.hunt.getCapabilities())).visualIndex.ready, false)
@@ -349,6 +353,22 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       await dialog.waitFor({state:'hidden'})
       await root.getByText('WorkBuddy · GLM-5.3 · 高', { exact: true }).first().waitFor()
       await root.locator('section').getByText('ego-browser',{exact:true}).first().waitFor()
+      await root.getByRole('button', {name:'新建找图任务'}).click()
+      await dialog.getByRole('tab',{name:'多链接批量抓整组'}).click()
+      await dialog.getByRole('textbox',{name:'作品链接'}).fill('https://www.xiaohongshu.com/explore/manual')
+      await policy.selectOption('manual_review')
+      await dialog.getByText(/约需 0 轮/).waitFor()
+      await capture('manual-links')
+      await dialog.getByRole('button', {name:'先生成方案草案'}).click()
+      await dialog.getByRole('heading', {name:'确认找图方案'}).waitFor()
+      const [manual] = await page.evaluate(() => window.muse.hunt.listTasks())
+      assert.equal(manual.savePolicy, 'stage_all')
+      assert.equal(manual.config.skipEvaluation, true)
+      assert.equal(manual.turnsUsed, 0)
+      assert.equal(await policy.inputValue(), 'manual_review')
+      await page.keyboard.press('Escape')
+      await dialog.waitFor({state:'hidden'})
+      await page.evaluate(id => window.muse.hunt.deleteTask(id), manual.id)
       // Both fixtures fail the local size filter. Offline review must use zero AI turns.
       const id = await page.evaluate(async origin => {
         const task = await window.muse.hunt.createAndStart({mode:'current_page',title:'山海影像',savePolicy:'stage_all',minLongEdge:2000})
@@ -392,6 +412,7 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       await eventually(async () => assert.equal(await opacity(), '1'))
       await items.nth(1).click()
       await dialog.getByRole('button',{name:'立即入库'}).waitFor()
+      assert.doesNotMatch(await dialog.textContent(), /AI 匹配理由|暂无评分|AI 描述|暂无分析结果/)
       await capture('review')
       await page.keyboard.press('Delete')
       await page.keyboard.press('Escape')
@@ -576,6 +597,7 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       const notice = root.locator('[data-hunt-pause="engine_rate_limit"]')
       await notice.waitFor({timeout:5000})
       assert.match(await notice.textContent(),/触发短时并发限流/)
+      await notice.getByRole('button', {name:'转人工并继续'}).waitFor()
       assert.doesNotMatch(await notice.textContent(),/额度已用完/)
       // Clear the document selection left by the previous Ctrl+A shortcut isolation check.
       await page.evaluate(() => window.getSelection()?.removeAllRanges())
@@ -609,6 +631,56 @@ describe('Muse Electron E2E', { concurrency: false, timeout: 120_000 }, () => {
       assertNoRendererErrors()
     } finally {
       await page.keyboard.press('Escape')
+      await page.locator('.sidebar-item').filter({hasText:'全部素材'}).click()
+      await cards.first().waitFor()
+    }
+  })
+
+  it('限流转人工复用暂存文件，媒体过滤空组只显示一行', async () => {
+    const id = await page.evaluate(async origin => {
+      const hunt = window.muse.hunt
+      const task = await hunt.createAndStart({
+        mode:'current_page', title:'转人工测试', mediaFilter:'image', dedupeAcrossTasks:false,
+        brain:{engineId:'codex-chatgpt',modelId:'gpt-offline',effort:'high'}
+      })
+      for (const mediaType of ['video','image']) {
+        await hunt.submitExtensionGroup(crypto.randomUUID(), {
+          taskId:task.id, provider:'xiaohongshu', postKey:'manual-'+mediaType,
+          pageUrl:'https://www.xiaohongshu.com/explore/manual-'+mediaType, title:'原帖-'+mediaType, coverage:'complete',
+          items:[{position:0, mediaType, mediaUrl:origin+(mediaType === 'video' ? '/clip.webm' : '/frame.png')}]
+        })
+      }
+      return task.id
+    }, huntOrigin)
+    const read = () => page.evaluate(id => window.muse.hunt.getTaskDetail(id), id)
+    try {
+      await eventually(async () => assert.equal((await read()).pauseReason, 'engine_rate_limit'))
+      const paused = await read()
+      await page.locator('.sidebar-item').filter({hasText:'AI 找图'}).click()
+      const root = page.locator('main[data-hunt-root]')
+      await root.getByRole('tab', {name:/进行中/}).click()
+      await root.locator('nav').getByText(paused.title, {exact:true}).click()
+      await root.getByRole('button', {name:'转人工并继续'}).click()
+      await eventually(async () => assert.equal((await read()).state, 'completed'))
+      const done = await read()
+      assert.equal(done.config.skipEvaluation, true)
+      assert.equal(done.savePolicy, 'stage_all')
+      assert.equal(done.turnsUsed, paused.turnsUsed)
+      assert.equal(done.items[0].cacheKey, paused.items[0].cacheKey)
+      assert.equal(done.items[0].state, 'review')
+      await root.getByText('已跳过 AI，直接人工审核').waitFor()
+      await root.getByText('已跳过 · 仅含视频').waitFor()
+      assert.equal(await root.getByRole('button', {name:'展开第 01 组'}).count(), 0)
+      await capture('manual-results')
+      await root.getByRole('button', {name:'一键审核', exact:true}).click()
+      const sheet = page.getByRole('dialog')
+      await sheet.getByRole('button', {name:'立即入库'}).waitFor()
+      assert.doesNotMatch(await sheet.textContent(), /AI 匹配理由|暂无评分|AI 描述|暂无分析结果/)
+      await capture('manual-sheet')
+      assertNoRendererErrors()
+    } finally {
+      await page.keyboard.press('Escape')
+      await page.evaluate(id => window.muse.hunt.deleteTask(id), id)
       await page.locator('.sidebar-item').filter({hasText:'全部素材'}).click()
       await cards.first().waitFor()
     }

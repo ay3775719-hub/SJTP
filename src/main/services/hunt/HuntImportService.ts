@@ -1,4 +1,5 @@
 import type { HuntGroup, HuntItem, HuntTask } from '@shared/types/domain'
+import { manualReviewOnly } from '@shared/huntPolicy'
 import { AssetSourceRepository } from '../../database/repositories/AssetSourceRepository'
 import type { AssetRepository } from '../../database/repositories/AssetRepository'
 import { AIAnalysisRepository } from '../../database/repositories/AIAnalysisRepository'
@@ -135,6 +136,7 @@ export class HuntImportService {
   private handleTrashInTransaction(item: HuntItem, signal?: AbortSignal, beforeEvaluation = false) {
     const trashed = this.assets.findTrashedIdByHash(item.hash!)
     if (!trashed) return false
+    if (this.repo.getItem(item.id).state !== item.state) return true
     if (isSilentExtensionTask(this.repo.getTask(item.taskId))) {
       this.assets.restoreInTransaction([trashed])
       this.attach(item, trashed, signal)
@@ -169,11 +171,12 @@ export class HuntImportService {
       return true
     })
     if (!reuse) {
+      const task = this.repo.getTask(item.taskId)
       const result = await this.importer.import([path], 'browser_extension', undefined, {
         signal,
         expectedHash: hash,
         reuseExisting: true,
-        skipAutoAiAnalyze: Boolean(item.analysis) || directImport(this.repo.getTask(item.taskId)),
+        skipAutoAiAnalyze: Boolean(item.analysis) || directImport(task) || manualReviewOnly(task),
         beforeCommit: (_, assetId) => this.attach(item, assetId, signal)
       })
       signal?.throwIfAborted()
@@ -186,10 +189,12 @@ export class HuntImportService {
   }
 
   async rescueItems(ids: string[]) {
-    for (const id of new Set(ids)) {
-      const item = this.repo.getItem(id)
+    // A rejection selected explicitly is rescuable. A rejection made while copying a previous item wins.
+    const selected = [...new Set(ids)].map((id) => this.repo.getItem(id))
+    for (const initial of selected) {
+      const item = this.repo.getItem(initial.id)
       if (item.state === 'cache_missing') throw new MuseError('HUNT_CACHE_MISSING', '暂存文件缺失或已失效，请重新采集')
-      if (item.state === 'review' || item.state === 'rejected') await this.importItem(item)
+      if (item.state === initial.state && (item.state === 'review' || item.state === 'rejected')) await this.importItem(item)
     }
   }
   rejectItems(ids: string[]) {
