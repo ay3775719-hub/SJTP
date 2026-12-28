@@ -32,13 +32,26 @@ export class EngineError extends Error {
     super(errors[code])
   }
 }
+// Preserve only this specific startup signal through the CLI runner, without exposing stderr.
+export class PermissionModeUnavailable extends EngineError {
+  constructor() {
+    super('engine_unavailable')
+  }
+}
 // Only fixed diagnostics cross IPC. Never put raw provider output, paths or credentials in task errors.
 export function engineFailure(value: unknown) {
   if (value instanceof EngineError) return value
   const code = (value as { code?: string })?.code
   if (code === 'CODEX_RATE_LIMITED') return new EngineError('engine_rate_limit')
   if (code === 'CODEX_USAGE_LIMIT') return new EngineError('engine_quota')
-  const msg = String(code ?? '') + ' ' + (value instanceof Error ? value.message : JSON.stringify(value))
+  const detail = typeof value === 'string' ? value : value instanceof Error ? value.message : JSON.stringify(value)
+  const msg = String(code ?? '') + ' ' + detail
+  // Do not match an unrelated error followed by --permission-mode in a usage banner.
+  if (
+    /所选权限模式不可用|\bpermission[- ]mode\b[^.;\r\n]{0,100}\b(?:unavailable|invalid|unsupported|not supported)\b/i.test(msg) ||
+    /\binvalid\s+(?:(?:value|argument|option)\s+(?:\S+\s+)?for\s+)?['"]?(?:--)?permission[- ]mode\b/i.test(msg)
+  )
+    return new PermissionModeUnavailable()
   if (/ENOENT|not installed/i.test(msg)) return new EngineError('engine_missing')
   if (/login|not logged|auth_required|unauth|401|登录/i.test(msg)) return new EngineError('engine_login')
   if (/quota|usage_limit|spend_limit|额度|余额/i.test(msg)) return new EngineError('engine_quota')

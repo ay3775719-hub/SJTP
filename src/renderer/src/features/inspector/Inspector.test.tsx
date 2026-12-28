@@ -101,6 +101,9 @@ describe('Inspector shortcuts', () => {
       act(() => labeledButton('按此图找图').click())
       const { id, filename, thumbnailUrl, folderIds } = asset
       expect(open).toHaveBeenCalledExactlyOnceWith([{ id, filename, thumbnailUrl, folderIds }], 'inbox')
+      act(() => useAssetStore.setState({ assets: [{ ...asset, mediaType: 'video' }] }))
+      act(() => labeledButton('按此图找图').click())
+      expect(open).toHaveBeenLastCalledWith([{ id, filename, thumbnailUrl, folderIds, mediaType: 'video' }], 'inbox')
       act(() => useAssetStore.setState({ query: { deleted: true } }))
       expect(labeledButton('按此图找图')).toBeNull()
     } finally {

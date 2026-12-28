@@ -193,7 +193,8 @@ describe('Gallery selection dock', () => {
   })
   it.each([2, 3, 4])('starts a style search with %i selected references and their shared folder', (count) => {
     const references = Array.from({ length: count }, (_, i) => ({
-      id: 'pic-' + i, filename: i + '.jpg', thumbnailUrl: 'muse://local/thumbnail/pic-' + i, folderIds: [String(i), 'shared']
+      id: 'pic-' + i, filename: i + '.jpg', thumbnailUrl: 'muse://local/thumbnail/pic-' + i, folderIds: [String(i), 'shared'],
+      mediaType: i === 0 ? 'video' : 'image'
     }))
     const open = vi.spyOn(useHuntStore.getState(), 'openCreateWithReferences').mockResolvedValue()
     try {

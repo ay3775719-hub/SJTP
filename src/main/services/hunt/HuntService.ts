@@ -451,8 +451,8 @@ export class HuntService {
 
   async pickReferenceAssets(input: HuntPickReferenceAssetsInput): Promise<HuntReferenceAsset[]> {
     const images = await this.resolveReferences(input)
-    return this.deps.assets.getMany(images.map((image) => image.assetId)).map(({ id, filename, folderIds }) => ({
-      id, filename, folderIds, thumbnailUrl: `muse://local/thumbnail/${encodeURIComponent(id)}`
+    return this.deps.assets.getMany(images.map((image) => image.assetId)).map(({ id, filename, mediaType, folderIds }) => ({
+      id, filename, mediaType, folderIds, thumbnailUrl: `muse://local/thumbnail/${encodeURIComponent(id)}`
     }))
   }
 

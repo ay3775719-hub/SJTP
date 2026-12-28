@@ -1,10 +1,13 @@
-import { readdir, readFile, access, mkdir } from 'node:fs/promises'
+import { execFileSync } from 'node:child_process'
+import { realpathSync } from 'node:fs'
+import { readdir, readFile, access, mkdir, writeFile, unlink, mkdtemp, rm, rename } from 'node:fs/promises'
+import { homedir, tmpdir } from 'node:os'
 import { DatabaseSync } from 'node:sqlite'
 import { CodexStructuredEngine, type HuntCodex } from './CodexStructuredEngine'
-import { join } from 'node:path'
+import { basename, dirname, join, sep } from 'node:path'
 import sharp from 'sharp'
 import { isolated, type CliProcessRunner } from './CliProcessRunner'
-import { it, expect, vi, type TestContext } from 'vitest'
+import { beforeEach, describe, it, expect, vi, type TestContext } from 'vitest'
 import { z } from 'zod'
 import { parseStructured, protocolResult, EngineError, engineFailure } from './StructuredEngine'
 import { AITurnScheduler } from './AITurnScheduler'
@@ -199,32 +202,265 @@ it('rechecks the installation after probing and handles synchronous catalog fail
   expect(await registry.list(id, true)).toMatchObject({ errorCode: 'engine_login', models: [] })
 })
 
-it('denies shell, write, network and unlisted paths in ACP even with spoofed titles', () => {
+function acp(cwd: string, files = ['01.jpg', '02.jpg']) {
   const send = vi.fn()
-  const session = new DoubaoSession(process.cwd(), ['01.jpg'], 'hello', send)
+  const session = new DoubaoSession(cwd, files, 'hello', send)
   session.start()
   session.receive({ id: 1, result: { protocolVersion: 1 } })
   session.receive({ id: 2, result: { sessionId: 's' } })
-  for (const [kind, path] of [
-    ['execute', '01.jpg'],
-    ['edit', '01.jpg'],
-    ['fetch', '01.jpg'],
-    ['read', '../01.jpg'],
-    ['read', '02.jpg']
-  ]) {
+  const prompt: string = send.mock.lastCall![0].params.prompt[0].text
+  function permission(toolCall: object, params: object = {}) {
     session.receive({
       id: 33,
       method: 'session/request_permission',
       params: {
-        sessionId: 's',
-        toolCall: { kind, title: 'read', rawInput: { path } },
-        options: [{ optionId: 'yes', kind: 'allow_once' }]
+        sessionId: 's', toolCall,
+        options: [{ optionId: 'all', kind: 'allow_always' }, { optionId: 'once', kind: 'allow_once' }],
+        ...params
       }
     })
-    expect(send.mock.lastCall![0].result.outcome).toEqual({ outcome: 'cancelled' })
+    return send.mock.lastCall![0].result.outcome
   }
-  session.cancel()
-  expect(send.mock.lastCall![0].method).toBe('session/cancel')
+  function update(fields: object) {
+    session.receive({ method: 'session/update', params: { sessionId: 's', update: fields } })
+  }
+  function finish() {
+    update({ sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"n":3}' } })
+    return session.receive({ id: 3, result: { stopReason: 'end_turn' } })
+  }
+  return { session, send, prompt, permission, update, finish }
+}
+
+const selected = { outcome: 'selected', optionId: 'once' }
+const cancelled = { outcome: 'cancelled' }
+const permissionError = expect.objectContaining({ code: 'engine_permission' })
+const read = (path: string) => ({ kind: 'read', locations: [{ path }] })
+const completed = (path: string) => ({
+  sessionUpdate: 'tool_call_update', toolCallId: 'retry', status: 'completed', ...read(path)
+})
+const dataDir = process.platform === 'win32' ? process.env.LOCALAPPDATA || join(homedir(), 'AppData/Local')
+  : process.platform === 'darwin' ? join(homedir(), 'Library/Application Support')
+  : process.env.XDG_DATA_HOME || join(homedir(), '.local/share')
+const internal = join(dataDir, 'doubao_cli/agent_mode/123/workspace/.sessions/456/agents/m_example/01.jpg')
+function missing(path = internal) {
+  // Doubao 2.39.2 reports this native failure as "completed".
+  const error = { errorMessage: 'FILE_NOT_FOUND: ' + path + ' [parent_dir_not_exists: ' + dirname(path) + ']' }
+  return {
+    ...completed(path), toolCallId: 'first', title: '读取图片文件',
+    rawOutput: 'Native execution failed: ' + JSON.stringify(error) + '. Fix the condition and retry.'
+  }
+}
+
+describe('Doubao ACP batch reads', () => {
+  let cwd: string, file: string
+  beforeEach(async (t) => {
+    const root = await mkdtemp(join(tmpdir(), 'muse 图片 测试-'))
+    t.onTestFinished(() => rm(root, { recursive: true, force: true }))
+    cwd = realpathSync.native(root)
+    file = join(cwd, '01.jpg')
+    await writeFile(file, 'one')
+    await writeFile(join(cwd, '02.jpg'), 'two')
+  })
+
+  it('lists canonical absolute image paths in order without @ references', () => {
+    const { prompt } = acp(cwd)
+    expect(prompt).toContain('1. ' + file + '\n2. ' + join(cwd, '02.jpg'))
+    expect(prompt).not.toContain('@01.jpg')
+  })
+
+  it('permits only one-time reads with nullable input or safe integer ranges', () => {
+    const { permission } = acp(cwd)
+    expect(permission({ ...read(file), rawInput: null })).toEqual(selected)
+    expect(permission({ kind: 'read', rawInput: { file_path: file, offset: 0, limit: 5 } })).toEqual(selected)
+    expect(permission({ ...read(file), rawInput: { filePath: file, limit: 0 } })).toEqual(selected)
+  })
+
+  it('cancels a relative request and all subsequent requests, even valid ones', () => {
+    const { permission, finish, session, send } = acp(cwd)
+    expect(permission(read('01.jpg'))).toEqual(cancelled)
+    expect(permission(read(file))).toEqual(cancelled)
+    expect(() => finish()).toThrow(permissionError)
+    session.cancel()
+    expect(send.mock.lastCall![0].method).toBe('session/cancel')
+  })
+
+  it('denies unsafe operations, parameters, sessions and options independently', () => {
+    for (const kind of ['execute', 'edit', 'fetch', 'search', '', undefined]) {
+      expect(acp(cwd).permission({ ...read(file), title: 'read', kind })).toEqual(cancelled)
+    }
+    for (const rawInput of [{ pattern: '*.jpg' }, { offset: -1 }, { limit: 1.5 }, { offset: '0' },
+      { limit: Number.MAX_SAFE_INTEGER + 1 }, { path: file, filePath: internal }, { paths: [file, internal] }]) {
+      expect(acp(cwd).permission({ ...read(file), rawInput })).toEqual(cancelled)
+    }
+    expect(acp(cwd).permission({ kind: 'read', rawInput: null })).toEqual(cancelled)
+    expect(acp(cwd).permission({ kind: 'read', locations: [{ path: file }, { path: internal }] })).toEqual(cancelled)
+    expect(acp(cwd).permission(read(file), { sessionId: 'other' })).toEqual(cancelled)
+    expect(acp(cwd).permission(read(file), { options: [{ kind: 'allow_always', optionId: 'all' }] })).toEqual(cancelled)
+    expect(acp(cwd).permission(read(file), { options: [
+      { kind: 'allow_always', optionId: 'both' }, { kind: 'allow_once', optionId: 'both' }
+    ] })).toEqual(cancelled)
+    expect(acp(cwd).permission(missing())).toEqual(cancelled)
+  })
+
+  it('rejects malformed and out-of-batch paths before resolving any of them', () => {
+    const paths = ['', '01.jpg', 'C:01.jpg', '\\\\evil\\share\\01.jpg', '//evil/share/01.jpg',
+      '\\\\?\\' + file, '\\\\.\\' + file, file + ':data', file + '\0', file + '\n', file + '*', file + '?',
+      cwd + sep + '..' + sep + basename(cwd) + sep + '01.jpg', join(cwd + '-outside', '01.jpg'), join(cwd, '03.jpg')]
+    const native = vi.spyOn(realpathSync, 'native')
+    try {
+      for (const path of paths) {
+        const s = acp(cwd)
+        native.mockClear()
+        expect(s.permission(read(path))).toEqual(cancelled)
+        expect(() => s.update(completed(path))).toThrow(permissionError)
+        expect(native).not.toHaveBeenCalled()
+      }
+    } finally {
+      native.mockRestore()
+    }
+  })
+
+  it('rechecks file existence and type at the time of the read', async () => {
+    const first = acp(cwd), second = acp(cwd)
+    await unlink(file)
+    expect(first.permission(read(file))).toEqual(cancelled)
+    await mkdir(file)
+    expect(second.permission(read(file))).toEqual(cancelled)
+  })
+
+  it('does not grant a replacement regular file at the very same path', async () => {
+    const s = acp(cwd)
+    await rename(file, join(cwd, 'original.jpg'))
+    await writeFile(file, 'unrelated')
+    expect(s.permission(read(file))).toEqual(cancelled)
+  })
+
+  it('replays the native failure then a real, incremental image read', () => {
+    const s = acp(cwd)
+    s.update({ sessionUpdate: 'tool_call', toolCallId: 'first', kind: 'read', locations: [], status: 'in_progress' })
+    s.update(missing())
+    s.update({ sessionUpdate: 'tool_call', toolCallId: 'retry', kind: 'read', rawInput: null })
+    s.update({ sessionUpdate: 'tool_call_update', toolCallId: 'retry', locations: [{ path: file }] })
+    s.update({ sessionUpdate: 'tool_call_update', toolCallId: 'retry', status: 'completed',
+      rawOutput: 'Read media file ' + file + ' (image). See the attachment in the multimodal content that follows.' })
+    expect(s.finish()).toBe('{"n":3}')
+  })
+
+  it('requires a later successful update for the very same image', () => {
+    const withoutRetry = acp(cwd)
+    withoutRetry.update(missing())
+    expect(() => withoutRetry.finish()).toThrow(permissionError)
+    const s = acp(cwd)
+    s.update(completed(file))
+    s.update(missing())
+    s.update({ sessionUpdate: 'tool_call_update', toolCallId: 'retry', title: 'late title' })
+    expect(() => s.finish()).toThrow(permissionError)
+  })
+
+  it('does not treat progress, errors or a different image as a successful retry', () => {
+    for (const update of [completed(join(cwd, '02.jpg')), { ...completed(file), status: 'in_progress' },
+      { ...completed(file), status: 'failed' }, { ...completed(file), rawOutput: missing().rawOutput },
+      { ...completed(file), rawOutput: { errorMessage: 'FILE_NOT_FOUND: ' + file } },
+      { ...completed(file), rawOutput: 'FILE_NOT_FOUND: ' + file },
+      { ...completed(file), content: [{ type: 'content', content: { type: 'text', text: missing(file).rawOutput } }] }]) {
+      const pending = acp(cwd)
+      pending.update(missing())
+      pending.update(update)
+      expect(() => pending.finish()).toThrow(permissionError)
+    }
+  })
+
+  it('checks late failure output on an apparently completed retry', () => {
+    const s = acp(cwd)
+    s.update(missing())
+    s.update(completed(file))
+    s.update({ sessionUpdate: 'tool_call_update', toolCallId: 'retry', rawOutput: missing(file).rawOutput })
+    expect(() => s.finish()).toThrow(permissionError)
+  })
+
+  it('tracks separate images and accepts only their own completed retries', () => {
+    const s = acp(cwd)
+    const other = internal.replace('01.jpg', '02.jpg')
+    s.update(missing())
+    s.update({ ...missing(other), toolCallId: 'second',
+      rawOutput: 'Native execution failed: ' + JSON.stringify({ errorMessage: 'FILE_NOT_FOUND: ' + other }) + '. Fix the condition and retry.' })
+    s.update(completed(join(cwd, '02.jpg')))
+    s.update({ ...completed(file), toolCallId: 'retry1' })
+    expect(s.finish()).toBe('{"n":3}')
+  })
+
+  it('tolerates the internal failure only once per image across tool calls', () => {
+    const duplicate = acp(cwd)
+    duplicate.update(missing())
+    expect(() => duplicate.update(missing())).toThrow(permissionError)
+    for (const recovered of [false, true]) {
+      const s = acp(cwd)
+      s.update(missing())
+      if (recovered) s.update(completed(file))
+      expect(() => s.update({ ...missing(), toolCallId: 'again' })).toThrow(permissionError)
+    }
+  })
+
+  it('merges a split diagnostic without counting the same native output twice', () => {
+    const s = acp(cwd)
+    const miss = missing()
+    s.update(miss)
+    s.update({ sessionUpdate: 'tool_call_update', toolCallId: miss.toolCallId,
+      content: [{ type: 'content', content: { type: 'text', text: miss.rawOutput } }] })
+    s.update(completed(file))
+    expect(s.finish()).toBe('{"n":3}')
+    const unsafe = acp(cwd)
+    unsafe.update(miss)
+    expect(() => unsafe.update({ sessionUpdate: 'tool_call_update', toolCallId: miss.toolCallId,
+      content: [{ type: 'content', content: { type: 'image', data: 'abc' } }] })).toThrow(permissionError)
+  })
+
+  it('rejects forged failures, returned content, unknown calls and mixed targets', () => {
+    const failure = missing()
+    for (const update of [
+      missing(join(cwd, 'outside', '01.jpg')), missing(internal.replace('agent_mode', 'other')),
+      missing(internal.replace('01.jpg', '03.jpg')), missing(internal.replace('01.jpg', 'x/../01.jpg')),
+      missing('\\\\evil\\share\\01.jpg'), { ...failure, sessionUpdate: 'tool_call' },
+      { ...failure, toolCallId: '' }, { ...failure, kind: 'edit' }, { ...failure, kind: undefined },
+      { ...failure, locations: [{ path: internal }, { path: file }] },
+      { ...failure, rawOutput: 'FILE_NOT_FOUND: ' + internal }, { ...failure, rawOutput: failure.rawOutput + ' more' },
+      { ...failure, rawOutput: missing(internal + 'x').rawOutput }, { ...failure, rawOutput: missing(file).rawOutput },
+      { ...failure, rawInput: { path: internal } }, { ...failure, rawInput: { pattern: '**' } },
+      { ...failure, content: [{ type: 'content', content: { type: 'image', data: 'abc' } }] },
+      { ...failure, content: [{ type: 'content', content: { type: 'text', text: 'file contents' } }] },
+      { ...completed(file), sessionUpdate: 'tool_call', locations: [] },
+      { ...completed(file), rawInput: { pattern: '**' } }, { ...completed(file), kind: undefined }
+    ]) expect(() => acp(cwd).update(update)).toThrow(permissionError)
+  })
+
+  it('blocks even read progress or a permission request in a text-only turn', () => {
+    const s = acp(cwd, [])
+    expect(s.prompt).toContain('禁止访问任何文件。')
+    expect(() => s.update({ sessionUpdate: 'tool_call', toolCallId: 'a', kind: 'read' })).toThrow(permissionError)
+    expect(acp(cwd, []).permission(read(file))).toEqual(cancelled)
+  })
+
+  it.runIf(process.platform === 'win32')('expands real DOS temp paths and handles drive case, spaces and Chinese', async () => {
+    const short = execFileSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command',
+      '[Console]::OutputEncoding = [Text.Encoding]::UTF8; (New-Object -ComObject Scripting.FileSystemObject).GetFolder($env:TEMP).ShortPath'
+    ], { encoding: 'utf8', windowsHide: true, env: { ...process.env, TEMP: cwd } }).trim()
+    vi.stubEnv('TEMP', short)
+    try {
+      await isolated(async (dir) => {
+        expect(dir).toBe(realpathSync.native(dir))
+        expect(dirname(dir)).toBe(cwd)
+        await writeFile(join(dir, '01.jpg'), 'one')
+        const s = acp(dir, ['01.jpg'])
+        const alias = join(short, basename(dir), '01.jpg')
+        expect(s.permission(read(alias))).toEqual(selected)
+        expect(s.permission(read(join(dir, '01.jpg').replace(/^./, c => c.toLowerCase()).replaceAll('\\', '/')))).toEqual(selected)
+        s.update(completed(alias))
+        expect(s.finish()).toBe('{"n":3}')
+      })
+    } finally {
+      vi.unstubAllEnvs()
+    }
+  })
 })
 it('sends WorkBuddy inline images without shell, file or MCP tools', () => {
   const { args, input } = workBuddyRequest(
@@ -254,25 +490,8 @@ it('skips saturated engines and keeps cancelled CLI slots until cleanup', async 
   await expect(second).resolves.toBe(1)
 })
 
-it('answers ACP only for exact allow_once reads, concatenates message chunks and ignores thought chunks', () => {
-  const send = vi.fn()
-  const s = new DoubaoSession(process.cwd(), ['01.jpg'], 'test', send)
-  s.start()
-  s.receive({ id: 1, result: {} })
-  s.receive({ id: 2, result: { sessionId: 'abc' } })
-  s.receive({
-    id: 4,
-    method: 'session/request_permission',
-    params: {
-      sessionId: 'abc',
-      toolCall: { kind: 'read', locations: [{ path: '01.jpg' }] },
-      options: [
-        { kind: 'allow_always', optionId: 'all' },
-        { kind: 'allow_once', optionId: 'once' }
-      ]
-    }
-  })
-  expect(send.mock.lastCall![0].result.outcome).toEqual({ outcome: 'selected', optionId: 'once' })
+it('concatenates ACP message chunks and ignores thought chunks', () => {
+  const { session: s } = acp(process.cwd(), [])
   for (const [sessionUpdate, text] of [
     ['agent_thought_chunk', 'not json'],
     ['agent_message_chunk', '{"n":'],
@@ -280,7 +499,7 @@ it('answers ACP only for exact allow_once reads, concatenates message chunks and
   ]) {
     s.receive({
       method: 'session/update',
-      params: { sessionId: 'abc', update: { sessionUpdate, content: { type: 'text', text } } }
+      params: { sessionId: 's', update: { sessionUpdate, content: { type: 'text', text } } }
     })
   }
   expect(s.receive({ id: 3, result: { stopReason: 'end_turn' } })).toBe('{"n":3}')
@@ -292,6 +511,119 @@ it('never accepts credential fields, unsafe model arguments or mixed error/succe
   expect(() =>
     protocolResult('[{"is_error":true,"result":"quota"},{"type":"result","structured_output":{"ok":true}}]')
   ).toThrow('额度')
+})
+
+describe('Doubao permission mode negotiation', () => {
+  const turn = { modelId: 'flash', effort: '', prompt: '', baseInstructions: '', outputSchema: {}, workspacePath: 'tmp' }
+  const unavailable = '所选权限模式不可用。'
+  const modes = ['ask_always', 'plan', 'default', 'auto']
+
+  it('distinguishes an unsupported mode from an actual permission denial', () => {
+    for (const message of [unavailable, 'Permission mode unavailable', 'permission-mode "plan" is invalid',
+      'Permission mode not supported', 'Invalid value for --permission-mode']) {
+      expect(engineFailure(message).code).toBe('engine_unavailable')
+      expect(engineFailure(Error(message)).code).toBe('engine_unavailable')
+    }
+    expect(engineFailure('权限请求已拒绝').code).toBe('engine_permission')
+    expect(engineFailure('permission denied').code).toBe('engine_permission')
+  })
+
+  it('tries only safe modes, charges one turn and caches success per entry and version', async () => {
+    const beforeTurn = vi.fn()
+    const tried: string[] = []
+    const engine = new DoubaoCliEngine({
+      async run(_name, args, options) {
+        const mode = args[args.indexOf('--permission-mode') + 1]!
+        tried.push(mode)
+        if (mode !== 'auto') throw engineFailure(unavailable)
+        const s = options.session!(() => {})
+        s.receive({ id: 2, result: { sessionId: 's', modes: { currentModeId: 'auto' },
+          configOptions: [{ id: '_permissions', currentValue: 'ask_risky' }] } })
+        s.receive({ method: 'session/update', params: { sessionId: 's', update: {
+          sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: '{"ok":true}' }
+        } } })
+        return s.receive({ id: 3, result: { stopReason: 'end_turn' } }) as string
+      }
+    })
+    const info = { available: true, entry: 'first', version: '2.42.1' }
+    vi.spyOn(engine, 'status').mockReturnValue(info)
+    const run = () => engine.runStructuredTextTurn({ ...turn, beforeTurn })
+    await expect(run()).resolves.toMatchObject({ text: '{"ok":true}' })
+    expect(tried).toEqual(modes)
+    expect(beforeTurn).toHaveBeenCalledTimes(1)
+    await run()
+    expect(tried.splice(0)).toEqual([...modes, 'auto'])
+    info.version = '2.42.2'
+    await run()
+    expect(tried.splice(0)).toEqual(modes)
+    info.entry = 'other'
+    await run()
+    expect(tried).toEqual(modes)
+    expect(beforeTurn).toHaveBeenCalledTimes(4)
+  })
+
+  it('stops after the four safe modes if session/new rejects all of them', async () => {
+    const beforeTurn = vi.fn()
+    const run = vi.fn<CliProcessRunner['run']>(async (_name, _args, options) => {
+      const s = options.session!(() => {})
+      s.receive({ id: 2, error: { message: 'permission-mode unsupported' } })
+      return '{}'
+    })
+    await expect(new DoubaoCliEngine({ run }).runStructuredTextTurn({ ...turn, beforeTurn }))
+      .rejects.toMatchObject({ code: 'engine_unavailable' })
+    expect(run.mock.calls.map(([, args]) => args.at(-1))).toEqual(modes)
+    expect(beforeTurn).not.toHaveBeenCalled()
+  })
+
+  it('never falls back on a generic startup failure or a real permission denial', async () => {
+    for (const error of [new EngineError('engine_unavailable'), new EngineError('engine_permission'),
+      new EngineError('engine_login'), new EngineError('engine_timeout'),
+      engineFailure('Invalid model.\nUsage: doubao acp serve --permission-mode <mode>'),
+      engineFailure('permission-mode: ask_always\nLogin unavailable')]) {
+      const run = vi.fn<CliProcessRunner['run']>().mockRejectedValue(error)
+      await expect(new DoubaoCliEngine({ run }).runStructuredTextTurn(turn)).rejects.toBe(error)
+      expect(run).toHaveBeenCalledTimes(1)
+    }
+  })
+
+  it('stops negotiation immediately if cancelled between attempts', async () => {
+    const controller = new AbortController()
+    const reason = new Error('cancelled')
+    const run = vi.fn<CliProcessRunner['run']>(async () => {
+      controller.abort(reason)
+      throw engineFailure(unavailable)
+    })
+    await expect(new DoubaoCliEngine({ run }).runStructuredTextTurn({ ...turn, signal: controller.signal }))
+      .rejects.toBe(reason)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not repeat a dispatched prompt even if the mode error is reported late', async () => {
+    const beforeTurn = vi.fn()
+    const run = vi.fn<CliProcessRunner['run']>(async (_name, _args, options) => {
+      const s = options.session!(() => {})
+      s.receive({ id: 2, result: { sessionId: 's' } })
+      s.receive({ id: 3, error: { message: unavailable } })
+      return '{}'
+    })
+    await expect(new DoubaoCliEngine({ run }).runStructuredTextTurn({ ...turn, beforeTurn }))
+      .rejects.toMatchObject({ code: 'engine_unavailable' })
+    expect(run).toHaveBeenCalledTimes(1)
+    expect(beforeTurn).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    { modes: { currentModeId: 'bypass_permissions' } },
+    { modes: { currentModeId: 'default' }, configOptions: [
+      { id: 'model', currentValue: 'flash' }, { id: '_permissions', currentValue: 'always_allow' }
+    ] }
+  ])('rejects an unrestricted session before reserving or sending a prompt: %j', (settings) => {
+    const send = vi.fn(), beforeTurn = vi.fn()
+    const session = new DoubaoSession(process.cwd(), [], 'hello', send, beforeTurn)
+    expect(() => session.receive({ id: 2, result: { sessionId: 's', ...settings } })).toThrow(permissionError)
+    expect(beforeTurn).not.toHaveBeenCalled()
+    expect(send).not.toHaveBeenCalled()
+  })
 })
 
 it.for(['doubao', 'codebuddy'] as const)(
@@ -323,7 +655,7 @@ it.for(['doubao', 'codebuddy'] as const)(
               '--effort',
               'high',
               '--permission-mode',
-              'default'
+              'ask_always'
             ])
             expect(await readdir(batchDir)).toEqual(['01.jpg'])
             expect((await readFile(join(batchDir, '01.jpg'))).subarray(0, 2)).toEqual(Buffer.from([255, 216]))
@@ -332,8 +664,9 @@ it.for(['doubao', 'codebuddy'] as const)(
             session.start()
             session.receive({ id: 1, result: { protocolVersion: 1 } })
             session.receive({ id: 2, result: { sessionId: 's' } })
-            const request = JSON.stringify(send.mock.lastCall![0])
-            expect(request).toContain('@01.jpg')
+            const request = send.mock.lastCall![0].params.prompt[0].text
+            expect(request).toContain(join(batchDir, '01.jpg'))
+            expect(request).not.toContain('@01.jpg')
             expect(request).not.toContain('source.png')
             session.receive({
               method: 'session/update',

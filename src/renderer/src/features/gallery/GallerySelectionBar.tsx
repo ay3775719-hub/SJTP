@@ -75,7 +75,9 @@ export function GallerySelectionBar(): React.JSX.Element {
     label: '按样图找图', title: '以所选图片为风格参考发起 AI 找图', collapseAt: 760,
     icon: <Aperture size={18} weight="duotone" className="icon-hunt" />,
     run: () => {
-      const references = selectedAssets.map(({ id, filename, thumbnailUrl, folderIds }) => ({ id, filename, thumbnailUrl, folderIds }))
+      const references = selectedAssets.map(({ id, filename, mediaType, thumbnailUrl, folderIds }) => ({
+        id, filename, mediaType, thumbnailUrl, folderIds
+      }))
       const common = references[0]?.folderIds.filter((id) => references.every((item) => item.folderIds.includes(id))) ?? []
       const folderId = query.folderId && common.includes(query.folderId) ? query.folderId : common[0]
       void useHuntStore.getState().openCreateWithReferences(references, folderId ?? null)

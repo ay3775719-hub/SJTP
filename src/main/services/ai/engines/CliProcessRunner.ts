@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { mkdirSync, lstatSync } from 'node:fs'
-import { mkdtemp, rm } from 'node:fs/promises'
+import { mkdtemp, realpath, rm } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { StringDecoder } from 'node:string_decoder'
@@ -11,11 +11,12 @@ export { locate, type Cli } from './cliLocator'
 
 const outputLimit = 8 * 1024 * 1024
 export async function isolated<T>(cb: (dir: string) => Promise<T>) {
-  const dir = await mkdtemp(join(tmpdir(), 'muse-ai-'))
+  const rawDir = await mkdtemp(join(tmpdir(), 'muse-ai-'))
   try {
+    const dir = await realpath(rawDir)
     return await cb(dir)
   } finally {
-    await rm(dir, { recursive: true, force: true, maxRetries: 4 })
+    await rm(rawDir, { recursive: true, force: true, maxRetries: 4 })
   }
 }
 export async function jpegBatch(input: Turn) {

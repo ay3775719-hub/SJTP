@@ -49,6 +49,7 @@ const styleBrief = z.string().trim().max(500)
 export const huntReferenceAssetSchema = z.strictObject({
   id: idSchema,
   filename: z.string(),
+  mediaType: z.enum(['image', 'video']).optional(),
   thumbnailUrl: z.string(),
   folderIds: z.array(idSchema)
 })

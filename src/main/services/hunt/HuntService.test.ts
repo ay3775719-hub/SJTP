@@ -151,7 +151,10 @@ it('picks active descendants by favorite, rating and recency, skips missing file
   f.db.prepare('UPDATE assets SET thumbnail_path=NULL WHERE id=?').run(noPoster)
   const picked = await f.service.pickReferenceAssets({ folderId: parent })
   expect(picked.map((a) => a.id)).toEqual([favorite, recent, old, video])
-  expect(picked[0]).toEqual({ id: favorite, filename: '山景.png', folderIds: [child], thumbnailUrl: 'muse://local/thumbnail/' + favorite })
+  expect(picked[0]).toEqual({
+    id: favorite, filename: '山景.png', folderIds: [child], mediaType: 'image', thumbnailUrl: 'muse://local/thumbnail/' + favorite
+  })
+  expect(picked[3]).toMatchObject({ id: video, mediaType: 'video' })
   expect(await f.service.pickReferenceAssets({ folderId: child, limit: 1 })).toEqual(picked.slice(0, 1))
   const ordered = await f.service.pickReferenceAssets({ assetIds: [low, trashed, missing, favorite] })
   expect(ordered.map((a) => a.id)).toEqual([low, favorite])

@@ -312,6 +312,25 @@ it('opens from the gallery, limits samples to four, removes one and starts witho
   expect(button('纯白底商品图').getAttribute('aria-pressed')).toBe('false')
 })
 
+it('explains cover-only analysis while a video reference is selected from the gallery or a folder', async () => {
+  setupFolders()
+  const hint = '视频参考仅分析封面画面（主体、构图与色调），暂不分析动作或音频。'
+  const video = { ...samples[1]!, mediaType: 'video' } as const
+  await act(async () => {
+    await useHuntStore.getState().openCreateWithReferences([samples[0]!, video, { ...samples[2]!, mediaType: 'image' }])
+    root.render(<HuntWorkbench />)
+  })
+  const dialog = document.querySelector('[role="dialog"]')!
+  expect(dialog.textContent).toContain(hint)
+  await click(button('移除参考图 b.png'))
+  expect(dialog.textContent).not.toContain(hint)
+  hunt.pickReferenceAssets.mockResolvedValueOnce([video, { ...samples[3]!, mediaType: 'video' }])
+  await changeSelect('按文件夹参考风格', 'source')
+  expect(dialog.textContent?.match(new RegExp(hint, 'g'))).toHaveLength(1)
+  await changeSelect('按文件夹参考风格', '')
+  expect(dialog.textContent).not.toContain(hint)
+})
+
 it('ignores stale folder picks, respects manual destinations and saves the edited visual brief', async () => {
   setupFolders()
   let finish!: (assets: typeof samples) => void

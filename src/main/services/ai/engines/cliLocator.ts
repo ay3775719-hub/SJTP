@@ -89,11 +89,16 @@ function shimRoots(shim: string, cli: Cli, vars: Record<string, string | undefin
   return roots
 }
 
-function nativeDoubaoVersion(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
+export function doubaoDataDir(home = homedir(), env = process.env, platform = process.platform) {
   const data = platform === 'win32' ? env.LOCALAPPDATA || join(home, 'AppData/Local')
     : platform === 'darwin' ? join(home, 'Library/Application Support')
     : env.XDG_DATA_HOME || join(home, '.local/share')
-  if (isAbsolute(data)) return versionOf(metadata(join(data, 'doubao_cli/app/current/manifest.json'))?.version)
+  if (isAbsolute(data)) return join(data, 'doubao_cli')
+}
+
+function nativeDoubaoVersion(home: string, env: NodeJS.ProcessEnv, platform: NodeJS.Platform) {
+  const data = doubaoDataDir(home, env, platform)
+  if (data) return versionOf(metadata(join(data, 'app/current/manifest.json'))?.version)
 }
 
 function searchLocations(cli: Cli, home: string, env: NodeJS.ProcessEnv, windows: boolean) {

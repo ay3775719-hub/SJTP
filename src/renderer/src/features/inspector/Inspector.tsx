@@ -259,10 +259,10 @@ export function Inspector(): React.JSX.Element {
               <button title="置顶参考小窗" aria-label="置顶参考小窗" onClick={() => void pinAsset(asset.id)}><PushPin size={17} weight="duotone" className="icon-pin" /></button>
               {!inTrash && singleSelection && (
                 <button type="button" title="按此图风格发起 AI 找图" aria-label="按此图找图" onClick={() => {
-                  const { id, filename, thumbnailUrl, folderIds } = asset
+                  const { id, filename, mediaType, thumbnailUrl, folderIds } = asset
                   const current = useAssetStore.getState().query.folderId
                   const folder = current && folderIds.includes(current) ? current : folderIds[0]
-                  void useHuntStore.getState().openCreateWithReferences([{ id, filename, thumbnailUrl, folderIds }], folder ?? null)
+                  void useHuntStore.getState().openCreateWithReferences([{ id, filename, mediaType, thumbnailUrl, folderIds }], folder ?? null)
                 }}><Aperture size={17} weight="duotone" className="icon-hunt" /></button>
               )}
               <button title="更多" aria-expanded={moreOpen} onClick={() => setMoreOpen((open) => !open)}><DotsThree size={19} /></button>

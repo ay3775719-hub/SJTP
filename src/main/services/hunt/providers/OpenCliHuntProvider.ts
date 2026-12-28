@@ -91,7 +91,7 @@ function failure(text: string) {
   )
     return new HuntPause('opencli_disconnected')
   if (
-    /AUTH_REQUIRED|SECURITY_BLOCK|RATE_LIMIT|captcha|login[_ ](?:wall|required)|not logged in|requires login|challenge_required|verify your|登录|验证码|滑块|人机验证|风控|安全验证|访问受限|请求频繁|\b(?:401|403|429)\b/i.test(
+    /AUTH_REQUIRED|SECURITY_BLOCK|RATE_LIMIT|captcha|login[_ ](?:wall|required)|not logged in|requires login|challenge_required|verify your|verify\s+login|login\/security|security\s+state|登录|验证码|滑块|人机验证|风控|安全验证|访问受限|请求频繁|\b(?:401|403|429)\b/i.test(
       text
     )
   )

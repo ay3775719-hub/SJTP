@@ -113,7 +113,20 @@ it('matches v2 search fields and preserves signed note URLs, validates detail, c
   const unsafe = await setup(t, async () => ok([{ aweme_id: '1234', images: ['http://127.0.0.1/test'] }]))
   await expect(unsafe.provider.fetchGroupByUrl(input)).rejects.toThrow(/私有/)
 })
-it.for(['AUTH_REQUIRED', 'SECURITY_BLOCK', 'RATE_LIMITED', '请完成滑块验证'])('pauses on %s', async (code, t) => {
+it('pauses Douyin search at the platform page when OpenCLI asks to verify login/security state', async (t) => {
+  const { provider } = await setup(t, async () => JSON.stringify({
+    ok: false,
+    error: {
+      code: 'COMMAND_EXEC',
+      message: 'Douyin search did not render result cards within the timeout. Open the same search in Chrome and verify login/security state before retrying.',
+      exitCode: 1
+    }
+  }))
+  await expect(provider.discoverByKeyword({ ...ctx, provider: 'douyin', keyword: '山' })).resolves.toEqual({
+    paused: true, reason: 'auth_or_captcha', spaceName: 'opencli', pageUrl: 'https://www.douyin.com/'
+  })
+})
+it.for(['AUTH_REQUIRED', 'SECURITY_BLOCK', 'RATE_LIMITED', '请完成滑块验证', 'verify login', 'login/security', 'security state'])('pauses on %s', async (code, t) => {
   const { provider } = await setup(t, async () => JSON.stringify({ ok: false, error: { code, message: code } }))
   expect(await provider.discoverByKeyword({ ...ctx, provider: 'douyin', keyword: '山' })).toMatchObject({
     paused: true,

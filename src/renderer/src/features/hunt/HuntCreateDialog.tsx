@@ -427,6 +427,9 @@ export function HuntCreateDialog({ initial }: { initial?: HuntTask }) {
                       <span className={s.muted}>
                         {picking ? '正在挑选样图…' : pickError || `已选 ${references.length} 张样图 · 可不写描述直接按样图风格开跑`}
                       </span>
+                      {references.some((item) => item.mediaType === 'video') && (
+                        <small className={s.muted}>视频参考仅分析封面画面（主体、构图与色调），暂不分析动作或音频。</small>
+                      )}
                     </div>
                   )}
                   <div className={s.avoidRow} role="group" aria-label="常用避雷">
